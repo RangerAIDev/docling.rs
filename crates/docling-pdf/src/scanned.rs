@@ -14,10 +14,14 @@ pub type AssembledPage = (Vec<Node>, Vec<(String, String)>);
 use crate::layout::{label_threshold, Region};
 use crate::pdfium_backend::{PdfPage, TextCell};
 
-/// The native pipeline's region-refinement chain, in its exact order:
-/// per-label score thresholds → overlap resolution → orphan text regions for
-/// detector-missed cells → false-picture drops → contained-regular drops.
-/// `cells` is the page's (possibly empty, pre-OCR) text-cell set.
+/// docling's `LayoutPostprocessor` steps, in its order (regular regions skip
+/// the score-greedy overlap pass; see RANGER_FORK.md 10-11): per-label score
+/// thresholds → picture and wrapper overlap resolution → orphan text regions
+/// for detector-missed cells → fit to cells → contained-regular drops (a
+/// regular is a table's child only by its fitted box, as in
+/// `_process_special_clusters`). `cells` is every cell of the page (text
+/// layer, OCR, marks): call this after OCR, as docling runs its postprocessor
+/// after the OCR model.
 pub fn refine_regions(
     regions: Vec<Region>,
     cells: &[TextCell],
@@ -27,18 +31,18 @@ pub fn refine_regions(
     let mut regions = regions;
     regions.retain(|r| r.score >= label_threshold(r.label));
     crate::assemble::drop_full_page_pictures(&mut regions, page_w, page_h);
-    let mut regions = crate::assemble::resolve(regions);
+    // docling has no score-greedy pass over the regular clusters: a cell goes
+    // to the one cluster it overlaps most and `fit_regions_to_cells` drops the
+    // clusters left without cells. Only pictures and wrappers are resolved here.
+    let (regulars, specials): (Vec<Region>, Vec<Region>) =
+        regions.into_iter().partition(crate::assemble::claims_cells);
+    let mut regions = regulars;
+    regions.extend(crate::assemble::resolve(specials));
     crate::assemble::add_orphan_regions(&mut regions, cells);
-    crate::assemble::drop_false_pictures(&mut regions, cells, page_w, page_h);
-    crate::assemble::drop_contained_regulars(&mut regions);
-    crate::assemble::reclaim_heading_body_footers(&mut regions, page_w);
-    // A "picture" that is really a colored text panel reads out as paragraphs
-    // instead of shipping as pixels (needs a text layer; pre-OCR this is a
-    // no-op and the OCR paths re-run it once cells exist).
-    crate::assemble::recover_text_panels(&mut regions, cells);
-    // Fit the regular regions to their cells (#419) — a no-op pre-OCR, when
-    // there are none yet.
+    // Fit the regular regions to their cells (#419) — a no-op while there are
+    // none, so call this once every cell (text layer, OCR, marks) exists.
     crate::assemble::fit_regions_to_cells(&mut regions, cells);
+    crate::assemble::drop_contained_regulars(&mut regions);
     regions
 }
 
@@ -135,7 +139,7 @@ pub fn finish_document(name: &str, pages: Vec<AssembledPage>) -> DoclingDocument
         doc.nodes.extend(nodes);
         doc.links.extend(links);
     }
-    crate::assemble::merge_continuations(&mut doc.nodes);
+    crate::assemble::merge_continuations(&mut doc.nodes, true);
     doc
 }
 
@@ -206,5 +210,187 @@ mod duplicate_claims {
         let kept = super::drop_duplicate_text_claims(regions, &cells);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].score, 0.9);
+    }
+}
+
+#[cfg(test)]
+mod regular_overlap {
+    use crate::layout::Region;
+    use crate::pdfium_backend::TextCell;
+
+    fn cell(l: f32, t: f32, r: f32, b: f32) -> TextCell {
+        TextCell {
+            text: "x".into(),
+            l,
+            t,
+            r,
+            b,
+        }
+    }
+    fn text(score: f32, l: f32, t: f32, r: f32, b: f32) -> Region {
+        Region {
+            label: "text",
+            score,
+            l,
+            t,
+            r,
+            b,
+        }
+    }
+
+    /// docling resolves overlapping text clusters by cell ownership, not by
+    /// score: a cell goes to the cluster it overlaps most, and a cluster that
+    /// is 80 % inside a better-scored one still keeps the cell that sits
+    /// mostly in it. The lower box here is 80 % inside the upper one, but its
+    /// line is half outside the upper box, so it owns that line and both
+    /// clusters survive.
+    #[test]
+    fn a_cluster_mostly_inside_a_better_one_keeps_its_own_cell() {
+        let cells = vec![cell(0.0, 10.0, 100.0, 20.0), cell(0.0, 95.0, 100.0, 105.0)];
+        let regions = vec![
+            text(0.9, 0.0, 0.0, 100.0, 100.0),
+            text(0.6, 0.0, 60.0, 100.0, 110.0),
+        ];
+        let kept = super::refine_regions(regions, &cells, 200.0, 200.0);
+        assert_eq!(kept.len(), 2, "kept: {kept:?}");
+    }
+
+    /// docling's regular-cluster loop removes clusters whose boxes, fitted to
+    /// their cells, overlap (IoU or containment above 0.8) and keeps the
+    /// better one with both clusters' cells. One line drawn twice, slightly
+    /// offset, is split between two boxes that way and must read once.
+    #[test]
+    fn clusters_fitted_to_nearly_the_same_box_become_one() {
+        let cells = vec![cell(0.0, 10.0, 100.0, 30.0), cell(0.0, 12.0, 100.0, 32.0)];
+        let regions = vec![
+            text(0.9, 0.0, 0.0, 100.0, 25.0),
+            text(0.6, 0.0, 15.0, 100.0, 40.0),
+        ];
+        let kept = super::refine_regions(regions, &cells, 200.0, 200.0);
+        assert_eq!(kept.len(), 1, "kept: {kept:?}");
+        assert_eq!((kept[0].t, kept[0].b), (10.0, 32.0), "the cells' union");
+    }
+
+    /// docling's `regular_index` holds the model's clusters only, so two orphan
+    /// clusters (cells the model missed) never meet in
+    /// `_remove_overlapping_clusters`: a line drawn twice, offset, stays two.
+    #[test]
+    fn two_overlapping_orphans_stay_two_regions() {
+        let cells = vec![cell(0.0, 10.0, 100.0, 30.0), cell(0.0, 12.0, 100.0, 32.0)];
+        let kept = super::refine_regions(Vec::new(), &cells, 200.0, 200.0);
+        assert_eq!(kept.len(), 2, "kept: {kept:?}");
+    }
+
+    /// docling makes a regular cluster a child of a table only when its box,
+    /// fitted to its cells, is more than 80 % inside the table
+    /// (`_process_special_clusters` runs after the fitting loop). This text
+    /// region's detector box is only half inside the table, but its one line
+    /// sits wholly in it, so the fitted box is inside and the region is
+    /// dropped.
+    #[test]
+    fn a_region_whose_fitted_box_falls_inside_a_table_is_dropped() {
+        let cells = vec![cell(10.0, 60.0, 90.0, 70.0)];
+        let regions = vec![
+            region("table", 0.9, 0.0, 50.0, 100.0, 100.0),
+            text(0.8, 0.0, 0.0, 100.0, 100.0),
+        ];
+        let kept = super::refine_regions(regions, &cells, 200.0, 200.0);
+        let labels: Vec<_> = kept.iter().map(|r| r.label).collect();
+        assert_eq!(labels, ["table"], "kept: {kept:?}");
+    }
+
+    fn region(label: &'static str, score: f32, l: f32, t: f32, r: f32, b: f32) -> Region {
+        Region {
+            label,
+            score,
+            l,
+            t,
+            r,
+            b,
+        }
+    }
+    fn words(text: &str, l: f32, t: f32, r: f32, b: f32) -> TextCell {
+        TextCell {
+            text: text.into(),
+            l,
+            t,
+            r,
+            b,
+        }
+    }
+
+    /// docling's postprocessor has no step that relabels a footer. A one-line
+    /// paragraph in the bottom margin under a heading with no body is a
+    /// `page_footer` to the model and stays one here (the native pipeline's
+    /// `reclaim_heading_body_footers` turns it into text; docling does not).
+    #[test]
+    fn a_footer_line_under_a_body_less_heading_stays_a_footer() {
+        let cells = vec![
+            words("Languages", 43.0, 773.7, 89.5, 783.4),
+            words(
+                "English, German and a little French",
+                43.0,
+                798.5,
+                300.0,
+                808.7,
+            ),
+        ];
+        let regions = vec![
+            region("section_header", 0.94, 43.0, 773.7, 89.5, 783.4),
+            region("page_footer", 0.88, 43.0, 798.5, 527.8, 808.7),
+        ];
+        let kept = super::refine_regions(regions, &cells, 595.28, 841.89);
+        let labels: Vec<_> = kept.iter().map(|r| r.label).collect();
+        assert_eq!(labels, ["section_header", "page_footer"], "kept: {kept:?}");
+    }
+
+    /// docling serialises a picture's cells as its children, never as
+    /// paragraphs. An uncaptioned picture whose boxed text is dense, wide and
+    /// evenly spaced stays a picture here (the native pipeline's
+    /// `recover_text_panels` turns it into text; docling does not).
+    #[test]
+    fn a_picture_holding_text_stays_a_picture() {
+        let cells = vec![
+            words(
+                "C.7. Wenn Sie diesen Vertrag widerrufen,",
+                5.0,
+                10.0,
+                95.0,
+                18.0,
+            ),
+            words(
+                "haben wir Ihnen alle Zahlungen, die wir",
+                5.0,
+                20.0,
+                95.0,
+                28.0,
+            ),
+            words(
+                "von Ihnen erhalten haben, zurückzuzahlen.",
+                5.0,
+                30.0,
+                90.0,
+                38.0,
+            ),
+            words(
+                "C.8. Wir können die Rückzahlung verweigern,",
+                5.0,
+                40.0,
+                95.0,
+                48.0,
+            ),
+        ];
+        let regions = vec![region("picture", 0.9, 0.0, 0.0, 100.0, 100.0)];
+        let kept = super::refine_regions(regions, &cells, 200.0, 200.0);
+        // The four lines stay the cells' own orphan regions (picture children
+        // once assembled), not paragraphs rebuilt from the picture's box.
+        assert_eq!(kept[0].label, "picture", "kept: {kept:?}");
+        assert!(
+            kept[1..]
+                .iter()
+                .all(|r| r.label == "text" && r.score == 0.0),
+            "kept: {kept:?}"
+        );
+        assert_eq!(kept.len(), 5, "kept: {kept:?}");
     }
 }

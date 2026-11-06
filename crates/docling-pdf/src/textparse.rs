@@ -2284,6 +2284,14 @@ fn simple_encoding_table(doc: &Document, fdict: &Dictionary) -> HashMap<u8, char
         // CFF, which this parser does not read) carries the same mapping;
         // docling-parse decodes it from there.
         tex_math_builtin(fdict).unwrap_or_else(winansi_table)
+    } else if base_name == b"WinAnsiEncoding" {
+        // PDF 32000 Annex D: WinAnsi's unused codes are the bullet. docling-parse
+        // reads 0x7F and 0x81 so (0x8D, 0x8F, 0x90, 0x9D come out as U+FFFD
+        // there and stay unmapped here), a list marker some writers spell as
+        // `\177`.
+        let mut m = winansi_table();
+        m.extend([(0x7F, '\u{2022}'), (0x81, '\u{2022}')]);
+        m
     } else {
         winansi_table()
     };

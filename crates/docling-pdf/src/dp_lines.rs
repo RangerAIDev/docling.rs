@@ -1203,12 +1203,13 @@ fn contract_runs(cells: &[Cell], gap: WordGap, page_h: f32) -> (Vec<TextCell>, V
     let (mut words_out, mut lines_out) = (Vec::new(), Vec::new());
     let page_spaced = page_draws_spaces(&runs);
     for run in &runs {
-        // A line on a page whose producer draws its word spaces as glyphs is
-        // judged like a line that draws them (below), even when it has none
-        // of its own: a lone word in a table cell or a heading carries no
+        // For `Factor`, a line on a page whose producer draws its word spaces
+        // as glyphs is judged like a line that draws them (below), even when
+        // it has none of its own; `Adaptive` uses the run's own space glyphs
+        // (see below). A lone word in a table cell or a heading carries no
         // space glyph, and its only open gap is kerning — EUR-Lex's
         // `Offenlegungspf|lichten` at 0.22–0.25, cut by the line-local
-        // threshold of 0.18 (docling-parse 7 cuts it too; #921).
+        // threshold of 0.18 (#921).
         let has_spaces = page_spaced || run.iter().any(|c| c.space);
         let tracked = tracked_gaps(run);
         // A line that draws its word spaces as glyphs marks its boundaries
@@ -1220,7 +1221,9 @@ fn contract_runs(cells: &[Cell], gap: WordGap, page_h: f32) -> (Vec<TextCell>, V
         let threshold = match gap {
             WordGap::Factor(f) if has_spaces => f.max(0.35),
             WordGap::Factor(f) => f,
-            _ => (if has_spaces {
+            // docling-parse 7.24.2 judges a line by its own space glyphs, not
+            // its page's: a lone kerned word on a spaced page splits there.
+            _ => (if run.iter().any(|c| c.space) {
                 1.0
             } else {
                 infer_word_gap(run, &tracked)
@@ -1616,11 +1619,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_word_on_a_page_that_draws_spaces_keeps_its_kerning() {
+    fn adaptive_judges_a_lone_word_by_its_own_line_on_a_spaced_page() {
         // #921, EUR-Lex: `Offenlegungspf` + `lichten` 0.8 pt apart (0.32
-        // advances) in a one-word table cell. On a page whose lines carry
-        // space glyphs the gap is kerning, not a word boundary; on a
-        // space-less page (TeX, Arbortext) the same line splits.
+        // advances) in a one-word table cell. docling-parse 7.24.2 cuts it
+        // whatever the page's other lines carry; a fixed factor
+        // (`Factor`) still keeps it whole on a page that draws its spaces.
         let lone = || set_line(&[("Offenlegungspf", 0.0), ("lichten", 0.8)], 500.0);
         let spaced = |y| {
             set_line(
@@ -1641,8 +1644,10 @@ mod tests {
             let (lines, _) = line_and_word_cells_with(g, 792.0, true, WordGap::Adaptive);
             lines.into_iter().map(|c| c.text).collect::<Vec<_>>()
         };
-        assert!(texts(&page).contains(&"Offenlegungspflichten".to_string()));
+        assert!(texts(&page).contains(&"Offenlegungspf lichten".to_string()));
         assert_eq!(texts(&lone()), ["Offenlegungspf lichten"]);
+        let (kept, _) = line_and_word_cells_with(&page, 792.0, true, WordGap::Factor(0.2));
+        assert!(kept.iter().any(|c| c.text == "Offenlegungspflichten"));
     }
 
     #[test]

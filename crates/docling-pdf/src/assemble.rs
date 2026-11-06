@@ -195,6 +195,10 @@ fn remove_overlapping_specials(
     regions.retain(|_| !keep_iter.next().expect("aligned"));
 }
 
+fn is_orphan(r: &Region) -> bool {
+    r.score == 0.0 && r.label == "text"
+}
+
 /// docling's `_remove_overlapping_clusters("regular")` for what [`greedy`]
 /// leaves standing, run on OCR'd pages before the region-scoped OCR (found
 /// with #471's synthetic scan: every line of the page came out twice).
@@ -245,6 +249,11 @@ pub(crate) fn merge_overlapping_regulars(regions: &mut Vec<Region>) {
     for a in 0..idx.len() {
         for b in (a + 1)..idx.len() {
             let (ra, rb) = (&regions[idx[a]], &regions[idx[b]]);
+            // docling's `regular_index` holds the model's clusters only, so two
+            // orphans (score 0.0, from `add_orphan_regions`) never meet.
+            if is_orphan(ra) && is_orphan(rb) {
+                continue;
+            }
             let i = inter(ra, rb.l, rb.t, rb.r, rb.b);
             let aa = area(ra.l, ra.t, ra.r, ra.b).max(f32::EPSILON);
             let ba = area(rb.l, rb.t, rb.r, rb.b).max(f32::EPSILON);
@@ -563,10 +572,11 @@ pub fn drop_contained_regulars(regions: &mut Vec<Region>) {
         if r.label == "picture" || is_wrapper(r.label) {
             return true;
         }
-        let ra = area(r.l, r.t, r.r, r.b).max(1.0);
+        // `intersection_over_self`: over the child's true area, 0 when empty.
+        let ra = area(r.l, r.t, r.r, r.b);
         !specials
             .iter()
-            .any(|&(l, t, rr, b)| inter(r, l, t, rr, b) / ra > 0.8)
+            .any(|&(l, t, rr, b)| ra > 0.0 && inter(r, l, t, rr, b) / ra > 0.8)
     });
 }
 
@@ -584,11 +594,14 @@ pub fn picture_parents(regions: &[Region]) -> Vec<Option<usize>> {
             if !claims_cells(r) {
                 return None;
             }
-            let ra = area(r.l, r.t, r.r, r.b).max(1.0);
+            // `intersection_over_self`: over the child's true area, 0 when empty.
+            let ra = area(r.l, r.t, r.r, r.b);
             regions
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.label == "picture" && inter(r, p.l, p.t, p.r, p.b) / ra > 0.8)
+                .filter(|(_, p)| {
+                    p.label == "picture" && ra > 0.0 && inter(r, p.l, p.t, p.r, p.b) / ra > 0.8
+                })
                 .min_by(|(_, a), (_, b)| {
                     area(a.l, a.t, a.r, a.b).total_cmp(&area(b.l, b.t, b.r, b.b))
                 })
@@ -778,98 +791,12 @@ pub fn layout_cell_coverage(regions: &[Region], cells: &[TextCell]) -> f32 {
     }
 }
 
-/// Whether a run reads as a note call: a number or reference mark
-/// (`1`, `12`, `*`, `†`, `¹`), or a short bracketed note (`(Anm. 1)`, `[3]`).
-/// Geometry alone is not enough: a figure's labels come in every size, and
-/// moving a smaller word behind the larger one beside it scrambled the
-/// figure text (`The Law will will never perfect be`, the OTSL rows run
-/// together) — the PDF snapshots of three figures.
-fn looks_like_note_call(text: &str) -> bool {
-    let t = text.trim();
-    let n = t.chars().count();
-    if n == 0 || n > 16 {
-        return false;
-    }
-    let mark = |c: char| c.is_ascii_digit() || "*†‡§¶#,⁰¹²³⁴⁵⁶⁷⁸⁹".contains(c);
-    // `1,2` is two calls; a lone comma is punctuation.
-    (t.chars().all(mark) && t.chars().any(|c| c != ','))
-        || matches!(
-            (t.chars().next(), t.chars().last()),
-            (Some('('), Some(')')) | (Some('['), Some(']'))
-        )
-}
-
-/// Does `note` — a small run raised above its line (a footnote call, `(Anm. 1)`)
-/// — sit at the right end of `host`'s line?
-fn is_note_of(note: &TextCell, host: &TextCell) -> bool {
-    if !looks_like_note_call(&note.text) {
-        return false;
-    }
-    let (nt, nb) = (note.t.min(note.b), note.t.max(note.b));
-    let (ht, hb) = (host.t.min(host.b), host.t.max(host.b));
-    let (nh, hh) = ((nb - nt).max(1.0), (hb - ht).max(1.0));
-    nh <= 0.8 * hh
-        && nb.min(hb) - nt.max(ht) >= 0.5 * nh
-        && note.l >= host.r - 0.5 * hh
-        && note.l <= host.r + hh
-}
-
-/// Reading order of the orphan cells `sorted` by (top, left), with a raised
-/// note moved behind its host line (#923). The note's top edge is above the
-/// host's, so the plain sort emitted `(Anm. 1)` ahead of the line it ends
-/// (`…besteht.` is the end of the line starting `und die Belegschaft`). The
-/// flags mark the cells that were moved, for the same-line merge below.
-fn place_raised_notes(sorted: Vec<&TextCell>) -> (Vec<&TextCell>, Vec<bool>) {
-    let n = sorted.len();
-    let mut out: Vec<&TextCell> = Vec::with_capacity(n);
-    let mut flags: Vec<bool> = Vec::with_capacity(n);
-    let mut held: Vec<&TextCell> = Vec::new();
-    for (i, &c) in sorted.iter().enumerate() {
-        // Release a held note the scan has passed without finding its host.
-        let mut k = 0;
-        while k < held.len() {
-            if c.t >= held[k].t.max(held[k].b) {
-                out.push(held.remove(k));
-                flags.push(false);
-            } else {
-                k += 1;
-            }
-        }
-        // A cell with a host line ahead of it (starting within its own band)
-        // waits for that host.
-        let waits = sorted[i + 1..]
-            .iter()
-            .take_while(|h| h.t < c.t.max(c.b))
-            .any(|h| is_note_of(c, h));
-        if waits {
-            held.push(c);
-            continue;
-        }
-        out.push(c);
-        flags.push(false);
-        let mut k = 0;
-        while k < held.len() {
-            if is_note_of(held[k], c) {
-                out.push(held.remove(k));
-                flags.push(true);
-            } else {
-                k += 1;
-            }
-        }
-    }
-    for c in held {
-        out.push(c);
-        flags.push(false);
-    }
-    (out, flags)
-}
-
 /// Append `text` regions for cells the layout left uncovered ("orphan cells"),
-/// the way docling's `LayoutPostprocessor` does (`create_orphan_clusters`): any
-/// non-empty cell that no kept region covers (>50% of the cell's area) becomes a
-/// text region of its own, so text the detector missed (a stray `.`, a small
-/// label) is still emitted instead of silently dropped. Adjacent orphan cells on a
-/// line are merged so a missed paragraph doesn't shatter into one block per line.
+/// the way docling's `LayoutPostprocessor` does (`create_orphan_clusters`): one
+/// text region per non-empty cell that no regular region covers (> 0.2 of the
+/// cell's area), at the cell's own box and in cell order, so text the detector
+/// missed (a stray `.`, a small label) is still emitted instead of silently
+/// dropped. Adjacent orphan cells are not merged, as docling does not.
 pub fn add_orphan_regions(regions: &mut Vec<Region>, cells: &[TextCell]) {
     // docling assigns each cell to its single best-overlapping cluster at
     // intersection-over-self > 0.2 and serializes exactly the assigned cells —
@@ -898,53 +825,19 @@ pub fn add_orphan_regions(regions: &mut Vec<Region>, cells: &[TextCell]) {
             .filter(|r| r.label != "picture" && !is_wrapper(r.label))
             .any(|r| inter(r, c.l, c.t, c.r, c.b) / ca > 0.2)
     };
-    // Collect orphan cells (non-empty, unassigned), in page order.
-    let mut orphans: Vec<&TextCell> = cells
+    let orphans: Vec<Region> = cells
         .iter()
         .filter(|c| !c.text.trim().is_empty() && !assigned(c))
-        .collect();
-    if orphans.is_empty() {
-        return;
-    }
-    orphans.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.l.total_cmp(&b.l)));
-    let (orphans, notes) = place_raised_notes(orphans);
-    // Merge cells that sit on the same line and nearly touch into one region, so a
-    // dropped multi-word line stays one block (docling's refinement merges these).
-    let mut merged: Vec<Region> = Vec::new();
-    for (k, c) in orphans.into_iter().enumerate() {
-        let mut h = (c.b - c.t).abs().max(1.0);
-        if let Some(last) = merged.last_mut() {
-            // A raised note is judged by its host line's height, not its own.
-            if notes[k] {
-                h = h.max((last.b - last.t).abs());
-            }
-            let same_line = (last.t - c.t).abs() < h * 0.5;
-            let touching = c.l <= last.r + h && c.l >= last.l - h;
-            // Both tolerances scale with the cell's own height, so a run set
-            // vertically (the arXiv stamp up the margin, #528 — a cell a few
-            // points wide and hundreds tall) would read as "on the line" of
-            // whatever precedes it and glue a whole column into one region.
-            // Lines of one row differ by a drop cap's few multiples at most.
-            let lh = (last.b - last.t).abs().max(1.0);
-            let comparable = h <= 4.0 * lh && lh <= 4.0 * h;
-            if same_line && touching && comparable {
-                last.l = last.l.min(c.l);
-                last.r = last.r.max(c.r);
-                last.t = last.t.min(c.t);
-                last.b = last.b.max(c.b);
-                continue;
-            }
-        }
-        merged.push(Region {
+        .map(|c| Region {
             label: "text",
             score: 0.0,
             l: c.l,
             t: c.t,
             r: c.r,
             b: c.b,
-        });
-    }
-    regions.extend(merged);
+        })
+        .collect();
+    regions.extend(orphans);
 }
 
 /// Demote a `picture` region that is really a **text panel** — a paragraph block
@@ -1423,8 +1316,9 @@ pub fn cluster_cids(regions: &[Region], cells: &[TextCell]) -> Vec<usize> {
 /// digits followed by `.`, e.g. `1. Undo/Redo` → `(1, "Undo/Redo")`. Returns
 /// `None` when the text doesn't start with `digits.`.
 /// docling's `ListItemMarkerProcessor` bullet patterns
-/// (`docling/models/postprocessing/list_marker_processor.py`), one glyph each.
-const LIST_BULLET_MARKERS: &str = "\u{2022}\u{2023}\u{25E6}\u{2043}\u{204C}\u{204D}\u{2219}\u{25AA}\u{25AB}\u{25CF}\u{25CB}-*+•·‣⁃►▶▸➤➢✓✔✗✘";
+/// (`docling/models/postprocessing/list_marker_processor.py`), one glyph each,
+/// the last eight being Symbol and Wingdings bullets as private-use code points.
+const LIST_BULLET_MARKERS: &str = "\u{2022}\u{2023}\u{25E6}\u{2043}\u{204C}\u{204D}\u{2219}\u{25AA}\u{25AB}\u{25CF}\u{25CB}-*+•·‣⁃►▶▸➤➢✓✔✗✘\u{F0B7}\u{F0A7}\u{F06E}\u{F076}\u{F0D8}\u{F0E0}\u{F0FC}\u{F0A8}";
 
 /// docling's numbered-marker patterns as byte-length scanners over the start
 /// of the text, in its first-wins order (the compound ones first, as they are
@@ -2053,7 +1947,7 @@ fn region_texts_keep_wrap(regions: &[Region], cells: &[TextCell]) -> Vec<String>
 /// A *regular* region in docling's sense — one that claims cells. Pictures and
 /// the wrappers (`table`, `document_index`, `form`, `key_value_region`) fill
 /// their cells from contained children instead.
-fn claims_cells(r: &Region) -> bool {
+pub(crate) fn claims_cells(r: &Region) -> bool {
     r.label != "picture" && !is_wrapper(r.label)
 }
 
@@ -2415,6 +2309,12 @@ pub fn fit_regions_to_cells(regions: &mut Vec<Region>, cells: &[TextCell]) {
         }
         let mut drop = drop.into_iter();
         fitted.retain(|_| !drop.next().expect("aligned"));
+        // Then docling's `_remove_overlapping_clusters` proper, on the fitted
+        // boxes: regions overlapping above 0.8 become the better one, its box
+        // the union (cells re-assigned by overlap on the next round).
+        let before = fitted.len();
+        merge_overlapping_regulars(&mut fitted);
+        changed |= fitted.len() != before;
         *regions = fitted;
         if !changed {
             break;
@@ -3824,7 +3724,16 @@ pub fn assemble_page(
                     }
                 }
             }
-            // text, caption, footnote → paragraph
+            // docling keeps the label of every caption cluster; the ones a
+            // graphic claimed were consumed above (`predict_to_captions`).
+            "caption" => nodes.push(located(
+                loc,
+                Node::Caption {
+                    text: md_escape(&text),
+                    href: None,
+                },
+            )),
+            // text, footnote → paragraph
             _ => {
                 // docling parity (`PageAssembleModel._match_hyperlink`): when
                 // link annotations cover ≥ half of the region's box, the
@@ -4058,7 +3967,18 @@ fn is_merge_trailer(n: &Node) -> bool {
         )
         || matches!(n, Node::Located { inner, .. } if matches!(inner.as_ref(), Node::Table(_)))
         || is_footnote_node(n)
+        || is_caption_node(n)
         || as_paragraph(n).is_some_and(looks_like_caption)
+}
+
+/// Whether a node is a caption item, looking through a [`Node::Located`]
+/// wrapper — one of docling's merge skip-labels.
+fn is_caption_node(n: &Node) -> bool {
+    let n = match n {
+        Node::Located { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    matches!(n, Node::Caption { .. })
 }
 
 /// Whether a node is a footnote item (a [`Node::LabeledText`] labelled
@@ -4113,14 +4033,18 @@ fn strip_wrap_marks(nodes: &mut [Node]) {
     }
 }
 
-pub(crate) fn merge_continuations(nodes: &mut Vec<Node>) {
-    merge_open_paragraphs(nodes);
+/// `require_page_break` is true when a layout stage ran (docling's per-page
+/// `reading_order::predict_merges` already joined what it joins on one page);
+/// false for the text-layer-only path, which has no layout and so still
+/// rejoins wrapped lines on one page.
+pub(crate) fn merge_continuations(nodes: &mut Vec<Node>, require_page_break: bool) {
+    merge_open_paragraphs(nodes, require_page_break);
     strip_wrap_marks(nodes);
 }
 
 /// [`merge_continuations`] without the final wrap-mark strip: the streaming
 /// buffer still holds open paragraphs a later page may continue.
-fn merge_open_paragraphs(nodes: &mut Vec<Node>) {
+fn merge_open_paragraphs(nodes: &mut Vec<Node>, require_page_break: bool) {
     let mut i = 0;
     while i + 1 < nodes.len() {
         let Some(a) = as_paragraph(&nodes[i]) else {
@@ -4148,17 +4072,29 @@ fn merge_open_paragraphs(nodes: &mut Vec<Node>) {
         while nodes.get(j).is_some_and(is_merge_trailer) {
             j += 1;
         }
-        // docling's continuation regex allows either case, but its merge runs
-        // over the pre-assembly element stream; at node level an uppercase
-        // start is overwhelmingly a new sentence/heading fragment (allowing it
+        // Deliberate divergence: docling's continuation regex allows either
+        // case (`[a-zA-Z\u00C0-\u024F]`), but at node level an uppercase start
+        // is overwhelmingly a new sentence/heading fragment (allowing it
         // swallowed 2305's formula blocks and redp's chapter openers), so the
-        // continuation stays lowercase-start here.
-        let cont = nodes.get(j).and_then(as_paragraph).is_some_and(|b| {
-            b.trim_start()
-                .chars()
-                .next()
-                .is_some_and(char::is_lowercase)
-        });
+        // continuation stays lowercase-start. Replaying the corpus with
+        // docling's class gave the same extents as this gate, so nothing is
+        // gained by the wider class.
+        // docling's `predict_merges` joins elements of one page only when the
+        // next is strictly to the right, which the per-page
+        // `reading_order::predict_merges` already did; with a layout stage a
+        // join needs the next paragraph on another page, a page marker between
+        // the two. Without one (text layer only) nothing joined them yet.
+        let next_page = !require_page_break
+            || nodes[i + 1..j]
+                .iter()
+                .any(|n| matches!(n, Node::PageInfo { .. }));
+        let cont = next_page
+            && nodes.get(j).and_then(as_paragraph).is_some_and(|b| {
+                b.trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_lowercase)
+            });
         if cont {
             let a = as_paragraph(&nodes[i]).unwrap().trim_end().to_string();
             let b = as_paragraph(&nodes[j]).unwrap().trim_start().to_string();
@@ -4226,12 +4162,15 @@ fn hold_start(nodes: &[Node]) -> usize {
 /// [`merge_continuations`] once over the whole document.
 pub(crate) struct StreamAssembler {
     pending: Vec<Node>,
+    /// As in [`merge_continuations`]: false for the text-layer-only path.
+    require_page_break: bool,
 }
 
 impl StreamAssembler {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(require_page_break: bool) -> Self {
         Self {
             pending: Vec::new(),
+            require_page_break,
         }
     }
 
@@ -4239,7 +4178,7 @@ impl StreamAssembler {
     /// now-final prefix to emit (possibly empty).
     pub(crate) fn push(&mut self, mut nodes: Vec<Node>) -> Vec<Node> {
         self.pending.append(&mut nodes);
-        merge_open_paragraphs(&mut self.pending);
+        merge_open_paragraphs(&mut self.pending, self.require_page_break);
         let cut = hold_start(&self.pending);
         let tail = self.pending.split_off(cut);
         let mut done = std::mem::replace(&mut self.pending, tail);
@@ -4257,10 +4196,7 @@ impl StreamAssembler {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        cells_text, clean_text, is_note_of, looks_like_note_call, merge_overlapping_regulars,
-        reclaim_heading_body_footers,
-    };
+    use super::{cells_text, clean_text, merge_overlapping_regulars, reclaim_heading_body_footers};
 
     /// docling drops a picture covering > 90 % of the page (its labels then
     /// read out as text); a dominant-but-not-full figure and any other label
@@ -4412,6 +4348,48 @@ mod tests {
         assert_eq!(json["texts"][idx]["text"], "in-figure callout");
         assert_eq!(json["texts"][idx]["parent"]["$ref"], "#/pictures/0");
         assert_eq!(json["texts"][idx]["content_layer"], "body");
+    }
+
+    /// docling keeps the label of every caption cluster: one no graphic claims
+    /// (`predict_to_captions` found none) is a `caption` item, not a text item,
+    /// and a paragraph's merge looks past it like any caption.
+    #[test]
+    fn an_unpaired_caption_stays_a_caption() {
+        let cells = vec![cell("Overview of the plan", 10.0, 10.0, 90.0, 20.0)];
+        let regions = vec![region("caption", 0.9, 10.0, 10.0, 90.0, 20.0)];
+        let page = PdfPage::from_cells(200.0, 200.0, 2.0, cells);
+        let (nodes, _) = super::assemble_page(&page, regions, &[None], &[None], None);
+        let captions: Vec<&str> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Located { inner, .. } => match inner.as_ref() {
+                    Node::Caption { text, .. } => Some(text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(captions, ["Overview of the plan"]);
+
+        let para = |t: &str| Node::Paragraph { text: t.into() };
+        let mut nodes = vec![
+            para("a sentence that goes on"),
+            Node::Caption {
+                text: "Overview of the plan".into(),
+                href: None,
+            },
+            Node::PageInfo {
+                page_no: 2,
+                width: 100.0,
+                height: 100.0,
+            },
+            para("and ends here."),
+        ];
+        super::merge_continuations(&mut nodes, true);
+        assert_eq!(nodes.len(), 3, "{nodes:?}");
+        assert!(
+            matches!(&nodes[0], Node::Paragraph { text } if text == "a sentence that goes on and ends here.")
+        );
     }
 
     /// docling#3906's concern, pinned on our side: a picture detected fully
@@ -5117,6 +5095,34 @@ mod tests {
         }
     }
 
+    /// docling's `intersection_over_self` divides by the child's true area (0
+    /// for an empty box), with no 1 pt² floor: a 0.5 pt² label inside a
+    /// picture or a table is contained.
+    #[test]
+    fn containment_uses_the_childs_true_area() {
+        let mut regions = vec![
+            region("picture", 0.9, 0.0, 0.0, 100.0, 100.0),
+            region("text", 0.9, 10.0, 10.0, 11.0, 10.5),
+        ];
+        assert_eq!(super::picture_parents(&regions), [None, Some(0)]);
+        regions[0].label = "table";
+        super::drop_contained_regulars(&mut regions);
+        assert_eq!(
+            regions.len(),
+            1,
+            "the tiny label inside the table is dropped"
+        );
+        // An empty box has no area to be inside with: never contained.
+        let mut regions = vec![
+            region("picture", 0.9, 0.0, 0.0, 100.0, 100.0),
+            region("text", 0.9, 10.0, 10.0, 10.0, 12.0),
+        ];
+        assert_eq!(super::picture_parents(&regions), [None, None]);
+        regions[0].label = "table";
+        super::drop_contained_regulars(&mut regions);
+        assert_eq!(regions.len(), 2);
+    }
+
     #[test]
     fn resolve_collapses_nested_code_keeping_the_larger_box() {
         // A tight high-score `code` box and a taller lower-score near-duplicate that
@@ -5308,6 +5314,26 @@ mod tests {
         );
     }
 
+    /// docling 2.145's bullet pattern for Symbol and Wingdings bullets as the
+    /// fonts' private-use code points (`U+F0B7` is Symbol's bullet): the glyph
+    /// is the marker, not part of the text.
+    #[test]
+    fn private_use_symbol_bullets_are_markers() {
+        for glyph in [
+            '\u{F0B7}', '\u{F0A7}', '\u{F06E}', '\u{F076}', '\u{F0D8}', '\u{F0E0}', '\u{F0FC}',
+            '\u{F0A8}',
+        ] {
+            let input = format!("{glyph} c");
+            assert_eq!(
+                super::split_list_marker(&input),
+                Some((&input[..glyph.len_utf8()], "c", false)),
+                "{glyph:?}"
+            );
+        }
+        assert_eq!(super::split_list_marker("1. a"), Some(("1.", "a", true)));
+        assert_eq!(super::split_list_marker("a) b"), Some(("a)", "b", true)));
+    }
+
     /// A `case_auto` marker is printed once: it rides in the item's text, so
     /// the Markdown serializer — which applies docling-core's AUTO rule to a
     /// marker it is handed — must not be handed it too (`- (1) (1) text`, the
@@ -5448,13 +5474,25 @@ mod tests {
         Node::Paragraph { text: text.into() }
     }
 
+    fn page() -> Node {
+        Node::PageInfo {
+            page_no: 2,
+            width: 100.0,
+            height: 100.0,
+        }
+    }
+
     /// Run a node sequence through [`StreamAssembler`] with the given page splits
     /// and assert the flushed result equals one-shot [`merge_continuations`].
     fn assert_stream_eq(nodes: &[Node], splits: &[usize]) {
-        let mut want = nodes.to_vec();
-        merge_continuations(&mut want);
+        assert_stream_eq_with(nodes, splits, true);
+    }
 
-        let mut asm = StreamAssembler::new();
+    fn assert_stream_eq_with(nodes: &[Node], splits: &[usize], require_page_break: bool) {
+        let mut want = nodes.to_vec();
+        merge_continuations(&mut want, require_page_break);
+
+        let mut asm = StreamAssembler::new(require_page_break);
         let mut got = Vec::new();
         let mut start = 0;
         for &end in splits {
@@ -5466,16 +5504,80 @@ mod tests {
         assert_eq!(got, want, "stream assembly diverged (splits={splits:?})");
     }
 
+    /// docling's `predict_merges` joins a text element with the next one only
+    /// when the next is on another page or strictly to the right (the latter
+    /// is the per-page `reading_order::predict_merges`). Two lowercase-start
+    /// paragraphs one above the other on a page stay two; across a page break
+    /// they join.
+    #[test]
+    fn paragraphs_merge_only_across_a_page_break() {
+        let mut same_page = vec![para("the definition of"), para("lists in scope")];
+        merge_continuations(&mut same_page, true);
+        assert_eq!(
+            same_page,
+            [para("the definition of"), para("lists in scope")]
+        );
+
+        let mut across = vec![para("the definition of"), page(), para("lists in scope")];
+        merge_continuations(&mut across, true);
+        assert_eq!(across, [para("the definition of lists in scope"), page()]);
+    }
+
+    /// Without a layout stage (text layer only) nothing joined wrapped lines
+    /// on one page yet, so `require_page_break = false` still joins them.
+    #[test]
+    fn text_layer_only_still_rejoins_lines_on_one_page() {
+        let mut nodes = vec![para("the definition of"), para("lists in scope")];
+        merge_continuations(&mut nodes, false);
+        assert_eq!(nodes, [para("the definition of lists in scope")]);
+    }
+
+    /// #919/#920 across the page break, where a join still happens (the text
+    /// layer's one-page cases of these joined wrapped lines on one page, which
+    /// docling's `predict_merges` does not): a soft or hard hyphen before a
+    /// lowercase continuation fuses the word; before a conjunction the
+    /// elliptical compound keeps its hyphen and space.
+    #[test]
+    fn hyphenated_words_fuse_across_a_page_break() {
+        let join = |a: &str, b: &str| {
+            let mut nodes = vec![para(a), page(), para(b)];
+            merge_continuations(&mut nodes, true);
+            nodes
+        };
+        assert_eq!(
+            join("Die Veroeffent\u{ad}", "lichung der Verordnung")[0],
+            para("Die Veroeffentlichung der Verordnung")
+        );
+        assert_eq!(
+            join("Die Veroeffent-", "lichung der Verordnung")[0],
+            para("Die Veroeffentlichung der Verordnung")
+        );
+        assert_eq!(
+            join("Es gelten die Warte-", "und Behaltefristen")[0],
+            para("Es gelten die Warte- und Behaltefristen")
+        );
+    }
+
+    /// The text-layer-only streaming path equals the one-shot text-only merge:
+    /// wrapped lines on one page still rejoin.
+    #[test]
+    fn stream_assembler_text_only_matches_merge_continuations() {
+        let nodes = [para("the definition of"), para("lists in scope")];
+        assert_stream_eq_with(&nodes, &[], false);
+        assert_stream_eq_with(&nodes, &[1], false);
+    }
+
     #[test]
     fn stream_assembler_matches_merge_continuations() {
         // Open fragment + lowercase continuation split across a page boundary.
-        let cross = [para("the definition of"), para("lists in scope")];
+        let cross = [para("the definition of"), page(), para("lists in scope")];
         assert_stream_eq(&cross, &[1]);
         assert_stream_eq(&cross, &[]);
 
         // Continuation that wraps around a figure (+ its caption) on the boundary.
         let wrap = [
             para("the wing type that is"),
+            page(),
             Node::Picture {
                 caption: None,
                 caption_href: None,
@@ -5508,7 +5610,9 @@ mod tests {
         // A chain across three pages: each page is one open lowercase fragment.
         let chain = [
             para("alpha beta"),
+            page(),
             para("gamma delta"),
+            page(),
             para("epsilon zeta"),
         ];
         assert_stream_eq(&chain, &[1, 2]);
@@ -5911,39 +6015,30 @@ mod tests {
         assert_eq!(super::strip_checkbox_glyph("No box"), "No box");
     }
 
+    /// docling's `create_orphan_clusters`: one text cluster per unassigned
+    /// non-empty cell, at the cell's box, in cell order. Two orphan cells on
+    /// one line stay two, a raised note call included.
     #[test]
-    fn only_note_calls_move_behind_their_line() {
-        for t in ["(Anm. 1)", "[3]", "12", "*", "†", "¹²", "1,2"] {
-            assert!(looks_like_note_call(t), "{t}");
-        }
-        // Figure labels a size smaller than their neighbours stay put.
-        for t in [
-            "be",
-            "perfect",
-            "C",
-            "apply",
-            "RoPE",
-            "",
-            ",",
-            "(this is a long aside)",
-        ] {
-            assert!(!looks_like_note_call(t), "{t}");
-        }
-        let cell = |text: &str, l: f32, t: f32, r: f32, b: f32| TextCell {
-            text: text.into(),
-            l,
-            t,
-            r,
-            b,
-        };
-        let host = cell("und die Belegschaft besteht.", 100.0, 100.0, 300.0, 112.0);
-        assert!(is_note_of(
-            &cell("(Anm. 1)", 302.0, 98.0, 330.0, 106.0),
-            &host
-        ));
-        assert!(!is_note_of(
-            &cell("perfect", 302.0, 98.0, 330.0, 106.0),
-            &host
-        ));
+    fn each_orphan_cell_is_its_own_text_region() {
+        let cells = vec![
+            cell("first", 10.0, 100.0, 40.0, 110.0),
+            cell("second", 44.0, 100.0, 80.0, 110.0),
+            cell("  ", 90.0, 100.0, 95.0, 110.0),
+            cell("1", 82.0, 98.0, 86.0, 104.0),
+        ];
+        let mut regions = Vec::new();
+        super::add_orphan_regions(&mut regions, &cells);
+        let got: Vec<_> = regions
+            .iter()
+            .map(|r| (r.label, r.l, r.t, r.r, r.b))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("text", 10.0, 100.0, 40.0, 110.0),
+                ("text", 44.0, 100.0, 80.0, 110.0),
+                ("text", 82.0, 98.0, 86.0, 104.0),
+            ]
+        );
     }
 }

@@ -426,7 +426,7 @@ pub fn convert_text_layer_pages_opts(
             )));
         }
     }
-    assemble::merge_continuations(&mut doc.nodes);
+    assemble::merge_continuations(&mut doc.nodes, false);
     // Grown a page at a time, the node vector can be up to half spare
     // capacity — hundreds of MB on a long document, held for its lifetime.
     doc.nodes.shrink_to_fit();
@@ -3478,7 +3478,7 @@ impl Pipeline {
                 Ok(())
             },
         )?;
-        assemble::merge_continuations(&mut doc.nodes);
+        assemble::merge_continuations(&mut doc.nodes, false);
         self.apply_heading_hierarchy(&mut doc.nodes, Some(bytes));
         doc.confidence = Some(docling_core::ConfidenceReport::from_pages(confs));
         Ok((doc, done, timed_out))
@@ -3536,7 +3536,7 @@ impl Pipeline {
                 Ok(())
             },
         )?;
-        assemble::merge_continuations(&mut doc.nodes);
+        assemble::merge_continuations(&mut doc.nodes, true);
         self.apply_heading_hierarchy(&mut doc.nodes, Some(bytes));
         doc.confidence = Some(confidence_report(confs, ocr_cells_by_page));
         Ok((doc, done, timed_out))
@@ -3751,7 +3751,7 @@ impl Pipeline {
             confs.insert(idx + 1, conf);
             ocr_cells_by_page.insert(idx + 1, ocr_cells);
         }
-        assemble::merge_continuations(&mut doc.nodes);
+        assemble::merge_continuations(&mut doc.nodes, true);
         self.apply_heading_hierarchy(&mut doc.nodes, Some(bytes));
         doc.confidence = Some(confidence_report(confs, ocr_cells_by_page));
         let timed_out = timed_out.load(std::sync::atomic::Ordering::Relaxed);
@@ -3831,7 +3831,7 @@ impl Pipeline {
     where
         F: FnMut(Vec<Node>, Vec<(String, String)>) -> Result<(), PdfError>,
     {
-        let mut asm = assemble::StreamAssembler::new();
+        let mut asm = assemble::StreamAssembler::new(false);
         let images = self.images;
         let progress = self.progress.clone();
         let mut done = 0usize;
@@ -3875,7 +3875,7 @@ impl Pipeline {
     where
         F: FnMut(Vec<Node>, Vec<(String, String)>) -> Result<(), PdfError>,
     {
-        let mut asm = assemble::StreamAssembler::new();
+        let mut asm = assemble::StreamAssembler::new(true);
         let render_image = !self.no_ocr;
         let bitmap = self.bitmap_render();
         let extract_text = self.extract_text_layer();
@@ -3949,7 +3949,7 @@ impl Pipeline {
         let (res_tx, res_rx) = sync_channel::<Result<(usize, PageOut), PdfError>>(n_workers * 2);
 
         let mut workers = std::mem::take(&mut self.pool);
-        let mut asm = assemble::StreamAssembler::new();
+        let mut asm = assemble::StreamAssembler::new(true);
         let mut first_err: Option<PdfError> = None;
         let mut timed_out = false;
         let mut done = 0usize;
@@ -4190,7 +4190,7 @@ impl Pipeline {
                 });
             }
         }
-        assemble::merge_continuations(&mut doc.nodes);
+        assemble::merge_continuations(&mut doc.nodes, true);
         // No PDF behind these pages (images, METS): the heading-hierarchy
         // stage degrades to the numbering signal — exactly docling without
         // an outline or parsed pages.
