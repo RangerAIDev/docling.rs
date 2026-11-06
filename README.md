@@ -1,3 +1,5 @@
+> **Ranger fork.** This is RangerAIDev's fork of docling.rs, on branch `ranger/patches` (upstream v2.66.0 plus our fixes). See [RANGER_FORK.md](RANGER_FORK.md) for what we changed and why. Upstream: [docling-project/docling.rs](https://github.com/docling-project/docling.rs).
+
 # docling.rs
 
 <p align="center">
