@@ -258,6 +258,32 @@ mod regular_overlap {
         assert_eq!(kept.len(), 2, "kept: {kept:?}");
     }
 
+    /// docling's regular-cluster loop removes clusters whose boxes, fitted to
+    /// their cells, overlap (IoU or containment above 0.8) and keeps the
+    /// better one with both clusters' cells. One line drawn twice, slightly
+    /// offset, is split between two boxes that way and must read once.
+    #[test]
+    fn clusters_fitted_to_nearly_the_same_box_become_one() {
+        let cells = vec![cell(0.0, 10.0, 100.0, 30.0), cell(0.0, 12.0, 100.0, 32.0)];
+        let regions = vec![
+            text(0.9, 0.0, 0.0, 100.0, 25.0),
+            text(0.6, 0.0, 15.0, 100.0, 40.0),
+        ];
+        let kept = super::refine_regions(regions, &cells, 200.0, 200.0);
+        assert_eq!(kept.len(), 1, "kept: {kept:?}");
+        assert_eq!((kept[0].t, kept[0].b), (10.0, 32.0), "the cells' union");
+    }
+
+    /// docling's `regular_index` holds the model's clusters only, so two orphan
+    /// clusters (cells the model missed) never meet in
+    /// `_remove_overlapping_clusters`: a line drawn twice, offset, stays two.
+    #[test]
+    fn two_overlapping_orphans_stay_two_regions() {
+        let cells = vec![cell(0.0, 10.0, 100.0, 30.0), cell(0.0, 12.0, 100.0, 32.0)];
+        let kept = super::refine_regions(Vec::new(), &cells, 200.0, 200.0);
+        assert_eq!(kept.len(), 2, "kept: {kept:?}");
+    }
+
     /// docling makes a regular cluster a child of a table only when its box,
     /// fitted to its cells, is more than 80 % inside the table
     /// (`_process_special_clusters` runs after the fitting loop). This text
