@@ -4911,7 +4911,18 @@ fn is_merge_trailer(n: &Node) -> bool {
         )
         || matches!(n, Node::Located { inner, .. } if matches!(inner.as_ref(), Node::Table(_)))
         || is_footnote_node(n)
+        || is_caption_node(n)
         || as_paragraph(n).is_some_and(looks_like_caption)
+}
+
+/// Whether a node is a caption item, looking through a [`Node::Located`]
+/// wrapper — one of docling's merge skip-labels.
+fn is_caption_node(n: &Node) -> bool {
+    let n = match n {
+        Node::Located { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    matches!(n, Node::Caption { .. })
 }
 
 /// Whether a node is a footnote item (a [`Node::LabeledText`] labelled
@@ -5370,6 +5381,48 @@ mod tests {
         assert_eq!(json["texts"][idx]["text"], "in-figure callout");
         assert_eq!(json["texts"][idx]["parent"]["$ref"], "#/pictures/0");
         assert_eq!(json["texts"][idx]["content_layer"], "body");
+    }
+
+    /// docling keeps the label of every caption cluster: one no graphic claims
+    /// (`predict_to_captions` found none) is a `caption` item, not a text item,
+    /// and a paragraph's merge looks past it like any caption.
+    #[test]
+    fn an_unpaired_caption_stays_a_caption() {
+        let cells = vec![cell("Overview of the plan", 10.0, 10.0, 90.0, 20.0)];
+        let regions = vec![region("caption", 0.9, 10.0, 10.0, 90.0, 20.0)];
+        let page = PdfPage::from_cells(200.0, 200.0, 2.0, cells);
+        let (nodes, _) = super::assemble_page(&page, regions, &[None], &[None], None);
+        let captions: Vec<&str> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Located { inner, .. } => match inner.as_ref() {
+                    Node::Caption { text, .. } => Some(text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(captions, ["Overview of the plan"]);
+
+        let para = |t: &str| Node::Paragraph { text: t.into() };
+        let mut nodes = vec![
+            para("a sentence that goes on"),
+            Node::Caption {
+                text: "Overview of the plan".into(),
+                href: None,
+            },
+            Node::PageInfo {
+                page_no: 2,
+                width: 100.0,
+                height: 100.0,
+            },
+            para("and ends here."),
+        ];
+        super::merge_continuations(&mut nodes, super::Continuations::AcrossPages);
+        assert_eq!(nodes.len(), 3, "{nodes:?}");
+        assert!(
+            matches!(&nodes[0], Node::Paragraph { text } if text == "a sentence that goes on and ends here.")
+        );
     }
 
     /// docling#3906's concern, pinned on our side: a picture detected fully
