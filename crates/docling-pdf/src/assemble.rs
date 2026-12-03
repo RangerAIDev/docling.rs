@@ -823,98 +823,12 @@ pub fn layout_cell_coverage(regions: &[Region], cells: &[TextCell]) -> f32 {
     }
 }
 
-/// Whether a run reads as a note call: a number or reference mark
-/// (`1`, `12`, `*`, `†`, `¹`), or a short bracketed note (`(Anm. 1)`, `[3]`).
-/// Geometry alone is not enough: a figure's labels come in every size, and
-/// moving a smaller word behind the larger one beside it scrambled the
-/// figure text (`The Law will will never perfect be`, the OTSL rows run
-/// together) — the PDF snapshots of three figures.
-fn looks_like_note_call(text: &str) -> bool {
-    let t = text.trim();
-    let n = t.chars().count();
-    if n == 0 || n > 16 {
-        return false;
-    }
-    let mark = |c: char| c.is_ascii_digit() || "*†‡§¶#,⁰¹²³⁴⁵⁶⁷⁸⁹".contains(c);
-    // `1,2` is two calls; a lone comma is punctuation.
-    (t.chars().all(mark) && t.chars().any(|c| c != ','))
-        || matches!(
-            (t.chars().next(), t.chars().last()),
-            (Some('('), Some(')')) | (Some('['), Some(']'))
-        )
-}
-
-/// Does `note` — a small run raised above its line (a footnote call, `(Anm. 1)`)
-/// — sit at the right end of `host`'s line?
-fn is_note_of(note: &TextCell, host: &TextCell) -> bool {
-    if !looks_like_note_call(&note.text) {
-        return false;
-    }
-    let (nt, nb) = (note.t.min(note.b), note.t.max(note.b));
-    let (ht, hb) = (host.t.min(host.b), host.t.max(host.b));
-    let (nh, hh) = ((nb - nt).max(1.0), (hb - ht).max(1.0));
-    nh <= 0.8 * hh
-        && nb.min(hb) - nt.max(ht) >= 0.5 * nh
-        && note.l >= host.r - 0.5 * hh
-        && note.l <= host.r + hh
-}
-
-/// Reading order of the orphan cells `sorted` by (top, left), with a raised
-/// note moved behind its host line (#923). The note's top edge is above the
-/// host's, so the plain sort emitted `(Anm. 1)` ahead of the line it ends
-/// (`…besteht.` is the end of the line starting `und die Belegschaft`). The
-/// flags mark the cells that were moved, for the same-line merge below.
-fn place_raised_notes(sorted: Vec<&TextCell>) -> (Vec<&TextCell>, Vec<bool>) {
-    let n = sorted.len();
-    let mut out: Vec<&TextCell> = Vec::with_capacity(n);
-    let mut flags: Vec<bool> = Vec::with_capacity(n);
-    let mut held: Vec<&TextCell> = Vec::new();
-    for (i, &c) in sorted.iter().enumerate() {
-        // Release a held note the scan has passed without finding its host.
-        let mut k = 0;
-        while k < held.len() {
-            if c.t >= held[k].t.max(held[k].b) {
-                out.push(held.remove(k));
-                flags.push(false);
-            } else {
-                k += 1;
-            }
-        }
-        // A cell with a host line ahead of it (starting within its own band)
-        // waits for that host.
-        let waits = sorted[i + 1..]
-            .iter()
-            .take_while(|h| h.t < c.t.max(c.b))
-            .any(|h| is_note_of(c, h));
-        if waits {
-            held.push(c);
-            continue;
-        }
-        out.push(c);
-        flags.push(false);
-        let mut k = 0;
-        while k < held.len() {
-            if is_note_of(held[k], c) {
-                out.push(held.remove(k));
-                flags.push(true);
-            } else {
-                k += 1;
-            }
-        }
-    }
-    for c in held {
-        out.push(c);
-        flags.push(false);
-    }
-    (out, flags)
-}
-
 /// Append `text` regions for cells the layout left uncovered ("orphan cells"),
-/// the way docling's `LayoutPostprocessor` does (`create_orphan_clusters`): any
-/// non-empty cell that no kept region covers (>50% of the cell's area) becomes a
-/// text region of its own, so text the detector missed (a stray `.`, a small
-/// label) is still emitted instead of silently dropped. Adjacent orphan cells on a
-/// line are merged so a missed paragraph doesn't shatter into one block per line.
+/// the way docling's `LayoutPostprocessor` does (`create_orphan_clusters`): one
+/// text region per non-empty cell that no regular region covers (> 0.2 of the
+/// cell's area), at the cell's own box and in cell order, so text the detector
+/// missed (a stray `.`, a small label) is still emitted instead of silently
+/// dropped. Adjacent orphan cells are not merged, as docling does not.
 pub fn add_orphan_regions(regions: &mut Vec<Region>, cells: &[TextCell]) {
     // docling assigns each cell to its single best-overlapping cluster at
     // intersection-over-self > 0.2 and serializes exactly the assigned cells —
@@ -943,53 +857,19 @@ pub fn add_orphan_regions(regions: &mut Vec<Region>, cells: &[TextCell]) {
             .filter(|r| r.label != "picture" && !is_wrapper(r.label))
             .any(|r| inter(r, c.l, c.t, c.r, c.b) / ca > 0.2)
     };
-    // Collect orphan cells (non-empty, unassigned), in page order.
-    let mut orphans: Vec<&TextCell> = cells
+    let orphans: Vec<Region> = cells
         .iter()
         .filter(|c| !c.text.trim().is_empty() && !assigned(c))
-        .collect();
-    if orphans.is_empty() {
-        return;
-    }
-    orphans.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.l.total_cmp(&b.l)));
-    let (orphans, notes) = place_raised_notes(orphans);
-    // Merge cells that sit on the same line and nearly touch into one region, so a
-    // dropped multi-word line stays one block (docling's refinement merges these).
-    let mut merged: Vec<Region> = Vec::new();
-    for (k, c) in orphans.into_iter().enumerate() {
-        let mut h = (c.b - c.t).abs().max(1.0);
-        if let Some(last) = merged.last_mut() {
-            // A raised note is judged by its host line's height, not its own.
-            if notes[k] {
-                h = h.max((last.b - last.t).abs());
-            }
-            let same_line = (last.t - c.t).abs() < h * 0.5;
-            let touching = c.l <= last.r + h && c.l >= last.l - h;
-            // Both tolerances scale with the cell's own height, so a run set
-            // vertically (the arXiv stamp up the margin, #528 — a cell a few
-            // points wide and hundreds tall) would read as "on the line" of
-            // whatever precedes it and glue a whole column into one region.
-            // Lines of one row differ by a drop cap's few multiples at most.
-            let lh = (last.b - last.t).abs().max(1.0);
-            let comparable = h <= 4.0 * lh && lh <= 4.0 * h;
-            if same_line && touching && comparable {
-                last.l = last.l.min(c.l);
-                last.r = last.r.max(c.r);
-                last.t = last.t.min(c.t);
-                last.b = last.b.max(c.b);
-                continue;
-            }
-        }
-        merged.push(Region {
+        .map(|c| Region {
             label: "text",
             score: 0.0,
             l: c.l,
             t: c.t,
             r: c.r,
             b: c.b,
-        });
-    }
-    regions.extend(merged);
+        })
+        .collect();
+    regions.extend(orphans);
 }
 
 /// Demote a `picture` region that is really a **text panel** — a paragraph block
@@ -5266,10 +5146,7 @@ impl StreamAssembler {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        cells_text, clean_text, is_note_of, looks_like_note_call, merge_overlapping_regulars,
-        reclaim_heading_body_footers,
-    };
+    use super::{cells_text, clean_text, merge_overlapping_regulars, reclaim_heading_body_footers};
 
     /// docling drops a picture covering > 90 % of the page (its labels then
     /// read out as text); a dominant-but-not-full figure and any other label
@@ -8176,40 +8053,31 @@ mod tests {
         assert_eq!(super::strip_checkbox_glyph("No box"), "No box");
     }
 
+    /// docling's `create_orphan_clusters`: one text cluster per unassigned
+    /// non-empty cell, at the cell's box, in cell order. Two orphan cells on
+    /// one line stay two, a raised note call included.
     #[test]
-    fn only_note_calls_move_behind_their_line() {
-        for t in ["(Anm. 1)", "[3]", "12", "*", "†", "¹²", "1,2"] {
-            assert!(looks_like_note_call(t), "{t}");
-        }
-        // Figure labels a size smaller than their neighbours stay put.
-        for t in [
-            "be",
-            "perfect",
-            "C",
-            "apply",
-            "RoPE",
-            "",
-            ",",
-            "(this is a long aside)",
-        ] {
-            assert!(!looks_like_note_call(t), "{t}");
-        }
-        let cell = |text: &str, l: f32, t: f32, r: f32, b: f32| TextCell {
-            text: text.into(),
-            l,
-            t,
-            r,
-            b,
-        };
-        let host = cell("und die Belegschaft besteht.", 100.0, 100.0, 300.0, 112.0);
-        assert!(is_note_of(
-            &cell("(Anm. 1)", 302.0, 98.0, 330.0, 106.0),
-            &host
-        ));
-        assert!(!is_note_of(
-            &cell("perfect", 302.0, 98.0, 330.0, 106.0),
-            &host
-        ));
+    fn each_orphan_cell_is_its_own_text_region() {
+        let cells = vec![
+            cell("first", 10.0, 100.0, 40.0, 110.0),
+            cell("second", 44.0, 100.0, 80.0, 110.0),
+            cell("  ", 90.0, 100.0, 95.0, 110.0),
+            cell("1", 82.0, 98.0, 86.0, 104.0),
+        ];
+        let mut regions = Vec::new();
+        super::add_orphan_regions(&mut regions, &cells);
+        let got: Vec<_> = regions
+            .iter()
+            .map(|r| (r.label, r.l, r.t, r.r, r.b))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("text", 10.0, 100.0, 40.0, 110.0),
+                ("text", 44.0, 100.0, 80.0, 110.0),
+                ("text", 82.0, 98.0, 86.0, 104.0),
+            ]
+        );
     }
 
     /// docling#3929 `TestSanitizeTextArabicPresentationForms` (#1001): shaped
