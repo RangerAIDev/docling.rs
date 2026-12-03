@@ -2229,7 +2229,7 @@ fn region_texts_keep_wrap(regions: &[Region], cells: &[TextCell]) -> Vec<String>
 /// A *regular* region in docling's sense — one that claims cells. Pictures and
 /// the wrappers (`table`, `document_index`, `form`, `key_value_region`) fill
 /// their cells from contained children instead.
-fn claims_cells(r: &Region) -> bool {
+pub(crate) fn claims_cells(r: &Region) -> bool {
     r.label != "picture" && !is_wrapper(r.label)
 }
 
