@@ -2874,7 +2874,23 @@ pub fn fit_regions_to_cells(regions: &mut Vec<Region>, cells: &[TextCell]) {
         // the union (cells re-assigned by overlap on the next round).
         // The raw boxes stay aligned with the regions they belong to (upstream
         // 7b714068 tracks them for the orphan fold above).
-        let merged = merge_overlap_groups(&mut fitted, |_, _| true);
+        // A region's partners are the model regions whose *raw* box its
+        // fitted box touches, as docling's `regular_index` is an R-tree of the
+        // raw model clusters (`find_candidates` queries it with the current
+        // box): a fitted box that grew past where its raw box stops does not
+        // take a region in (upstream 7b714068's rule for the orphan fold).
+        type Edges = (f32, f32, f32, f32);
+        let gate: Vec<(bool, Edges, Edges)> = fitted
+            .iter()
+            .zip(&fitted_raw)
+            .map(|(r, &rb)| (is_orphan(r), rb, (r.l, r.t, r.r, r.b)))
+            .collect();
+        let reaches = |a: usize, b: usize| {
+            let (orphan, (rl, rt, rr, rb), _) = gate[a];
+            let (_, _, (l, t, r, bb)) = gate[b];
+            !orphan && rr.min(r) >= rl.max(l) && rb.min(bb) >= rt.max(t)
+        };
+        let merged = merge_overlap_groups(&mut fitted, |a, b| reaches(a, b) || reaches(b, a));
         changed |= merged.iter().any(|&d| d);
         let mut keep = merged.iter().map(|&d| !d);
         fitted_raw.retain(|_| keep.next().expect("aligned"));
