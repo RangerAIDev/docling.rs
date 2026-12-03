@@ -197,6 +197,10 @@ fn remove_overlapping_specials(
     regions.retain(|_| !keep_iter.next().expect("aligned"));
 }
 
+fn is_orphan(r: &Region) -> bool {
+    r.score == 0.0 && r.label == "text"
+}
+
 /// docling's `_remove_overlapping_clusters("regular")` for what [`greedy`]
 /// leaves standing, run on OCR'd pages before the region-scoped OCR (found
 /// with #471's synthetic scan: every line of the page came out twice).
@@ -224,11 +228,26 @@ fn remove_overlapping_specials(
 /// single crop still covers every merged line. Pictures and wrappers are not
 /// regulars and are left alone ([`dedup_pictures`], [`resolve`]).
 pub(crate) fn merge_overlapping_regulars(regions: &mut Vec<Region>) {
+    let drop = merge_overlap_groups(regions, |_, _| true);
+    let mut keep_iter = drop.into_iter();
+    regions.retain(|_| !keep_iter.next().expect("aligned"));
+}
+
+/// The grouping behind [`merge_overlapping_regulars`], for a caller that keeps
+/// a vector aligned with `regions` ([`fit_regions_to_cells`]' raw boxes):
+/// regulars `a` and `b` (indices into `regions`) for which `may_pair(a, b)`
+/// holds are grouped when they overlap above 0.8, each group's survivor takes
+/// the union box, and the returned mask (one entry per region) marks the
+/// losers for the caller to drop.
+fn merge_overlap_groups(
+    regions: &mut [Region],
+    may_pair: impl Fn(usize, usize) -> bool,
+) -> Vec<bool> {
     let idx: Vec<usize> = (0..regions.len())
         .filter(|&i| regions[i].label != "picture" && !is_wrapper(regions[i].label))
         .collect();
     if idx.len() < 2 {
-        return;
+        return vec![false; regions.len()];
     }
     let mut parent: Vec<usize> = (0..idx.len()).collect();
     fn find(parent: &mut [usize], i: usize) -> usize {
@@ -247,6 +266,11 @@ pub(crate) fn merge_overlapping_regulars(regions: &mut Vec<Region>) {
     for a in 0..idx.len() {
         for b in (a + 1)..idx.len() {
             let (ra, rb) = (&regions[idx[a]], &regions[idx[b]]);
+            // docling's `regular_index` holds the model's clusters only, so two
+            // orphans (score 0.0, from `add_orphan_regions`) never meet.
+            if (is_orphan(ra) && is_orphan(rb)) || !may_pair(idx[a], idx[b]) {
+                continue;
+            }
             let i = inter(ra, rb.l, rb.t, rb.r, rb.b);
             let aa = area(ra.l, ra.t, ra.r, ra.b).max(f32::EPSILON);
             let ba = area(rb.l, rb.t, rb.r, rb.b).max(f32::EPSILON);
@@ -334,8 +358,7 @@ pub(crate) fn merge_overlapping_regulars(regions: &mut Vec<Region>) {
         let k = &mut regions[i];
         (k.l, k.t, k.r, k.b) = (l, t, r, b);
     }
-    let mut keep_iter = drop.into_iter();
-    regions.retain(|_| !keep_iter.next().expect("aligned"));
+    drop
 }
 
 /// `intersection_over_union` of two regions.
@@ -2846,6 +2869,17 @@ pub fn fit_regions_to_cells(regions: &mut Vec<Region>, cells: &[TextCell]) {
         fitted_raw.retain(|_| keep.next().expect("aligned"));
         let mut drop = drop.into_iter();
         fitted.retain(|_| !drop.next().expect("aligned"));
+        // Then docling's `_remove_overlapping_clusters` proper, on the fitted
+        // boxes: regions overlapping above 0.8 become the better one, its box
+        // the union (cells re-assigned by overlap on the next round).
+        // The raw boxes stay aligned with the regions they belong to (upstream
+        // 7b714068 tracks them for the orphan fold above).
+        let merged = merge_overlap_groups(&mut fitted, |_, _| true);
+        changed |= merged.iter().any(|&d| d);
+        let mut keep = merged.iter().map(|&d| !d);
+        fitted_raw.retain(|_| keep.next().expect("aligned"));
+        let mut merged = merged.into_iter();
+        fitted.retain(|_| !merged.next().expect("aligned"));
         *regions = fitted;
         raw = fitted_raw;
         if !changed {
@@ -7816,8 +7850,13 @@ mod tests {
         super::fit_regions_to_cells(&mut regions, &cells);
         assert_eq!(regions.len(), 3);
 
-        // A short line far below the container line is no wrapped tail: the
-        // container keeps its lines around it, as before.
+        // A short line far below the container line is no wrapped tail, so
+        // the container is not split. Ranger fork divergence from upstream
+        // (RANGER_FORK.md row 11): fitted to their cells, the short line's
+        // box lies inside the container's, and docling's
+        // `_remove_overlapping_clusters("regular")` groups the two and keeps
+        // the better-scored short box with every cell, in cell order: one
+        // region, where upstream keeps two.
         let cells = vec![
             line(
                 "A full-width lead-in line that spans the whole box and",
@@ -7836,12 +7875,15 @@ mod tests {
             region("text", 0.5, 63.0, 105.0, 521.0, 200.0),
         ];
         super::fit_regions_to_cells(&mut regions, &cells);
-        assert_eq!(regions.len(), 2);
-        assert!(super::region_texts_exclusive(&regions, &cells).contains(
-            &"A full-width lead-in line that spans the whole box and \
-                        A closing line the container alone covers, also full width."
-                .to_string()
-        ));
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].score, 0.9, "the short box survives");
+        assert_eq!(
+            super::region_texts_exclusive(&regions, &cells),
+            [
+                "A full-width lead-in line that spans the whole box and a short line \
+              A closing line the container alone covers, also full width."
+            ]
+        );
     }
 
     /// 2305.03393's Fig. 5 caption: the model box stops 0.08 pt above the
