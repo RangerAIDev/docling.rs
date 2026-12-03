@@ -2,10 +2,13 @@
 //! from docling.rs (Ranger fork patches, `RANGER_FORK.md`): synthetic one-page
 //! PDFs, Helvetica `/F1` with WinAnsi, uncompressed. Pure Rust, no models.
 
+#[path = "support/one_page_pdf.rs"]
+mod one_page_pdf;
+
 use docling_pdf::textparse::{debug_glyphs, pdf_textlines};
 
-/// A one-page PDF like `support/one_page_pdf.rs`'s `pdf_bytes` with a second
-/// font, `/F2`, the given font dictionary.
+/// A one-page PDF like [`one_page_pdf::pdf_bytes`] with a second font, `/F2`,
+/// the given font dictionary.
 fn pdf_with_f2(content: &[u8], f2: &str) -> Vec<u8> {
     let stream = [
         format!("<</Length {}>>stream\n", content.len()).as_bytes(),
@@ -44,6 +47,32 @@ fn pdf_with_f2(content: &[u8], f2: &str) -> Vec<u8> {
         .as_bytes(),
     );
     out
+}
+
+fn lines(content: &[u8]) -> Vec<String> {
+    pdf_textlines(&one_page_pdf::pdf_bytes(content))
+        .into_iter()
+        .flat_map(|(_, _, cells)| cells.into_iter().map(|c| c.text))
+        .collect()
+}
+
+/// WinAnsi leaves codes 0x7F and 0x81 unused; PDF 32000 Annex D maps unused
+/// codes to the bullet, and docling-parse reads both as `U+2022` with the
+/// bullet's advance (Helvetica: 350). The glyph was dropped and the
+/// following letters were placed a default 500 away.
+#[test]
+fn unused_winansi_codes_7f_and_81_are_bullets() {
+    let pdf = one_page_pdf::pdf_bytes(b"BT /F1 12 Tf 72 700 Td (A\x7fB\x81C) Tj ET");
+    assert_eq!(
+        lines(b"BT /F1 12 Tf 72 700 Td (A\x7fB\x81C) Tj ET"),
+        ["A\u{2022}B\u{2022}C"]
+    );
+    // `B` follows `A` (8.0) and the bullet (4.2) at 12 pt.
+    let b = debug_glyphs(&pdf, 0)
+        .into_iter()
+        .find(|g| g.0 == 'B')
+        .expect("B");
+    assert!((b.1 - 84.2).abs() < 0.1, "B starts at {}", b.1);
 }
 
 /// A non-embedded `/Symbol` with no `/Widths` advances by Symbol's built-in
