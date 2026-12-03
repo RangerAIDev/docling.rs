@@ -1220,7 +1220,10 @@ fn cid_widths(doc: &Document, fdict: &Dictionary) -> (HashMap<u32, f64>, f64) {
         let mut i = 0;
         while i < w.len() {
             let c = w.get(i).and_then(num);
-            match (c, w.get(i + 1)) {
+            // An entry may be an indirect reference (`c 12 0 R`): Acrobat's
+            // Paper Capture writes the width list that way. Unresolved, it
+            // missed both arms and every glyph fell back to `/DW`.
+            match (c, w.get(i + 1).and_then(|o| deref(doc, o))) {
                 // `c [w1 w2 ...]`: consecutive CIDs starting at c.
                 (Some(c), Some(Object::Array(list))) => {
                     for (k, wv) in list.iter().enumerate() {
@@ -8051,5 +8054,30 @@ mod cid_collections {
             super::codes(&font, &[0xd8, 0x42, 0xdf, 0xb7]),
             vec![0xd842, 0xdfb7]
         );
+    }
+}
+
+#[cfg(test)]
+mod cid_width_refs {
+    use lopdf::{dictionary, Document, Object};
+
+    /// `/W [0 12 0 R]`: the width list for the CIDs from 0 sits in another
+    /// object. Its widths are read, not `/DW`.
+    #[test]
+    fn an_indirect_width_list_is_read() {
+        let mut doc = Document::with_version("1.5");
+        let widths = doc.add_object(vec![Object::Integer(250), Object::Integer(500)]);
+        let descendant = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2",
+            "W" => vec![Object::Integer(0), Object::Reference(widths)],
+        });
+        let font = dictionary! {
+            "Type" => "Font", "Subtype" => "Type0",
+            "DescendantFonts" => vec![Object::Reference(descendant)],
+        };
+        let (map, dw) = super::cid_widths(&doc, &font);
+        assert_eq!(dw, 1000.0);
+        assert_eq!(map.get(&0), Some(&250.0));
+        assert_eq!(map.get(&1), Some(&500.0));
     }
 }
