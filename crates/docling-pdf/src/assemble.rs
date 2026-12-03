@@ -8533,3 +8533,189 @@ mod tests {
         }
     }
 }
+
+/// Ranger fork rows 2 and 6 (`RANGER_FORK.md`): upstream now has both fixes
+/// (94e8619d, 394512e7), so only their tests are kept, with their assertions
+/// as written on v2.66.0. The one change is the API: `merge_continuations`
+/// and `StreamAssembler::new` take a [`Continuations`] where they took a
+/// `require_page_break` flag (`true` is `AcrossPages`, `false` is `Lines`).
+#[cfg(test)]
+mod ranger_rows_covered_upstream {
+    use super::{merge_continuations, Continuations, Node, StreamAssembler};
+
+    fn para(text: &str) -> Node {
+        Node::Paragraph { text: text.into() }
+    }
+
+    fn page() -> Node {
+        Node::PageInfo {
+            page_no: 2,
+            width: 100.0,
+            height: 100.0,
+        }
+    }
+
+    fn how(require_page_break: bool) -> Continuations {
+        if require_page_break {
+            Continuations::AcrossPages
+        } else {
+            Continuations::Lines
+        }
+    }
+
+    fn assert_stream_eq_with(nodes: &[Node], splits: &[usize], require_page_break: bool) {
+        let mut want = nodes.to_vec();
+        merge_continuations(&mut want, how(require_page_break));
+
+        let mut asm = StreamAssembler::new(how(require_page_break));
+        let mut got = Vec::new();
+        let mut start = 0;
+        for &end in splits {
+            got.extend(asm.push(nodes[start..end].to_vec()));
+            start = end;
+        }
+        got.extend(asm.push(nodes[start..].to_vec()));
+        got.extend(asm.finish());
+        assert_eq!(got, want, "stream assembly diverged (splits={splits:?})");
+    }
+
+    /// docling 2.145's bullet pattern for Symbol and Wingdings bullets as the
+    /// fonts' private-use code points (`U+F0B7` is Symbol's bullet): the glyph
+    /// is the marker, not part of the text.
+    #[test]
+    fn private_use_symbol_bullets_are_markers() {
+        for glyph in [
+            '\u{F0B7}', '\u{F0A7}', '\u{F06E}', '\u{F076}', '\u{F0D8}', '\u{F0E0}', '\u{F0FC}',
+            '\u{F0A8}',
+        ] {
+            let input = format!("{glyph} c");
+            assert_eq!(
+                super::split_list_marker(&input),
+                Some((&input[..glyph.len_utf8()], "c", false)),
+                "{glyph:?}"
+            );
+        }
+        assert_eq!(super::split_list_marker("1. a"), Some(("1.", "a", true)));
+        assert_eq!(super::split_list_marker("a) b"), Some(("a)", "b", true)));
+    }
+
+    /// docling's `predict_merges` joins a text element with the next one only
+    /// when the next is on another page or strictly to the right (the latter
+    /// is the per-page `reading_order::predict_merges`). Two lowercase-start
+    /// paragraphs one above the other on a page stay two; across a page break
+    /// they join.
+    #[test]
+    fn paragraphs_merge_only_across_a_page_break() {
+        let mut same_page = vec![para("the definition of"), para("lists in scope")];
+        merge_continuations(&mut same_page, how(true));
+        assert_eq!(
+            same_page,
+            [para("the definition of"), para("lists in scope")]
+        );
+
+        let mut across = vec![para("the definition of"), page(), para("lists in scope")];
+        merge_continuations(&mut across, how(true));
+        assert_eq!(across, [para("the definition of lists in scope"), page()]);
+    }
+
+    /// Without a layout stage (text layer only) nothing joined wrapped lines
+    /// on one page yet, so `require_page_break = false` still joins them.
+    #[test]
+    fn text_layer_only_still_rejoins_lines_on_one_page() {
+        let mut nodes = vec![para("the definition of"), para("lists in scope")];
+        merge_continuations(&mut nodes, how(false));
+        assert_eq!(nodes, [para("the definition of lists in scope")]);
+    }
+
+    /// #919/#920 across the page break, where a join still happens (the text
+    /// layer's one-page cases of these joined wrapped lines on one page, which
+    /// docling's `predict_merges` does not): a soft or hard hyphen before a
+    /// lowercase continuation fuses the word; before a conjunction the
+    /// elliptical compound keeps its hyphen and space.
+    #[test]
+    fn hyphenated_words_fuse_across_a_page_break() {
+        let join = |a: &str, b: &str| {
+            let mut nodes = vec![para(a), page(), para(b)];
+            merge_continuations(&mut nodes, how(true));
+            nodes
+        };
+        assert_eq!(
+            join("Die Veroeffent\u{ad}", "lichung der Verordnung")[0],
+            para("Die Veroeffentlichung der Verordnung")
+        );
+        assert_eq!(
+            join("Die Veroeffent-", "lichung der Verordnung")[0],
+            para("Die Veroeffentlichung der Verordnung")
+        );
+        assert_eq!(
+            join("Es gelten die Warte-", "und Behaltefristen")[0],
+            para("Es gelten die Warte- und Behaltefristen")
+        );
+    }
+
+    /// The text-layer-only streaming path equals the one-shot text-only merge:
+    /// wrapped lines on one page still rejoin.
+    #[test]
+    fn stream_assembler_text_only_matches_merge_continuations() {
+        let nodes = [para("the definition of"), para("lists in scope")];
+        assert_stream_eq_with(&nodes, &[], false);
+        assert_stream_eq_with(&nodes, &[1], false);
+    }
+
+    /// Row 6's version of upstream's `stream_assembler_matches_merge_continuations`:
+    /// the same sequences with page breaks between the fragments, under
+    /// `require_page_break = true`.
+    #[test]
+    fn stream_assembler_matches_merge_continuations_across_pages() {
+        let assert_stream_eq = |nodes: &[Node], splits: &[usize]| {
+            assert_stream_eq_with(nodes, splits, true);
+        };
+        // Open fragment + lowercase continuation split across a page boundary.
+        let cross = [para("the definition of"), page(), para("lists in scope")];
+        assert_stream_eq(&cross, &[1]);
+        assert_stream_eq(&cross, &[]);
+
+        // Continuation that wraps around a figure (+ its caption) on the boundary.
+        let wrap = [
+            para("the wing type that is"),
+            page(),
+            Node::Picture {
+                caption: None,
+                caption_href: None,
+                image: None,
+                classification: None,
+                description: None,
+                caption_parent: Default::default(),
+                caption_location: None,
+            },
+            para("Fig. 1. a diagram"),
+            para("the most common kind"),
+        ];
+        for splits in [&[][..], &[1][..], &[2][..], &[3][..], &[1, 3][..]] {
+            assert_stream_eq(&wrap, splits);
+        }
+
+        // A heading between fragments blocks the merge (must still flush correctly).
+        let blocked = [
+            para("ends mid word and"),
+            Node::Heading {
+                level: 2,
+                text: "New Section".into(),
+            },
+            para("more body here"),
+        ];
+        for splits in [&[][..], &[1][..], &[2][..]] {
+            assert_stream_eq(&blocked, splits);
+        }
+
+        // A chain across three pages: each page is one open lowercase fragment.
+        let chain = [
+            para("alpha beta"),
+            page(),
+            para("gamma delta"),
+            page(),
+            para("epsilon zeta"),
+        ];
+        assert_stream_eq(&chain, &[1, 2]);
+    }
+}
