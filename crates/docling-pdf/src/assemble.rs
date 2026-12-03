@@ -579,10 +579,11 @@ pub fn drop_contained_regulars(regions: &mut Vec<Region>) {
         if r.label == "picture" || is_wrapper(r.label) {
             return true;
         }
-        let ra = area(r.l, r.t, r.r, r.b).max(1.0);
+        // `intersection_over_self`: over the child's true area, 0 when empty.
+        let ra = area(r.l, r.t, r.r, r.b);
         !specials
             .iter()
-            .any(|&(l, t, rr, b)| inter(r, l, t, rr, b) / ra > 0.8)
+            .any(|&(l, t, rr, b)| ra > 0.0 && inter(r, l, t, rr, b) / ra > 0.8)
     });
 }
 
@@ -642,11 +643,14 @@ pub fn picture_parents(regions: &[Region]) -> Vec<Option<usize>> {
             if !claims_cells(r) {
                 return None;
             }
-            let ra = area(r.l, r.t, r.r, r.b).max(1.0);
+            // `intersection_over_self`: over the child's true area, 0 when empty.
+            let ra = area(r.l, r.t, r.r, r.b);
             regions
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.label == "picture" && inter(r, p.l, p.t, p.r, p.b) / ra > 0.8)
+                .filter(|(_, p)| {
+                    p.label == "picture" && ra > 0.0 && inter(r, p.l, p.t, p.r, p.b) / ra > 0.8
+                })
                 .min_by(|(_, a), (_, b)| {
                     area(a.l, a.t, a.r, a.b).total_cmp(&area(b.l, b.t, b.r, b.b))
                 })
@@ -6609,6 +6613,34 @@ mod tests {
             md.ends_with("Body text.\n\nFigure 14: Example with multi-line text.\n"),
             "{md}"
         );
+    }
+
+    /// docling's `intersection_over_self` divides by the child's true area (0
+    /// for an empty box), with no 1 pt² floor: a 0.5 pt² label inside a
+    /// picture or a table is contained.
+    #[test]
+    fn containment_uses_the_childs_true_area() {
+        let mut regions = vec![
+            region("picture", 0.9, 0.0, 0.0, 100.0, 100.0),
+            region("text", 0.9, 10.0, 10.0, 11.0, 10.5),
+        ];
+        assert_eq!(super::picture_parents(&regions), [None, Some(0)]);
+        regions[0].label = "table";
+        super::drop_contained_regulars(&mut regions);
+        assert_eq!(
+            regions.len(),
+            1,
+            "the tiny label inside the table is dropped"
+        );
+        // An empty box has no area to be inside with: never contained.
+        let mut regions = vec![
+            region("picture", 0.9, 0.0, 0.0, 100.0, 100.0),
+            region("text", 0.9, 10.0, 10.0, 10.0, 12.0),
+        ];
+        assert_eq!(super::picture_parents(&regions), [None, None]);
+        regions[0].label = "table";
+        super::drop_contained_regulars(&mut regions);
+        assert_eq!(regions.len(), 2);
     }
 
     #[test]
