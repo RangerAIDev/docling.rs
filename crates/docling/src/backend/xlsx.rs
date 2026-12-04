@@ -79,7 +79,8 @@ fn bounded_worksheet_range<RS: std::io::Read + std::io::Seek>(
     }
     // `from_sparse` wants row order; a sheet's XML may list rows out of order.
     cells.sort_by_key(|c| c.get_position());
-    Some(Range::from_sparse(cells))
+    // calamine refuses a grid past its own cell cap: skipped, like one past ours.
+    Range::from_sparse(cells).ok()
 }
 use docling_core::{DoclingDocument, Node, PictureDescription, Table, TableCell};
 use quick_xml::events::Event;
