@@ -56,6 +56,7 @@ mod options_inventory;
 mod padded_crops;
 mod page_breaks;
 mod pandoc;
+mod para_map;
 mod partial_text_layer;
 mod pdf_repairs;
 mod picture_alt_text;

@@ -212,6 +212,13 @@ pub struct TreeItem {
     /// shows them only on the Pandoc path (`_anchors`), where a heading's
     /// first one is its `Header` id and the rest empty `Span .anchor`s.
     pub anchors: Vec<String>,
+    /// ENG-5148: the `w14:paraId`s of the source paragraphs this item came
+    /// from. Side channel only ([`crate::json::para_map`]); never in the JSON.
+    pub para_ids: Vec<String>,
+    /// ENG-5148: a table's `(row, grid column, paraId)` for each paragraph a
+    /// cell owns (not a nested table's or a text box's; a vertically merged
+    /// cell's continuation rows add none).
+    pub cell_para_ids: Vec<(usize, usize, String)>,
     /// The generated numbering `text` opens with, when the backend put one
     /// there (#850: a DOCX heading numbered through `w:numPr` is docling's
     /// `1.2 Title`): `"1.2"` — the authored text follows it after one
@@ -606,6 +613,8 @@ impl ItemTree {
             notes: Vec::new(),
             note_body: false,
             anchors: Vec::new(),
+            para_ids: Vec::new(),
+            cell_para_ids: Vec::new(),
             number: None,
             revision: None,
             code_meta: None,

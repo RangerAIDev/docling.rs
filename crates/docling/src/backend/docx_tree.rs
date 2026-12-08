@@ -1279,6 +1279,7 @@ impl Walker {
         let mut added: Vec<usize> = Vec::new();
         for element in child_elements(container) {
             let tag = element.tag_name().name();
+            let first_new = self.tree.items.len();
             let blips: Vec<XmlNode> = element
                 .descendants()
                 .filter(|n| n.has_tag_name("blip") && !in_textbox(*n))
@@ -1362,6 +1363,9 @@ impl Walker {
                 }
             } else if tag == "p" {
                 added.extend(self.handle_text_elements(element, ctx, false));
+            }
+            if tag == "p" {
+                self.claim_new_items(element, first_new);
             }
         }
         added
@@ -1529,6 +1533,7 @@ impl Walker {
         // which is settled before parsing (`mc.rs`, #572), and it dropped a
         // paragraph legitimately repeated in a box along with it.
         for (p, _pos) in all {
+            let first_new = self.tree.items.len();
             refs.extend(self.handle_text_elements(p, ctx, false));
             let blips: Vec<XmlNode> = p.descendants().filter(|n| n.has_tag_name("blip")).collect();
             let vml: Vec<XmlNode> = p
@@ -1546,6 +1551,9 @@ impl Walker {
             } else if !drawings.is_empty() {
                 self.handle_drawingml(&drawings, ctx);
             }
+            // ENG-5148: the box paragraph's pictures are its own, not the
+            // anchor paragraph's, which claims what is left after the box.
+            self.claim_new_items(p, first_new);
         }
         self.set_parent(level, original);
         refs
@@ -1794,6 +1802,7 @@ impl Walker {
         let mut cells: Vec<TableCell> = Vec::new();
         let mut rich: Vec<(usize, usize, usize)> = Vec::new();
         let mut open_cells: HashMap<usize, usize> = HashMap::new();
+        let mut cell_pids: Vec<(usize, usize, String)> = Vec::new();
         for (row_idx, row) in rows.iter().enumerate() {
             let mut grid_col = row_grid_offsets(*row).0;
             for tc in row_cells(*row) {
@@ -1838,6 +1847,18 @@ impl Walker {
                     let g = self.add(Some(table_id), self.layer, group_kind("unspecified", &name));
                     move_into_cell(&mut self.tree, &provs, g);
                     group = Some(g);
+                }
+                for cp in tc.descendants().filter(|n| n.has_tag_name("p")) {
+                    // The cell's own paragraphs: not a nested table's, nor a
+                    // text box's, which are their own items.
+                    let own = cp
+                        .ancestors()
+                        .skip(1)
+                        .find(|a| a.has_tag_name("tc") || a.has_tag_name("txbxContent"))
+                        == Some(tc);
+                    if let (true, Some(pid)) = (own, attr(cp, "paraId")) {
+                        cell_pids.push((row_idx, grid_col, pid.to_string()));
+                    }
                 }
                 cells.push(TableCell {
                     text,
@@ -1884,6 +1905,7 @@ impl Walker {
             };
             *rich_cells = rich;
         }
+        self.tree.items[table_id].cell_para_ids = cell_pids;
         vec![table_id]
     }
 
@@ -1907,7 +1929,37 @@ impl Walker {
         }
         let calls = note_references(p);
         let first_new = self.tree.items.len();
+        // ENG-5148: a paragraph is merged only into the last text item, so
+        // its length before says whether the merge added anything.
+        let last_before = self.tree.last_text().map(|i| (i, self.text_len(i)));
         let refs = self.handle_text_elements_inner(p, ctx, skip_empty_text);
+        // ENG-5148: every item created while this <w:p> was handled (a list
+        // item is not in `refs`: those are its new list group) carries its
+        // w14:paraId, and so does an earlier item this paragraph was merged
+        // into (a Code paragraph appended to the code block before it).
+        // Groups are structure, not content.
+        self.claim_new_items(p, first_new);
+        // A paragraph merged into an earlier item claims it only when the
+        // merge added text (a blank one adds none; a fully hidden one is
+        // its own item).
+        let grew = |w: &Self, i: usize| {
+            last_before.is_some_and(|(at, len)| at == i && w.text_len(i) > len)
+        };
+        if let Some(pid) = attr(p, "paraId") {
+            let merged: Vec<usize> = refs
+                .iter()
+                .copied()
+                .filter(|&i| i < first_new && grew(self, i))
+                .collect();
+            for i in merged {
+                let item = &mut self.tree.items[i];
+                if !matches!(item.kind, TreeKind::Group { .. })
+                    && !item.para_ids.iter().any(|known| known == pid)
+                {
+                    item.para_ids.push(pid.to_string());
+                }
+            }
+        }
         // The bookmarks starting in this paragraph land on its first text
         // item (#849): the heading, the list item, the first run of a
         // formatted paragraph.
@@ -1931,6 +1983,29 @@ impl Walker {
             self.anchor_note_calls(&full_text, first_new, calls);
         }
         refs
+    }
+
+    /// The length of a text or code item's text; 0 for any other item.
+    fn text_len(&self, i: usize) -> usize {
+        match &self.tree.items[i].kind {
+            TreeKind::Text { text, .. } | TreeKind::Code { text, .. } => text.len(),
+            _ => 0,
+        }
+    }
+
+    /// ENG-5148: give `p`'s `w14:paraId` to every item made since
+    /// `first_new` that no inner paragraph (a text box's) has claimed:
+    /// its text, and its pictures, charts and shape text. Groups are
+    /// structure, not content, and get none.
+    fn claim_new_items(&mut self, p: XmlNode, first_new: usize) {
+        let Some(pid) = attr(p, "paraId") else {
+            return;
+        };
+        for item in &mut self.tree.items[first_new..] {
+            if !matches!(item.kind, TreeKind::Group { .. }) && item.para_ids.is_empty() {
+                item.para_ids.push(pid.to_string());
+            }
+        }
     }
 
     /// #538: place each note reference of a paragraph in the text item it
