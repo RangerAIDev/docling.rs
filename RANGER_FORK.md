@@ -8,7 +8,7 @@ This is **RangerAIDev's fork** of [docling-project/docling.rs](https://github.co
 |---|---|
 | `master` | Upstream's `master`, unchanged. Do not commit here. |
 | `ranger/patches` | Upstream release **v2.94.2** (`cf57df5a`) plus the patches below, merged over its earlier v2.66.0 line (`de84818`); "On v2.94.2" says how each row moved. This is what we build against. |
-| `ranger/v2.94.2` | The v2.94.2 port, one commit per row (`684102c8`), merged into `ranger/patches`. Kept for history; do not commit here. |
+| `ranger/v2.94.2` | The v2.94.2 port, one commit per row (`684102c8`), merged into `ranger/patches`. Row 9 is not on it: `ranger/patches` adds it after the merge. Kept for history; do not commit here. |
 
 ## Who uses it
 
@@ -33,7 +33,7 @@ This is **RangerAIDev's fork** of [docling-project/docling.rs](https://github.co
 
 ## On v2.94.2
 
-| # | On `ranger/v2.94.2` | Evidence |
+| # | On v2.94.2 | Evidence |
 |---|---|---|
 | 1 | Kept as is. | `cid_widths` still matches the `/W` entry without `deref`. |
 | 2 | Code dropped, tests kept. | Upstream `94e8619d` (docling#5043) has the same eight code points. `assemble::ranger_rows_covered_upstream::private_use_symbol_bullets_are_markers` passes. |
@@ -43,7 +43,7 @@ This is **RangerAIDev's fork** of [docling-project/docling.rs](https://github.co
 | 6 | Code dropped, tests kept. | Upstream `394512e7` (`Continuations::{AcrossPages, Lines}`) is the same rule. The row's five tests pass in `assemble::ranger_rows_covered_upstream`, with `true`/`false` mapped to `AcrossPages`/`Lines`. |
 | 7 | Code dropped, test kept. | Upstream `1183db0c` maps 0x7F and 0x81, and also 0x8D, 0x8F, 0x90 and 0x9D, which docling-parse does not. `text_layer_dp_cells::unused_winansi_codes_7f_and_81_are_bullets` passes. |
 | 8 | Kept as is. | `a_non_embedded_symbol_minus_advances_549` fails on plain v2.94.2. |
-| 9 | Dropped: upstream's rule kept. | Upstream keeps a lone kerned word whole on a page that draws its spaces (`d62e314e`, #921; `docs/MIGRATION.md`, "a page that draws its spaces"), a documented divergence from docling-parse 7.24.2. docling-parse 7.25+ (0.13 em rule) likely keeps it whole too. Cost measured on v2.66.0: user guide 2, brochure 51p 1, drawing list 4 line cells differ from Python docling. Upstream's tests, `a1504cea` included, pass unchanged. |
+| 9 | Kept, diverging from upstream on purpose. | Upstream keeps a lone kerned word whole on a page that draws its spaces (`d62e314e`, #921; `docs/MIGRATION.md`, "a page that draws its spaces"), a documented divergence from docling-parse 7.24.2. We keep docling-parse 7.24.2's reading for parity until a parity run against upstream's newer docling-parse says the change is safe. Upstream's `dp_lines::tests::a_lone_word_beside_another_line_s_space_keeps_its_kerning` now checks its stray-glyph cases under `Factor`, where the page rule still holds, and that `Adaptive` cuts all three. |
 | 10 | Kept as is. | |
 | 11 | Kept, fitted to upstream's raw-box tracking, with the raw-box gate. Divergence from upstream, see below. | |
 | 12 | Dropped: upstream has it. | v2.94.2 requires `calamine` 0.39 and `bounded_worksheet_range` skips a grid `Range::from_sparse` refuses, with a warning. |

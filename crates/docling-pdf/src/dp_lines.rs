@@ -1609,12 +1609,13 @@ fn contract_runs(
         spaces.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     for run in &runs {
-        // A line on a page whose producer draws its word spaces as glyphs is
-        // judged like a line that draws them (below), even when it has none
-        // of its own: a lone word in a table cell or a heading carries no
+        // For `Factor`, a line on a page whose producer draws its word spaces
+        // as glyphs is judged like a line that draws them (below), even when
+        // it has none of its own; `Adaptive` uses the run's own space glyphs
+        // (see below). A lone word in a table cell or a heading carries no
         // space glyph, and its only open gap is kerning — EUR-Lex's
         // `Offenlegungspf|lichten` at 0.22–0.25, cut by the line-local
-        // threshold of 0.18 (docling-parse 7 cuts it too; #921). Not a line
+        // threshold of 0.18 (#921). Not a line
         // whose spaces were drawn apart from its letters: it is no lone word,
         // and like docling-parse we infer its gap — under the cap its word
         // gaps of a third of an advance stayed glued (`علىشراء`).
@@ -1630,7 +1631,9 @@ fn contract_runs(
         let threshold = match gap {
             WordGap::Factor(f) if has_spaces => f.max(0.35),
             WordGap::Factor(f) => f,
-            _ => (if has_spaces {
+            // docling-parse 7.24.2 judges a line by its own space glyphs, not
+            // its page's: a lone kerned word on a spaced page splits there.
+            _ => (if run.iter().any(|c| c.space) {
                 1.0
             } else {
                 infer_word_gap(run, &tracked)
@@ -2233,11 +2236,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_word_on_a_page_that_draws_spaces_keeps_its_kerning() {
+    fn adaptive_judges_a_lone_word_by_its_own_line_on_a_spaced_page() {
         // #921, EUR-Lex: `Offenlegungspf` + `lichten` 0.8 pt apart (0.32
-        // advances) in a one-word table cell. On a page whose lines carry
-        // space glyphs the gap is kerning, not a word boundary; on a
-        // space-less page (TeX, Arbortext) the same line splits.
+        // advances) in a one-word table cell. docling-parse 7.24.2 cuts it
+        // whatever the page's other lines carry; a fixed factor
+        // (`Factor`) still keeps it whole on a page that draws its spaces.
         let lone = || set_line(&[("Offenlegungspf", 0.0), ("lichten", 0.8)], 500.0);
         let spaced = |y| {
             set_line(
@@ -2258,8 +2261,10 @@ mod tests {
             let (lines, _) = line_and_word_cells_with(g, 792.0, true, WordGap::Adaptive);
             lines.into_iter().map(|c| c.text).collect::<Vec<_>>()
         };
-        assert!(texts(&page).contains(&"Offenlegungspflichten".to_string()));
+        assert!(texts(&page).contains(&"Offenlegungspf lichten".to_string()));
         assert_eq!(texts(&lone()), ["Offenlegungspf lichten"]);
+        let (kept, _) = line_and_word_cells_with(&page, 792.0, true, WordGap::Factor(0.2));
+        assert!(kept.iter().any(|c| c.text == "Offenlegungspflichten"));
     }
 
     #[test]
@@ -2299,9 +2304,11 @@ mod tests {
         // #921's one-word cell on a spaced page, with a space glyph of
         // another line drawn near it but in none of its gaps: after the
         // word's end on its own height, or under its kerning gap with half
-        // its height below the line. The word stays whole. The same glyph in
-        // the gap, on the line, makes the line one whose spaces were drawn
-        // apart, and its gap is inferred as docling-parse infers it.
+        // its height below the line. Under a fixed factor the word stays
+        // whole. The same glyph in the gap, on the line, makes the line one
+        // whose spaces were drawn apart, and its gap is judged on its own.
+        // `Adaptive` judges every one of these by the line's own glyphs, as
+        // docling-parse 7.24.2 does, and cuts the kerning gap (row 9).
         let spaced = |y| {
             set_line(
                 &[
@@ -2323,30 +2330,41 @@ mod tests {
             lt: y + 10.0,
             ..glyph(' ', l, r)
         };
-        let line_with = |stray: Glyph| {
+        let line_with = |stray: Glyph, gap: WordGap| {
             let mut page = spaced(600.0);
             page.extend(spaced(620.0));
             page.push(stray);
             page.extend(lone());
-            let (lines, _) = line_and_word_cells_with(&page, 792.0, true, WordGap::Adaptive);
+            let (lines, _) = line_and_word_cells_with(&page, 792.0, true, gap);
             lines
                 .into_iter()
                 .map(|c| c.text)
                 .find(|t| t.starts_with("Offen"))
                 .expect("the lone word's line")
         };
+        let factor = WordGap::Factor(0.2);
         assert_eq!(
-            line_with(space(154.0, 155.7, 500.0)),
+            line_with(space(154.0, 155.7, 500.0), factor),
             "Offenlegungspflichten"
         );
         assert_eq!(
-            line_with(space(135.0, 135.8, 494.0)),
+            line_with(space(135.0, 135.8, 494.0), factor),
             "Offenlegungspflichten"
         );
         assert_eq!(
-            line_with(space(135.0, 135.8, 500.0)),
+            line_with(space(135.0, 135.8, 500.0), factor),
             "Offenlegungspf lichten"
         );
+        for stray in [
+            space(154.0, 155.7, 500.0),
+            space(135.0, 135.8, 494.0),
+            space(135.0, 135.8, 500.0),
+        ] {
+            assert_eq!(
+                line_with(stray, WordGap::Adaptive),
+                "Offenlegungspf lichten"
+            );
+        }
     }
 
     #[test]
