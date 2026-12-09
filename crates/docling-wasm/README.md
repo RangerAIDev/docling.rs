@@ -55,7 +55,7 @@ limits).
 convert(
   bytes: Uint8Array,
   filename: string,
-  to?: "md" | "json" | "doclang" | "latex" | "html" | "pandoc", // default "md"
+  to?: "md" | "json" | "doclang" | "latex" | "html" | "pandoc" | "typst", // default "md"
   images?: "placeholder" | "embedded",     // default "placeholder"; Markdown, HTML, Pandoc
   max_pages?: number,                      // convert only the first N PDF pages
   page_break_placeholder?: string,         // text between pages in Markdown, e.g. "<!-- page break -->"
@@ -132,6 +132,13 @@ OCR'd too — Python docling's `bitmap_area_threshold` behavior: a digital page'
 images (a terms-and-conditions box exported as a bitmap) hold text its text
 layer cannot see. Without them the path fetches no recognition model and keeps
 its old text-layer-only behavior.
+
+A page with no text layer at all — a photographed certificate bound after a
+typed cover page — is OCR'd whole with them, exactly as `ScannedConverter`
+reads a page (the text detector too, attached with `setDetector`), as the
+native pipeline OCRs a page whose text cells are empty. Before, such a page
+came out as a bare picture: only the typed pages read, and Force OCR was the
+way to the rest.
 
 ### Scanned pages (OCR)
 
@@ -262,6 +269,13 @@ when it is dense (≥60% of cells carry text) and has no column that just one ro
 uses; anything else goes to TableFormer. Well-formed tables therefore cost
 nothing extra, and the pages that used to show spurious empty columns still get
 the model.
+
+A digital PDF adds one test (`geometric_rows_share_lines`), which its exact
+text-layer boxes make possible: every row of the grid has to sit on one text
+line. The grid has a row per line, so a table of wrapped cells — two rows of
+five lines each, say — comes out dense, regular and wrong; its "rows" pair
+whichever lines of neighbouring columns pass close to each other, and those
+are visibly askew. Such a table goes to TableFormer too.
 
 Stage 1 recognition wrapper:
 

@@ -239,6 +239,12 @@ cargo test -p docling-pdf --features pdfium --lib raster:: pdfium_backend::  # t
   what the reader repaired to read it, `pdf_report_repairs` /
   `ConversionResult::pdf_repairs`; `docling_pdf::pdf_repairs` is the same
   check without a conversion),
+  `DOCLING_RS_PDF_ORDER_SEPARATORS` (#1092; on — docling#4276's
+  `use_reading_order_separators`: the page's long thin rules, from the text
+  parser's shape record, divide the reading order; `0` turns them off),
+  `DOCLING_RS_PDF_ZERO_ADVANCE_RUN` (#1116; off — on, the glyph after a
+  zero-advance one starts a line run as in docling-parse ≥ 7, which cuts an
+  Arabic word at its tanween: for comparing against docling, not for reading),
   `DOCLING_CHUNK_TOKENIZER`,
   `DOCLING_RS_DEBUG` (re-enables quiet pipeline diagnostics, e.g. the
   int8→fp32 layout-retry notice), `DOCLING_RS_MAX_XML_DEPTH` (512; XML
@@ -320,11 +326,14 @@ cargo test -p docling-pdf --features pdfium --lib raster:: pdfium_backend::  # t
   main CI jobs never run them (both need the models + the docling-parse shim);
   `pdf-conformance.yml` does, on every PR that touches the PDF stack, the
   serializers, the fixtures or the baselines — it fails on snapshot drift and
-  uploads the regenerated tree to refresh `tests/snapshots/` from. Still
-  re-run `scripts/conformance/pdf_conformance.sh` (snapshots) and
-  `scripts/conformance/pdf_groundtruth.sh` locally in the same PR when you
-  can, and keep `docs/PDF_CONFORMANCE.md`'s numbers honest (the job only
-  warns when its strict count disagrees with the doc's headline). The
+  uploads the regenerated tree to refresh `tests/snapshots/` from, and it
+  fails when any groundtruth file's diff count leaves
+  `tests/snapshots/pdf_groundtruth.tsv` in either direction (a ratchet: an
+  intended move is recorded with `scripts/conformance/pdf_groundtruth.sh
+  --write`, in the same PR). Still re-run `scripts/conformance/pdf_conformance.sh`
+  (snapshots) and `pdf_groundtruth.sh --check` locally in the same PR when
+  you can, and keep `docs/PDF_CONFORMANCE.md`'s numbers honest (the job
+  only warns when its strict count disagrees with the doc's headline). The
   groundtruth `.md` is a serialization of the committed `groundtruth/*.json`,
   so a serializer-only change is refreshed by re-exporting that JSON — no new
   docling run needed.
@@ -361,7 +370,7 @@ cargo test -p docling-pdf --features pdfium --lib raster:: pdfium_backend::  # t
   `docs/MIGRATION.md` holds the parity tables with real conformance numbers,
   every extension, and the deliberate divergences from docling — update it
   with behavior changes; `docs/PDF_CONFORMANCE.md` for pipeline/model
-  changes.
+  changes (its numbers), `docs/PERFORMANCE.md` for speed and memory.
 - MSRV 1.92 (1.85 for docling-core), edition 2021; CI lints on the 1.96
   toolchain — `cargo fmt` + clippy clean; comments explain *why*
   (docling parity or a deliberate divergence from it, perf tradeoffs),

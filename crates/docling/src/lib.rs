@@ -82,12 +82,13 @@ pub use stream::MarkdownStream;
 pub use docling_core::base64;
 pub use docling_core::chunker;
 pub use docling_core::pandoc;
+pub use docling_core::typst;
 pub use docling_core::{
     ConfidenceReport, ContentLayer, ContentLayers, DocItemLabel, DoclingDocument,
     HtmlExportOptions, ImageMode, MarkdownExportOptions, MarkdownStreamer, Node, PictureImage,
     QualityGrade, Table,
 };
-pub use docling_core::{DocumentMetadata, GpsPosition, MetadataOutput, PdfRepair};
+pub use docling_core::{DocumentMetadata, GpsPosition, MetadataOutput, OcrStatus, PdfRepair};
 pub use docling_core::{Revision, RevisionKind, TrackChanges};
 
 // The reusable PDF/image pipeline (models loaded once, reused across documents),
@@ -95,7 +96,7 @@ pub use docling_core::{Revision, RevisionKind, TrackChanges};
 #[cfg(feature = "pdf")]
 pub use docling_pdf::{
     model_inventory, page_count as pdf_page_count, render_pages as render_pdf_pages,
-    tesseract_lang_arg, tesseract_languages, Completion, EnrichmentOptions,
+    tesseract_lang_arg, tesseract_languages, CancelToken, Completion, EnrichmentOptions,
     HeadingHierarchyOptions, ImageOutput, ModelEntry, OcrEngine, OcrLang, OcrMode, PageProgress,
     PageProgressHook, PdfError, Pipeline, RenderedPage,
 };

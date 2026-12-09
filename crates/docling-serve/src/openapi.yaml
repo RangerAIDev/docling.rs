@@ -81,9 +81,11 @@ paths:
         - { $ref: "#/components/parameters/password" }
         - { $ref: "#/components/parameters/pdf_password" }
         - { $ref: "#/components/parameters/force_full_page_ocr" }
+        - { $ref: "#/components/parameters/replace_broken_text_layer" }
         - { $ref: "#/components/parameters/no_table_former" }
         - { $ref: "#/components/parameters/no_text_panels" }
         - { $ref: "#/components/parameters/heading_hierarchy" }
+        - { $ref: "#/components/parameters/script_positions" }
         - { $ref: "#/components/parameters/do_picture_classification" }
         - { $ref: "#/components/parameters/do_code_enrichment" }
         - { $ref: "#/components/parameters/do_formula_enrichment" }
@@ -120,9 +122,11 @@ paths:
         - { $ref: "#/components/parameters/picture_alt_text" }
         - { $ref: "#/components/parameters/page_break_placeholder" }
         - { $ref: "#/components/parameters/md_page_break_placeholder" }
+        - { $ref: "#/components/parameters/formatting_fallback_mode" }
         - { $ref: "#/components/parameters/pandoc_api_version" }
         - { $ref: "#/components/parameters/pandoc_heading_depth" }
         - { $ref: "#/components/parameters/list_attachments" }
+        - { $ref: "#/components/parameters/parse_calendar_invitations" }
         - { $ref: "#/components/parameters/ebcdic_layout" }
         - { $ref: "#/components/parameters/pages" }
         - { $ref: "#/components/parameters/scale" }
@@ -136,6 +140,7 @@ paths:
         - { $ref: "#/components/parameters/ocr_engine" }
         - { $ref: "#/components/parameters/images_scale" }
         - { $ref: "#/components/parameters/page_images" }
+        - { $ref: "#/components/parameters/use_embedded_picture_images" }
         - { $ref: "#/components/parameters/document_timeout" }
         - { $ref: "#/components/parameters/use_web_browser" }
         - { $ref: "#/components/parameters/asr_model" }
@@ -182,9 +187,11 @@ paths:
                 password: { type: string, format: password }
                 pdf_password: { type: string, format: password, description: "Alias of password." }
                 force_full_page_ocr: { type: boolean }
+                replace_broken_text_layer: { type: boolean }
                 no_table_former: { type: boolean }
                 no_text_panels: { type: boolean }
                 heading_hierarchy: { type: boolean }
+                script_positions: { type: boolean }
                 do_picture_classification: { type: boolean }
                 do_code_enrichment: { type: boolean }
                 do_formula_enrichment: { type: boolean }
@@ -220,9 +227,11 @@ paths:
                 compact_tables: { type: boolean }
                 picture_alt_text: { type: boolean }
                 list_attachments: { type: boolean }
+                parse_calendar_invitations: { type: boolean }
                 ebcdic_layout: { type: string }
                 page_break_placeholder: { type: string, examples: ["<!-- page break -->"] }
                 md_page_break_placeholder: { type: string, description: "Alias of page_break_placeholder." }
+                formatting_fallback_mode: { type: string, enum: [none, html] }
                 pandoc_api_version: { type: string, examples: ["1.23"] }
                 pandoc_heading_depth: { type: string, enum: [docling, source] }
                 pages: { type: string, examples: ["2-5"] }
@@ -236,6 +245,7 @@ paths:
                 ocr_engine: { $ref: "#/components/schemas/OcrEngine" }
                 images_scale: { $ref: "#/components/schemas/ImagesScale" }
                 page_images: { type: boolean }
+                use_embedded_picture_images: { type: boolean }
                 document_timeout: { type: number, exclusiveMinimum: 0, examples: [90] }
                 use_web_browser: { type: boolean }
                 asr_model: { type: string }
@@ -553,6 +563,136 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /v1/chunk/{chunker}/file:
+    post:
+      summary: Convert and chunk uploads — upstream docling-serve's chunk API (#1259)
+      description: |
+        Python docling-serve's chunk route. Uploads go in repeatable `files`
+        parts; conversion options are `UpstreamOptions` with a `convert_`
+        prefix (`convert_do_ocr`, …; `to_formats` is not one), chunker options
+        `ChunkingOptions` with a `chunking_` prefix, plus
+        `include_converted_doc` (the docling JSON in `documents[].content`)
+        and `target_type` (`inbody` | `zip`, a zip holding
+        `chunked_result.json`). The chunker is the path's: `hybrid` (needs a
+        tokenizer, see `ChunkingOptions`) or `hierarchical`; any other is a
+        404. Same chunkers as `/v1/convert?to=chunks`.
+      operationId: compatChunkFile
+      parameters:
+        - { $ref: "#/components/parameters/chunkerPath" }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                files:
+                  type: array
+                  items: { type: string, format: binary }
+                include_converted_doc: { type: boolean, default: false }
+                target_type: { type: string, enum: [inbody, zip] }
+              required: [files]
+      responses:
+        "200":
+          description: The chunks (a failed document is a `failure` entry in `documents`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChunkDocumentResponse" }
+            application/zip:
+              schema: { type: string, format: binary }
+        "400":
+          description: >
+            Malformed request, an unreadable option value, or a hybrid request
+            without a usable tokenizer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Not one of the two chunkers.
+
+  /v1/chunk/{chunker}/source:
+    post:
+      summary: Convert and chunk URL / base64 sources — upstream docling-serve's chunk API (#1259)
+      description: |
+        `sources` as on `/v1/convert/source`; `convert_options` holds
+        `UpstreamOptions`, `chunking_options` the `ChunkingOptions`;
+        `include_converted_doc`; `target` `{"kind": "inbody"}` (default) or
+        `{"kind": "zip"}`.
+      operationId: compatChunkSource
+      parameters:
+        - { $ref: "#/components/parameters/chunkerPath" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sources: { type: array, items: { type: object } }
+                convert_options: { $ref: "#/components/schemas/UpstreamOptions" }
+                chunking_options: { $ref: "#/components/schemas/ChunkingOptions" }
+                include_converted_doc: { type: boolean, default: false }
+                target:
+                  type: object
+                  properties:
+                    kind: { type: string, enum: [inbody, zip] }
+      responses:
+        "200":
+          description: The chunks (a failed document is a `failure` entry in `documents`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChunkDocumentResponse" }
+            application/zip:
+              schema: { type: string, format: binary }
+        "400":
+          description: Malformed body or option value, or no usable tokenizer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Not one of the two chunkers.
+
+  /v1/chunk/{chunker}/file/async:
+    post:
+      summary: Queue an upload chunking — upstream docling-serve's chunk API (#1259)
+      description: |
+        The `/v1/chunk/{chunker}/file` request, answered at once with a
+        `TaskStatusResponse` (`task_type: chunk`); poll
+        `GET /v1/status/poll/{id}`, then fetch the `ChunkDocumentResponse`
+        from `GET /v1/result/{id}`.
+      operationId: compatChunkFileAsync
+      parameters:
+        - { $ref: "#/components/parameters/chunkerPath" }
+      responses:
+        "200":
+          description: The queued task.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TaskStatusResponse" }
+        "429":
+          description: The job queue is full.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/chunk/{chunker}/source/async:
+    post:
+      summary: Queue a source chunking — upstream docling-serve's chunk API (#1259)
+      operationId: compatChunkSourceAsync
+      parameters:
+        - { $ref: "#/components/parameters/chunkerPath" }
+      responses:
+        "200":
+          description: The queued task.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TaskStatusResponse" }
+        "429":
+          description: The job queue is full.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /v1/status/poll/{id}:
     get:
       summary: Task status in upstream's shape (#615)
@@ -720,7 +860,12 @@ components:
       type: string
       enum: [placeholder, embedded]
       default: placeholder
-      description: Markdown picture handling — `embedded` inlines base64 data URIs.
+      description: >
+        Picture handling — `embedded` inlines base64 data URIs. The default is
+        `placeholder`, except for `to=pandoc` and `to=json`, which embed; with
+        `to=json`, `placeholder` leaves each picture item's `image` out (its
+        `prov`, captions and meta stay), as docling-serve's
+        `image_export_mode=placeholder` does (#1258).
     OcrLang:
       type: string
       default: en
@@ -924,10 +1069,21 @@ components:
           type: boolean
           default: false
           description: PDF — OCR every page even when it carries a text layer.
+        replace_broken_text_layer:
+          type: boolean
+          default: false
+          description: >-
+            PDF — OCR only the pages whose text layer a broken font mapping
+            produced (docling's `replace_broken_text_layer`, #1006); every
+            other page keeps its text layer.
         no_table_former:
           type: boolean
           default: false
-          description: PDF/image — geometric table reconstruction instead of the TableFormer model.
+          description: >-
+            PDF/image — skip table structure (`do_table_structure=False`).
+            docling 2.150 emits an empty table; the words stay text, each
+            with its own box. The geometric grid is the fallback when
+            TableFormer was requested and its model files are missing.
         no_text_panels:
           type: boolean
           default: false
@@ -943,6 +1099,15 @@ components:
             HeadingHierarchyModel): PDF bookmarks are authoritative, then
             legal/outline numbering, then font style. Off by default; headings
             then keep the flat level the pipeline emits.
+        script_positions:
+          type: boolean
+          default: false
+          description: >
+            PDF — mark superscript and subscript text (docling's
+            script_position_options.enabled): characters drawn smaller than
+            their line and raised or lowered against it become runs with
+            formatting.script, an inline group in the JSON (HTML sup/sub);
+            Markdown joins the runs. Off by default.
         do_picture_classification:
           type: boolean
           default: false
@@ -1129,6 +1294,13 @@ components:
           description: >
             Email (.eml/.msg) — append an Attachments section listing names and
             content types; the attachments' bytes are never embedded.
+        parse_calendar_invitations:
+          type: boolean
+          default: true
+          description: >
+            Email (.eml) — append the events of the message's calendar parts
+            (inline or attached invitations) as a Calendar section, each entry
+            once (docling#5357); false keeps a calendar body as text.
         fetch_images:
           type: boolean
           default: false
@@ -1223,6 +1395,15 @@ components:
         md_page_break_placeholder:
           type: string
           description: Alias of `page_break_placeholder` (this server's historical spelling).
+        formatting_fallback_mode:
+          type: string
+          enum: [none, html]
+          description: >
+            How the Markdown renders underline and sub/superscript
+            (docling-core's `MarkdownParams.formatting_fallback_mode`, #1205):
+            `none` (default) drops them, `html` writes `<u>`, `<sub>` and
+            `<sup>`. Markdown only; the plain text drops them still. Alias
+            `md_formatting_fallback_mode`.
         pages:
           type: string
           pattern: '^\d+(-\d+)?$'
@@ -1253,6 +1434,15 @@ components:
           description: >-
             Keep each page's render as the JSON `pages[n].image` (docling's
             `generate_page_images`, #520).
+        use_embedded_picture_images:
+          type: boolean
+          default: false
+          description: >-
+            A PDF picture whose region holds exactly one embedded image with
+            nothing drawn over it gets that bitmap at native resolution (dpi
+            72) instead of the render crop (docling's
+            `use_embedded_picture_images`, #1007). Anything uncertain keeps
+            the crop.
         document_timeout:
           type: number
           exclusiveMinimum: 0
@@ -1548,6 +1738,12 @@ components:
       type: object
       properties:
         error: { type: string }
+        detail:
+          type: string
+          description: >
+            The same message under upstream docling-serve's name (FastAPI's
+            `HTTPException.detail`), which docling's `DoclingServiceClient`
+            reads — e.g. a refused `presigned_url` target (#1267).
         code:
           type: string
           enum: [password_required, wrong_password, not_decryptable, malformed_encryption]
@@ -1591,11 +1787,61 @@ components:
       type: object
       properties:
         task_id: { type: string }
-        task_type: { type: string, enum: [convert] }
+        task_type: { type: string, enum: [convert, chunk] }
         task_status: { type: string, enum: [pending, started, success, failure] }
         task_position: { type: ["null", integer] }
         task_meta: { type: ["null", object] }
         error_message: { type: string }
+    ChunkingOptions:
+      type: object
+      description: |
+        Upstream's `HybridChunkerOptions` / `HierarchicalChunkerOptions`
+        (#1259); on the file route each with a `chunking_` prefix.
+        `use_markdown_tables`, `use_markdown_images` and `image_placeholder`
+        are accepted and ignored, `chunker` is the path's.
+      properties:
+        include_raw_text: { type: boolean, default: false, description: "Also answer each chunk's body without its headings as `raw_text`." }
+        max_tokens: { type: integer, minimum: 1, description: "Hybrid only: the chunk budget (default 256, `DOCLING_CHUNK_MAX_TOKENS`)." }
+        merge_peers: { type: boolean, default: true, description: "Hybrid only: merge undersized same-heading neighbours." }
+        tokenizer:
+          type: string
+          default: sentence-transformers/all-MiniLM-L6-v2
+          description: >
+            Hybrid only. This server downloads no tokenizers: the default id is
+            the server's `.models/chunk/tokenizer.json` (or
+            `DOCLING_CHUNK_TOKENIZER`), another id reads
+            `.models/chunk/<id>/tokenizer.json`, a `….json` value is a
+            server-local relative path; no file is a 400.
+    ChunkDocumentResponse:
+      type: object
+      description: docling-serve's `ChunkDocumentResponse` (#1259).
+      properties:
+        chunks:
+          type: array
+          items:
+            type: object
+            properties:
+              filename: { type: string }
+              chunk_index: { type: integer }
+              text: { type: string, description: "The contextualized chunk: its headings, then its body." }
+              raw_text: { type: ["null", string] }
+              num_tokens: { type: ["null", integer], description: "Hybrid only: tokens of `text`." }
+              headings: { type: ["null", array], items: { type: string } }
+              captions: { type: "null" }
+              doc_items: { type: array, items: { type: string } }
+              page_numbers: { type: array, items: { type: integer } }
+              metadata: { type: object, description: "`origin` (the document's) and `has_image`." }
+        documents:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [ExportResult] }
+              content: { type: object, description: "`ExportDocumentResponse`; `json_content` under `include_converted_doc`." }
+              status: { type: string, enum: [success, partial_success, failure] }
+              errors: { type: array, items: { type: object } }
+              timings: { type: object }
+        processing_time: { type: number }
     UpstreamOptions:
       type: object
       description: |
@@ -1609,7 +1855,8 @@ components:
         `do_picture_classification`, `document_timeout`, `images_scale`,
         `pipeline` (vlm; others select by input format), `ocr_engine`
         (tesseract / tesserocr / tesseract_cli → Tesseract, the rest → the
-        built-in PP-OCR), `ocr_lang`, `target_type` (zip). This server's own
+        built-in PP-OCR), `ocr_lang`, `target_type` (zip; any value but `inbody` / `zip` — e.g.
+        `presigned_url` — is a 422, #1267). This server's own
         option names (`strict`, `password`, …) are read too; everything
         else is ignored.
       properties:
@@ -1625,6 +1872,11 @@ components:
         target_type: { type: string, enum: [inbody, zip] }
 
   parameters:
+    chunkerPath:
+      name: chunker
+      in: path
+      required: true
+      schema: { type: string, enum: [hybrid, hierarchical] }
     to:
       { name: to, in: query, schema: { $ref: "#/components/schemas/To" } }
     strict:
@@ -1643,12 +1895,16 @@ components:
       { name: pdf_password, in: query, schema: { type: string, format: password }, description: "Alias of password." }
     force_full_page_ocr:
       { name: force_full_page_ocr, in: query, schema: { type: boolean } }
+    replace_broken_text_layer:
+      { name: replace_broken_text_layer, in: query, schema: { type: boolean } }
     no_table_former:
       { name: no_table_former, in: query, schema: { type: boolean } }
     no_text_panels:
       { name: no_text_panels, in: query, schema: { type: boolean } }
     heading_hierarchy:
       { name: heading_hierarchy, in: query, schema: { type: boolean } }
+    script_positions:
+      { name: script_positions, in: query, schema: { type: boolean } }
     do_picture_classification:
       { name: do_picture_classification, in: query, schema: { type: boolean } }
     do_code_enrichment:
@@ -1721,12 +1977,16 @@ components:
       { name: page_break_placeholder, in: query, schema: { type: string } }
     md_page_break_placeholder:
       { name: md_page_break_placeholder, in: query, schema: { type: string }, description: "Alias of page_break_placeholder." }
+    formatting_fallback_mode:
+      { name: formatting_fallback_mode, in: query, schema: { type: string, enum: [none, html] }, description: "Underline and sub/superscript in Markdown: none (default) | html." }
     pandoc_api_version:
       { name: pandoc_api_version, in: query, schema: { type: string } }
     pandoc_heading_depth:
       { name: pandoc_heading_depth, in: query, schema: { type: string, enum: [docling, source] } }
     list_attachments:
       { name: list_attachments, in: query, schema: { type: boolean } }
+    parse_calendar_invitations:
+      { name: parse_calendar_invitations, in: query, schema: { type: boolean, default: true } }
     ebcdic_layout:
       { name: ebcdic_layout, in: query, schema: { type: string } }
     pages:
@@ -1753,6 +2013,8 @@ components:
       { name: images_scale, in: query, schema: { $ref: "#/components/schemas/ImagesScale" } }
     page_images:
       { name: page_images, in: query, schema: { type: boolean } }
+    use_embedded_picture_images:
+      { name: use_embedded_picture_images, in: query, schema: { type: boolean } }
     document_timeout:
       { name: document_timeout, in: query, schema: { type: number, exclusiveMinimum: 0 } }
     use_web_browser:

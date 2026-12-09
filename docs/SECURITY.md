@@ -21,6 +21,71 @@ known residual items.
   HTML and is off by default; enable it only for content you accept that risk
   for.
 
+### Denial-of-service reports: scope and scoring
+
+Which resource-exhaustion reports count as vulnerabilities, following
+docling's policy (docling#5475). A converter is built to take untrusted
+documents in its **default configuration**; running it in isolated workers
+with memory and CPU-time limits (see
+[`docling-serve`](#docling-serve-http-conversion-api) below) is defence
+in depth, not a substitute for the limits inside docling.rs.
+
+**In scope** — all three hold:
+
+- a small, attacker-controlled value or structure makes the conversion use
+  memory or CPU out of proportion to the input's size: a decompression bomb;
+  a declared span, repeat count, table or sheet size, image or page size used
+  as an allocation size; nesting that drives recursion; a super-linear
+  algorithm;
+- it happens in the default configuration;
+- the limits on by default do not stop it. These are the ones in
+  [Hardening in place](#hardening-in-place) at their defaults — among them
+  `DOCLING_RS_OOXML_MAX_MEMBER_MB` / `_MAX_TOTAL_MB` / `_MAX_MEMBERS`, the
+  `DOCLING_RS_ZIP_MAX_*` archive limits, `DOCLING_RS_MAX_PART_BYTES`,
+  `DOCLING_RS_MAX_IMAGE_PIXELS`, `DOCLING_RS_MAX_RENDER_PIXELS`,
+  `DOCLING_RS_MAX_IMAGE_BYTES`, `DOCLING_RS_MAX_XML_DEPTH`,
+  `DOCLING_RS_MAX_HTML_DEPTH`, `DOCLING_RS_SHEET_MAX_CELLS`,
+  `DOCLING_RS_ODS_MAX_REPEATED_CELLS` and `DOCLING_RS_MAX_TABLE_CELLS` /
+  `DOCLING_RS_MAX_TOTAL_TABLE_CELLS`, plus serve's request bounds.
+
+A limit that is off unless the operator sets it — a page range, a document
+timeout, `DOCLING_RS_MAX_IMAGES` / `DOCLING_RS_MAX_IMAGE_TOTAL_MB`,
+`DOCLING_RS_CUDA_MEM_LIMIT_MB` — does not take a default-configuration
+report out of scope. A document timeout is checked between pages and
+pipeline stages, so one page or one model run that never ends stays in scope
+with a timeout set.
+
+**Out of scope:**
+
+- cost that grows linearly with the bytes the attacker sends (a large ZIP
+  central directory, a long text);
+- resource use within the default limits, or within the limits the operator
+  set;
+- behaviour that needs an opt-in this page marks as risky — the
+  `web-browser` feature, `image_sources=remote` / `fetch_images`, the
+  `pdfium` feature, raised limits. Such a report is accepted at low
+  severity at most;
+- a bug in a dependency that docling.rs does not make reachable, or whose
+  fix its version pins do not block — report it to that project;
+- an attacker who already controls the process's working directory,
+  environment, model files or installed binaries (above).
+
+**Scoring:** CVSS 3.1 with `UI:R`, since a user or a service has to convert
+the file. Unbounded memory or CPU use in the default configuration is usually
+`AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H` — 6.5 (Medium); a bounded case, or one
+that needs an opt-in, takes `A:L`, `AC:H` or both. A separate third-party
+vulnerability is not chained into the score.
+
+### Reporting a vulnerability
+
+Do not open a public issue, discussion or pull request for a security
+problem. Report it privately through GitHub's **Report a vulnerability**
+button on the repository's
+[Security tab](https://github.com/docling-project/docling.rs/security)
+(the policy is [`.github/SECURITY.md`](../.github/SECURITY.md)), with the
+input or the steps that trigger it, the version, and the surface (library,
+CLI, serve, MCP, a binding).
+
 ## Hardening in place
 
 Resource limits that turn a crafted document from a process abort into a
@@ -32,16 +97,19 @@ secret or network variable is missing from this page.
 
 | Surface | Guard (default) | On exceed | Override |
 |---------|-----------------|-----------|----------|
-| Standalone image decode (`convert_image`, METS) | ONNX-free decode with `image::Limits`: 30000 px per side, 256 MiB allocation — a few-KB image declaring 60000×60000 no longer allocates ~10 GB | the image fails with an error | `DOCLING_RS_MAX_IMAGE_PIXELS` |
+| Standalone image decode (`convert_image`, METS) | ONNX-free decode with `image::Limits`: 30000 px per side, 256 MiB allocation — a few-KB image declaring 60000×60000 no longer allocates ~10 GB; a METS hOCR page size is held to the same cap (#1147) | an image input fails with an error; a METS page is left out (`PartialSuccess`, one page error) and the other pages convert | `DOCLING_RS_MAX_IMAGE_PIXELS` |
 | Rendered PDF page bitmap | 15000 px per side — a few-hundred-byte PDF declaring a huge `MediaBox` would otherwise ask for a multi-GB bitmap | the page fails with an error before anything is allocated | `DOCLING_RS_MAX_RENDER_PIXELS` |
 | Resolved images (HTML/EPUB/MHTML/JATS/AsciiDoc/ODF/Markdown/email, #646) | 32 MiB per image (also the remote fetch's read cap); per document: images resolved, their total bytes, a size floor — unlimited / unlimited / 0 by default | the picture stays a placeholder, one warning per document; the conversion never fails | `DOCLING_RS_MAX_IMAGE_BYTES`, `DOCLING_RS_MAX_IMAGES`, `DOCLING_RS_MAX_IMAGE_TOTAL_MB`, `DOCLING_RS_MIN_IMAGE_BYTES` (and the `max_image_bytes` / `max_images` / `max_image_total_mb` / `min_image_bytes` options) |
 | Table cells a document declares (docling-JSON `num_rows × num_cols` / `grid`, DocTags and DocLang OTSL streams — the dense grid every export materializes, #861; docling-core 2.103.1's `max_table_cells` / `max_total_table_cells`) | 1 000 000 cells per table (rows and columns bounded alone too) and 5 000 000 over all of a document's tables — a 10^6 × 10^6 `TableData` around one cell, or one OTSL row of a million tokens plus a million one-token rows, asked for 10^12 slots from a few MB | the document is **rejected** with the typed `LimitExceeded` on the error's source chain (`ConversionError::limit()`; serve answers 422) — docling-core's own load-time error; the tolerant `doctags::parse` leaves the table out instead | `DOCLING_RS_MAX_TABLE_CELLS`, `DOCLING_RS_MAX_TOTAL_TABLE_CELLS` |
 | DjVu scan render (OCR fallback) | the page is rendered into a 2500 px box | never fails: the bitmap is scaled down | `DOCLING_RS_DJVU_RENDER_PX` |
 | OOXML / EPUB part inflation (DOCX, PPTX, XLSX, EPUB) | 512 MiB per decompressed part (checked against the declared size, then while reading, so a lying header cannot get past it) | the part is **skipped** (never truncated, no message) and the conversion continues without it | `DOCLING_RS_MAX_PART_BYTES` |
+| OOXML package size (DOCX, PPTX, XLSX; #1163, docling's `check_archive_limits` — `max_file_bytes` / `max_total_bytes` / `max_member_count`, PPTX since docling#5113) | the sizes the central directory declares: 128 MiB per member, 512 MiB over all members, 10 000 members — checked before any part is read | the document is **rejected** with the typed `LimitExceeded` naming the member and the variable (`ConversionError::limit()`; serve answers 422), as docling fails it with `ArchiveLimitError` | `DOCLING_RS_OOXML_MAX_MEMBER_MB`, `DOCLING_RS_OOXML_MAX_TOTAL_MB`, `DOCLING_RS_OOXML_MAX_MEMBERS` |
 | ZIP inputs (a `.zip` given to the CLI or uploaded to serve, #557) | 10 000 entries · 256 MiB per entry · 1024 MiB in total · compression ratio 200 for an entry over 1 MiB — checked on the central directory before anything is inflated; nested ZIPs (#677) are shut by default (depth 1) and read at most 3 levels down, every level drawing on the same entry count and size budget (the nested archive's own bytes included) | the entry is skipped with its reason in the log; the other entries convert | `DOCLING_RS_ZIP_MAX_ENTRIES`, `DOCLING_RS_ZIP_MAX_ENTRY_MB`, `DOCLING_RS_ZIP_MAX_TOTAL_MB`, `DOCLING_RS_ZIP_MAX_RATIO`, `DOCLING_RS_ZIP_MAX_DEPTH` |
 | XML element nesting (`roxmltree` recurses per level) | 512 levels, counted by an iterative scan before parsing | an OOXML / EPUB part is skipped (`docling: …; part skipped` on stderr); a standalone XML input (JATS, USPTO, XBRL, DocLang, AbiWord, SVG) fails with an error | `DOCLING_RS_MAX_XML_DEPTH` |
 | HTML / EPUB DOM walk | 2000 levels, checked iteratively | the document is emitted as flattened text instead of overflowing the recursion stack — without the item tree and the source blocks, which the conversion says (#912): a `Notice` on the document naming the variable and the effective cap, and a `partial_success` carrying the same message (the CLI's warning, serve's `X-Docling-Status` / `X-Docling-Errors`) | `DOCLING_RS_MAX_HTML_DEPTH` |
 | Spreadsheet sheet size (calamine allocates the dense used area) | 10 000 000 cells in a sheet's used area — a 4 KB file with values in `A1` and `XFD1048576` asked for 17 billion | the sheet is skipped with a warning; the other sheets convert | `DOCLING_RS_SHEET_MAX_CELLS` |
+| Spreadsheet merges and sparse tables (#1167, docling#5483) | merges cover at most 100 000 cells per workbook and 1 000 cells outside a sheet's values; a table's empty positions beyond 4 × its content draw from a 100 000-cell workbook budget — a staircase of 4 000 values made a 4 000 000-cell table, a merge to `XFD1048576` aborted | a merge is clipped to the sheet's values (then to its top-left cell); a region past the budget is split into denser tables, every value kept, with a warning | — |
+| ODS / ODF repeated rows and cells (#1172, docling#5485) | `number-rows-repeated` / `number-columns-repeated` add at most 100 000 cells to a workbook beyond those written (trailing empty repeats free; an ODT/ODP table has its own budget, and its dense grid stays within `DOCLING_RS_MAX_TABLE_CELLS`) — an 833-byte ODS asked for 1.4 GB, an 800-byte ODT for 24 GB | a repetition keeps the copies that fit, then one, with a warning; the cells written in the file are kept | `DOCLING_RS_ODS_MAX_REPEATED_CELLS` |
 | Remote VLM page request (`--pipeline vlm`) | 600 s per page request (connect: 10 s) | the page fails with an error naming the cap; a timeout is not retried | `DOCLING_RS_VLM_TIMEOUT` |
 | Audio sample rate (ASR) | header-declared rate clamped to 8 kHz–768 kHz, so the resampler can't be steered into an OOM-sized upsample | clamped | — |
 | Encrypted Office documents (#625) | the Agile spin count is capped at the spec's 10 000 000, key/salt/block/hash sizes are checked against the spec before any hashing or allocation, and the declared plaintext size of an `EncryptedPackage` may not exceed its ciphertext (the stream itself is under the part budget above) | the document fails with "encryption header is damaged" naming the field | — |
@@ -62,9 +130,10 @@ secret or network variable is missing from this page.
 What is **not** bounded: there is no global page-count or input-size cap like
 Python docling's `convert(max_num_pages=…, max_file_size=…)` (both default to
 unlimited there); use `--page-range` to convert a window, and the server's
-`--max-body-mb` for uploads. An OOXML package has a per-part cap but no
-total or ratio cap across its parts (docling's strict OOXML path caps
-512 MiB per member and 2 GiB in total).
+`--max-body-mb` for uploads. A DOCX, PPTX or XLSX is bounded per member,
+in total and in member count (above); EPUB and the other ZIP-based formats
+read through the OOXML package keep the per-part cap alone, and no package
+has a compression-ratio cap (a ZIP *input* does, `DOCLING_RS_ZIP_MAX_RATIO`).
 
 ### Hyperlinks in the output
 
@@ -101,6 +170,14 @@ rejected before the renderer or the `image` crate tries to allocate the
 multi-gigabyte bitmap, which a few-hundred-byte crafted `MediaBox` otherwise
 forces (the `image` crate *panics* rather than erroring when that allocation
 fails).
+
+An XBRL instance's taxonomy references (`xbrl_taxonomy`, `--xbrl-taxonomy`)
+read only files inside the taxonomy directory (#1192): `\` counts as a
+separator, a root, drive or UNC prefix and any `..` are refused, and the
+canonical path — symlinks resolved — must lie under the canonical directory,
+on every platform (a lexical, `/`-only check let `C:/…` and `..\..\…`
+escape it on Windows). Remote references read only from the taxonomy
+packages (`.zip`) in that directory; nothing is fetched.
 
 ### Downloaded assets
 
@@ -309,11 +386,39 @@ fields.
 
 ## Known residual
 
-No open vulnerability advisory in either lockfile at this writing: the
-`quick-xml` (RUSTSEC-2026-0194 / -0195) and `zip` 8.x
+One vulnerability advisory is open in the root lockfile and accepted until
+its fix can be taken; the bindings' lockfile (`crates/docling-py`) has none.
+
+- **`libsqlite3-sys` 0.30.1 (RUSTSEC-2026-0459, CVE-2026-119375, medium).**
+  The crate bundles SQLite 3.46.0. SQLite before 3.54.0 can return
+  uninitialized page-cache memory when it opens a database together with a
+  `-wal` file whose page size differs from the database's: a crafted pair of
+  files makes ordinary queries return stale bytes of the process's memory.
+  The vector is local — the process has to open files someone else wrote.
+  - *Where it is linked:* only `docling-rag`'s SQLite store (its `sqlite`
+    feature, through `sqlx`). The converter, the CLI, `docling-serve` and the
+    Python / Node / wasm / C bindings do not link SQLite at all.
+  - *Exposure:* the store opens one file, the operator's `RAG_DATABASE_URL`
+    (`sqlite://data/rag.db` by default), which the process creates itself; no
+    request, upload or ingested document names a database. It takes write
+    access to that directory to plant a crafted pair — keep the store's
+    directory writable by the service account only, or use the Postgres
+    store (a build with the `postgres` feature and
+    `RAG_DATABASE_URL=postgres://…`), which opens no SQLite file.
+  - *Why it is not bumped:* cargo links one `libsqlite3-sys` per build and
+    `sqlx` owns the range — 0.8.6 pins `^0.30.1`, and 0.9.0 (which also needs
+    Rust 1.94, above this workspace's 1.92) stops at `< 0.38.0`. The patched
+    releases are `>= 0.39.0`. The bump follows the first `sqlx` release that
+    admits them; the ignore in `deps-update.yml` is dropped with it.
+
+The `quick-xml` (RUSTSEC-2026-0194 / -0195) and `zip` 8.x
 (RUSTSEC-2026-0367 / -0368 / -0369) residuals of earlier releases are gone —
 `calamine` 0.37 moved to `quick-xml` 0.41 and `zip` 9, and the last
 `quick-xml` 0.38 came through `object_store` 0.12, bumped to 0.14 (#952).
+`calamine` 0.38 (RUSTSEC-2026-0628: crafted `.xls` / `.xlsb` / `.ods` record
+offsets, lengths and indices panicked or drove unbounded allocations) is
+bumped to 0.39 (#1271), which bounds them and reads the OLE2 container
+through the maintained `cfb` crate.
 
 One *maintenance* warning (`INFO unmaintained`, not a vulnerability) remains
 and is tracked, not suppressed (#952):
@@ -347,7 +452,7 @@ cargo audit         # known-CVE scan of the dependency tree
 CI runs the same scan weekly over both committed lockfiles (the `audit` job in
 `.github/workflows/deps-update.yml`; an accepted residual advisory goes into
 its `AUDIT_IGNORES` *and* the "Known residual" section above — keep the two
-in sync; the list is empty at this writing). A new finding fails
+in sync; RUSTSEC-2026-0459 is the one entry at this writing). A new finding fails
 that job — the red run is the alarm — and triggers `audit-fix`, which runs
 `cargo audit fix` on both lockfiles and opens a `fix(deps):` PR with the
 semver-compatible bump when one exists; an advisory that needs a new major
