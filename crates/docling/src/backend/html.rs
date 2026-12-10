@@ -57,7 +57,9 @@ impl DeclarativeBackend for HtmlBackend {
 /// document declares (an XML declaration within the first 1024 bytes, else a
 /// `<meta charset>` / `http-equiv` charset within the first
 /// `max(2048, 5 % of the length)` bytes — bs4's search windows and regexes);
-/// else strict UTF-8; else windows-1252, which never fails. Each candidate is
+/// else, for a page without a mark whose first character is ASCII between
+/// NULs, UTF-16 / UTF-32 by that pattern (#1179); else strict UTF-8; else
+/// windows-1252, which never fails. Each candidate is
 /// taken only when it decodes without error, as upstream does. The one step
 /// not reproduced is bs4's third-party detector (chardet / charset_normalizer),
 /// consulted between the declaration and the fallbacks: it is heuristic and
@@ -66,7 +68,19 @@ impl DeclarativeBackend for HtmlBackend {
 /// (`encoding_rs`), so `iso-8859-1`/`latin1` decode as windows-1252 the way
 /// browsers do, where Python's codec would map 0x80–0x9F to C1 controls.
 pub(crate) fn decode_html_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    use encoding_rs::{Encoding, WINDOWS_1252};
+    use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, WINDOWS_1252};
+    // UTF-32 before UTF-16: its LE mark starts with UTF-16 LE's, and
+    // `encoding_rs` knows no UTF-32 (#1179, docling#5274's tests).
+    for (bom, little_endian) in [
+        (&[0xff, 0xfe, 0, 0][..], true),
+        (&[0, 0, 0xfe, 0xff][..], false),
+    ] {
+        if let Some(rest) = bytes.strip_prefix(bom) {
+            if let Ok(text) = crate::source::decode_utf32(rest, little_endian) {
+                return text;
+            }
+        }
+    }
     if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
         if let Some(text) =
             enc.decode_without_bom_handling_and_without_replacement(&bytes[bom_len..])
@@ -80,6 +94,23 @@ pub(crate) fn decode_html_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
                 return text;
             }
         }
+    }
+    // Without a mark, ASCII markup in UTF-16 / UTF-32 is valid UTF-8 full of
+    // NULs; bs4's detector reads it as UTF-16/32, so a NUL pattern around the
+    // first character settles it here (a cheap stand-in for the detector, for
+    // these encodings only).
+    let first = bytes.iter().position(|&b| b != 0);
+    let utf16 =
+        |enc: &'static Encoding| enc.decode_without_bom_handling_and_without_replacement(bytes);
+    let sniffed = match (first, bytes.get(..4)) {
+        (Some(0), Some([_, 0, 0, 0])) => crate::source::decode_utf32(bytes, true).ok(),
+        (Some(3), Some([0, 0, 0, _])) => crate::source::decode_utf32(bytes, false).ok(),
+        (Some(0), Some([_, 0, _, 0])) => utf16(UTF_16LE),
+        (Some(1), Some([0, _, 0, _])) => utf16(UTF_16BE),
+        _ => None,
+    };
+    if let Some(text) = sniffed {
+        return text;
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         return std::borrow::Cow::Borrowed(text);
@@ -126,8 +157,22 @@ pub(crate) fn convert_html_with(
     images: &dyn ImageResolver,
     infer_furniture: bool,
 ) -> DoclingDocument {
+    convert_html_opts(name, html, images, infer_furniture, true)
+}
+
+/// [`convert_html_with`] plus docling's `add_title`: `false` leaves the
+/// `<title>` out of both outputs — how the email backend converts a
+/// `text/html` part (`HTMLBackendOptions(add_title=False,
+/// infer_furniture=False)`).
+pub(crate) fn convert_html_opts(
+    name: &str,
+    html: &str,
+    images: &dyn ImageResolver,
+    infer_furniture: bool,
+    add_title: bool,
+) -> DoclingDocument {
     let mut doc = DoclingDocument::new(name);
-    let flattened = append_fragment_with(html, &mut doc.nodes, images, infer_furniture);
+    let flattened = append_fragment_with(html, &mut doc.nodes, images, infer_furniture, add_title);
     // The flat nodes above drive Markdown / DocLang / LaTeX; the JSON export
     // takes docling's item tree, built by a call-for-call port of upstream's
     // walk ([`super::html_tree`]) so the JSON structure — heading nesting,
@@ -137,16 +182,110 @@ pub(crate) fn convert_html_with(
     match flattened {
         Some(notice) => doc.notices.push(notice),
         None => {
-            let parsed = Html::parse_document(html);
+            let parsed = parse_html_document(html);
             doc.tree = Some(super::html_tree::build_tree(
                 &parsed,
                 images,
                 infer_furniture,
-                true,
+                add_title,
             ));
         }
     }
     doc
+}
+
+/// A picture for an `<img>` of a paragraph, captioned as upstream's
+/// `_emit_image` captions it: the `alt` text, linked to the nearest
+/// enclosing `<a href>` (a figure's caption is settled by the figure).
+fn paragraph_picture(img: ElementRef, images: &dyn ImageResolver) -> Node {
+    let e = img.value();
+    let caption = e.attr("alt").filter(|a| !a.is_empty()).map(str::to_string);
+    let caption_href = caption.as_ref().and_then(|_| {
+        img.ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|a| {
+                a.value().name() == "a" && a.value().attr("href").is_some_and(|h| !h.is_empty())
+            })
+            .and_then(|a| a.value().attr("href"))
+            .map(normalize_url)
+    });
+    Node::Picture {
+        caption,
+        caption_href,
+        image: img_src(e).and_then(|s| images.resolve(&s)),
+        classification: None,
+        description: None,
+        caption_parent: Default::default(),
+        caption_location: None,
+    }
+}
+
+/// Parse an HTML document the way both walks read it: html5ever's tree,
+/// then each `<q>` given its quotation marks as text ([`add_quotation_marks`]).
+pub(crate) fn parse_html_document(html: &str) -> Html {
+    let mut parsed = Html::parse_document(html);
+    add_quotation_marks(&mut parsed);
+    parsed
+}
+
+/// A `<q>`'s quotation marks — `(outer, inner)` pairs — by the primary
+/// subtag of its language (docling's `_Q_QUOTATION_MARKS_BY_LANG`); an
+/// unknown language gets English marks.
+fn quotation_marks(lang: &str) -> [(&'static str, &'static str); 2] {
+    match lang {
+        "cs" | "de" => [("„", "“"), ("‚", "‘")],
+        "el" | "es" | "it" => [("«", "»"), ("“", "”")],
+        "fr" => [("«", "»"), ("«", "»")],
+        "ja" => [("「", "」"), ("『", "』")],
+        "nl" => [("‘", "’"), ("“", "”")],
+        "pl" => [("„", "”"), ("«", "»")],
+        "ru" | "uk" => [("«", "»"), ("„", "“")],
+        "sv" => [("”", "”"), ("’", "’")],
+        _ => [("“", "”"), ("‘", "’")],
+    }
+}
+
+/// A browser draws a `<q>`'s quotation marks from CSS (`open-quote` /
+/// `close-quote`), so the markup does not hold them; docling adds them as
+/// text before the walk (docling#5388, #1175), and so does this: the outer
+/// pair at depth 0, the inner pair inside another `<q>`, the pair chosen by
+/// the nearest `lang` (or `xml:lang`) on the `<q>` or an ancestor. The marks
+/// land in each item's `orig`; `text` gets the usual quote folding.
+fn add_quotation_marks(parsed: &mut Html) {
+    let marks: Vec<(ego_tree::NodeId, &'static str, &'static str)> = parsed
+        .select(cached_selector!("q"))
+        .map(|q| {
+            let lang = std::iter::once(q)
+                .chain(q.ancestors().filter_map(ElementRef::wrap))
+                .find_map(|e| {
+                    e.value()
+                        .attr("lang")
+                        .or_else(|| e.value().attr("xml:lang"))
+                })
+                .map(|l| {
+                    l.trim()
+                        .to_ascii_lowercase()
+                        .split('-')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let nested = q
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|e| e.value().name() == "q");
+            let (open, close) = quotation_marks(&lang)[usize::from(nested)];
+            (q.id(), open, close)
+        })
+        .collect();
+    for (id, open, close) in marks {
+        let text = |s: &str| scraper::Node::Text(scraper::node::Text { text: s.into() });
+        if let Some(mut q) = parsed.tree.get_mut(id) {
+            q.prepend(text(open));
+            q.append(text(close));
+        }
+    }
 }
 
 /// The depth-cap notice (#912): the page nests past
@@ -159,7 +298,7 @@ fn depth_notice() -> docling_core::Notice {
 /// Markdown backend, which feeds embedded raw-HTML blocks through here (as
 /// docling does).
 pub(crate) fn append_fragment(html: &str, out: &mut Vec<Node>, images: &dyn ImageResolver) {
-    append_fragment_with(html, out, images, true);
+    append_fragment_with(html, out, images, true, true);
 }
 
 /// [`append_fragment`] with docling's `infer_furniture` option (see
@@ -170,6 +309,7 @@ fn append_fragment_with(
     out: &mut Vec<Node>,
     images: &dyn ImageResolver,
     infer_furniture: bool,
+    add_title: bool,
 ) -> Option<docling_core::Notice> {
     // html5ever's tree builder walks its stack of open elements per tag, so
     // a page nested tens of thousands of elements deep parses in quadratic
@@ -184,12 +324,16 @@ fn append_fragment_with(
         }
         return Some(depth_notice());
     }
-    let parsed = Html::parse_document(html);
+    let parsed = parse_html_document(html);
     // The document `<title>` is docling's furniture-layer title heading — it
     // precedes the body content and is excluded from Markdown (the JSON gets
     // it from the item tree, `html_tree`). Fragments (e.g. Markdown-embedded
     // HTML) carry no `<title>`, so none is added.
-    if let Some(title) = parsed.select(cached_selector!("title")).next() {
+    if let Some(title) = parsed
+        .select(cached_selector!("title"))
+        .next()
+        .filter(|_| add_title)
+    {
         let text = normalize_ws(&title.text().collect::<String>());
         if !text.is_empty() {
             out.push(Node::Furniture {
@@ -286,6 +430,35 @@ fn mark_leading_furniture(nodes: &mut [Node]) {
 /// are honored beyond that — a full CSS cascade (class/stylesheet-driven
 /// visibility, e.g. Wikipedia's collapsed menus) still needs a real browser and
 /// is out of scope, as is docling's `_has_rendered_presence` zero-size check.
+/// docling's `_get_cell_header_flags` (docling#5446, #1174): a cell's
+/// `(column_header, row_header)`. A `<th>` whose `scope` is `col` /
+/// `colgroup` heads its column, `row` / `rowgroup` its row, in any case;
+/// any other cell keeps the row-based flags — a header row (`col_header`:
+/// no `<td>` in it) heads columns unless it is a row-header row, and a
+/// `<th>` beside data cells heads its row.
+pub(super) fn cell_header_flags(
+    cell: &scraper::node::Element,
+    col_header: bool,
+    row_header: bool,
+) -> (bool, bool) {
+    let is_th = cell.name() == "th";
+    if is_th {
+        match cell
+            .attr("scope")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("col" | "colgroup") => return (true, false),
+            Some("row" | "rowgroup") => return (false, true),
+            _ => {}
+        }
+    }
+    (
+        col_header && !row_header,
+        row_header || (!col_header && is_th),
+    )
+}
+
 pub(super) fn is_hidden(e: &scraper::node::Element) -> bool {
     if e.attr("hidden").is_some() {
         return true;
@@ -603,11 +776,7 @@ fn walk_block_nodes<'a>(
     for child in children {
         match child.value() {
             HtmlNode::Text(text) => {
-                let run = normalize_ws(text);
-                if !run.is_empty() {
-                    inline.md.push(serialize_run(&run, base, None));
-                    inline.push_rich(base.to_inline_run(&run));
-                }
+                inline.text_node(text, base);
             }
             HtmlNode::Element(e) => {
                 let Some(cref) = ElementRef::wrap(child) else {
@@ -720,7 +889,7 @@ fn walk_block_nodes<'a>(
 
 fn flush_inline(buf: &mut RunBuf, nodes: &mut Vec<Node>) {
     if !buf.md.is_empty() {
-        push_inline_paragraph(nodes, finalize(&buf.md), std::mem::take(&mut buf.rich));
+        push_inline_paragraph(nodes, finalize(buf), std::mem::take(&mut buf.rich));
     }
     *buf = RunBuf::default();
 }
@@ -771,6 +940,13 @@ fn handle_block(
                 let (text, runs) = render_inline(elem, base);
                 push_inline_paragraph(nodes, text, runs);
             }
+            // upstream's `_handle_block` emits every `<img>` of the paragraph
+            // after its text (`for img_tag in tag("img")`), as the item tree
+            // does; the flat walk used to drop them, so the Markdown lost
+            // every picture inside a `<p>` (#1177).
+            for img in elem.select(cached_selector!("img")) {
+                nodes.push(paragraph_picture(img, images));
+            }
         }
         "ul" | "ol" => walk_list(elem, name == "ol", nodes, list_level, base, images),
         "dl" => walk_dl(elem, nodes, list_level, base, images),
@@ -785,7 +961,11 @@ fn handle_block(
                 // <code>the docs</code>…`), and re-parsing the joined text
                 // would lose the code flag on a linked segment and split the
                 // separators into their own plain runs.
-                push_inline_paragraph(nodes, runs.md.join(" "), std::mem::take(&mut runs.rich));
+                push_inline_paragraph(
+                    nodes,
+                    pre_runs_md(elem, base),
+                    std::mem::take(&mut runs.rich),
+                );
             } else {
                 let (language, text) = extract_pre(elem);
                 nodes.push(Node::Code {
@@ -828,9 +1008,9 @@ fn handle_block(
             // docling#4050: every child except the `<figcaption>` is dispatched
             // (an `<img>` becomes a picture, block tags go through the block
             // handler, inline content accumulates as text), and the caption is
-            // resolved afterwards — every picture the figure produced takes the
-            // figcaption as its caption (docling's `_emit_image` looks up the
-            // enclosing figure's figcaption); when no picture came out, the
+            // resolved afterwards — the first picture the figure produced takes
+            // the figcaption as its caption (docling's `_emit_image` claims the
+            // enclosing figure's figcaption once); when no picture came out, the
             // figcaption becomes a caption item of its own, attached to the
             // figure's first item when that is a table (`TableItem.captions`).
             let start = nodes.len();
@@ -840,11 +1020,7 @@ fn handle_block(
             for child in elem.children() {
                 match child.value() {
                     HtmlNode::Text(text) => {
-                        let run = normalize_ws(text);
-                        if !run.is_empty() {
-                            inline.md.push(serialize_run(&run, base, None));
-                            inline.push_rich(base.to_inline_run(&run));
-                        }
+                        inline.text_node(text, base);
                     }
                     HtmlNode::Element(e) => {
                         let Some(cref) = ElementRef::wrap(child) else {
@@ -882,6 +1058,9 @@ fn handle_block(
                 }
             }
             flush_inline(&mut inline, nodes);
+            // The first picture claims the figcaption; a later one keeps its
+            // own `alt` (docling#4745, #1177: a figure of several images
+            // keeps one caption).
             let produced = &mut nodes[start..];
             let mut any_picture = false;
             for node in produced.iter_mut() {
@@ -891,11 +1070,11 @@ fn handle_block(
                     ..
                 } = node
                 {
-                    any_picture = true;
-                    if cap_text.is_some() {
+                    if !any_picture && cap_text.is_some() {
                         *caption = cap_text.clone();
                         *caption_href = cap_href.clone();
                     }
+                    any_picture = true;
                 }
             }
             if !any_picture {
@@ -1241,9 +1420,12 @@ fn walk_list(
         // The item's own inline text, then its block content. Images fold into
         // the item text (so the list stays tight); nested lists and tables
         // follow as their own nodes.
-        let mut runs = RunBuf::default();
+        let mut runs = RunBuf {
+            keep_br: true,
+            ..RunBuf::default()
+        };
         collect_li_inline(li, base, &mut runs);
-        let mut text = finalize(&runs.md);
+        let mut text = finalize(&runs);
         let mut nested: Vec<(&str, ElementRef)> = Vec::new();
         append_li_blocks(li, &mut text, &mut nested);
         // An item without text still holds its table (docling#4617): an
@@ -1262,6 +1444,7 @@ fn walk_list(
                 marker: list_style_marker(li.value())
                     .or_else(|| has_start.then(|| format!("{number}."))),
                 location: None,
+                split: None,
                 dclx: None,
                 href: first_href(li),
                 layer: None,
@@ -1404,11 +1587,7 @@ fn collect_li_inline(li: ElementRef, base: Fmt, runs: &mut RunBuf) {
     for child in li.children() {
         match child.value() {
             HtmlNode::Text(t) => {
-                let run = normalize_ws(t);
-                if !run.is_empty() {
-                    runs.md.push(serialize_run(&run, base, None));
-                    runs.push_rich(base.to_inline_run(&run));
-                }
+                runs.text_node(t, base);
             }
             HtmlNode::Element(e) => {
                 let Some(cref) = ElementRef::wrap(child) else {
@@ -1420,7 +1599,11 @@ fn collect_li_inline(li: ElementRef, base: Fmt, runs: &mut RunBuf) {
                 match e.name() {
                     "ul" | "ol" | "dl" | "img" | "table" => {} // pulled out as blocks
                     "p" | "div" | "section" | "article" | "blockquote" => {
-                        collect_li_inline(cref, base, runs)
+                        // A block child is a word boundary (docling#3891):
+                        // `<li>a<p>para</p>` reads `a para`.
+                        runs.pending = true;
+                        collect_li_inline(cref, base, runs);
+                        runs.pending = true;
                     }
                     _ => collect_element(cref, base, None, runs),
                 }
@@ -1506,6 +1689,7 @@ fn walk_dl(
                         level,
                         marker: None,
                         location: None,
+                        split: None,
                         dclx: None,
                         href: first_href(c),
                         layer: None,
@@ -1532,11 +1716,7 @@ fn walk_dd(
     for child in dd.children() {
         match child.value() {
             HtmlNode::Text(t) => {
-                let run = normalize_ws(t);
-                if !run.is_empty() {
-                    runs.md.push(serialize_run(&run, base, None));
-                    runs.push_rich(base.to_inline_run(&run));
-                }
+                runs.text_node(t, base);
             }
             HtmlNode::Element(e) => {
                 let Some(cref) = ElementRef::wrap(child) else {
@@ -1550,7 +1730,7 @@ fn walk_dd(
             _ => {}
         }
     }
-    let text = finalize(&runs.md);
+    let text = finalize(&runs);
     if !text.is_empty() {
         nodes.push(Node::ListItem {
             ordered: false,
@@ -1560,6 +1740,7 @@ fn walk_dd(
             level,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: first_href(dd),
             layer: None,
@@ -1614,16 +1795,27 @@ impl Fmt {
 #[derive(Default)]
 struct RunBuf {
     md: Vec<String>,
+    /// Per `md` entry: whether the source had whitespace before it — the
+    /// run boundary docling's runs now carry themselves (schema 1.11.0,
+    /// #997). [`finalize`] joins on it instead of a blanket space, so
+    /// `<b>x</b>.` is `**x**.` and `H<sub>2</sub>O` is `H2O`.
+    gaps: Vec<bool>,
+    /// Whitespace seen since the last `md` entry.
+    pending: bool,
+    /// A list item's runs (docling#3891): a `<br>` between two differently
+    /// annotated runs stays a line break instead of reading as a space.
+    keep_br: bool,
     rich: Vec<InlineRun>,
     /// Every text part in order with its annotation — docling's
     /// `AnnotatedTextList`, which the heading rule (`to_single_text_element`,
     /// [`render_heading`]) reads.
     parts: Vec<TextPart>,
     /// The last plain (non-link) text run — its index in `md` and `rich`, its
-    /// text and formatting — so the next same-annotation segment can merge
-    /// into it ([`RunBuf::push_text`]). Invalidated by anything pushed after
-    /// it (the indices no longer point at the tails).
-    last_plain: Option<(usize, usize, String, Fmt)>,
+    /// Markdown-side and DocLang-side text and formatting — so the next
+    /// same-annotation segment can merge into it ([`RunBuf::push_text`]).
+    /// Invalidated by anything pushed after it (the indices no longer point
+    /// at the tails).
+    last_plain: Option<(usize, usize, String, String, Fmt)>,
     /// How many runs `rich` would hold without the same-annotation merge —
     /// what the anchor-folding rule in [`collect_element`] counts (a TOC
     /// entry `<a><span>1</span><span>Etymology</span></a>` is *fragmented*
@@ -1644,9 +1836,52 @@ struct TextPart {
     text: String,
     fmt: Fmt,
     hyperlink: Option<String>,
+    /// Whitespace before it in the source (see [`RunBuf::gaps`]).
+    gap: bool,
 }
 
 impl RunBuf {
+    /// Push a Markdown entry, recording whether whitespace preceded it.
+    fn push_md(&mut self, md: String) {
+        self.md.push(md);
+        self.gaps.push(std::mem::take(&mut self.pending));
+    }
+
+    /// Note a source text node's leading whitespace: a boundary before
+    /// what follows.
+    fn ws_before(&mut self, raw: &str) {
+        if raw
+            .chars()
+            .next()
+            .is_some_and(docling_core::inline::is_space)
+        {
+            self.pending = true;
+        }
+    }
+
+    /// Note a source text node's trailing whitespace.
+    fn ws_after(&mut self, raw: &str) {
+        if raw
+            .chars()
+            .last()
+            .is_some_and(docling_core::inline::is_space)
+        {
+            self.pending = true;
+        }
+    }
+
+    /// A bare text node of a block (no annotation of its own): its Markdown
+    /// run and structured run, with its edge whitespace as boundaries.
+    fn text_node(&mut self, raw: &str, base: Fmt) {
+        self.ws_before(raw);
+        let run = normalize_ws(raw);
+        if !run.is_empty() {
+            self.push_md(serialize_run(&run, base, None));
+            self.push_rich(base.to_inline_run(&run));
+        }
+        self.ws_after(raw);
+    }
+
     /// Append a plain text segment (already whitespace-normalized) as a
     /// Markdown run, a structured run and a part. Two adjacent segments with
     /// the same annotation — formatting, no hyperlink — merge into one run
@@ -1659,20 +1894,29 @@ impl RunBuf {
             text: text.to_string(),
             fmt,
             hyperlink: hyperlink.map(str::to_string),
+            gap: self.pending,
         });
         if hyperlink.is_none() && !self.merge_next {
-            if let Some((mi, ri, prev, pfmt)) = self.last_plain.clone() {
+            if let Some((mi, ri, prev_md, prev, pfmt)) = self.last_plain.clone() {
                 if pfmt == fmt && mi + 1 == self.md.len() && ri + 1 == self.rich.len() {
+                    // Merged faithfully: a space only where the source has
+                    // one (#997). The DocLang run keeps its old join.
+                    let sep = if std::mem::take(&mut self.pending) {
+                        " "
+                    } else {
+                        ""
+                    };
+                    let merged_md = format!("{prev_md}{sep}{text}");
                     let merged = format!("{prev} {text}");
-                    self.md[mi] = serialize_run(&merged, fmt, None);
+                    self.md[mi] = serialize_run(&merged_md, fmt, None);
                     self.rich[ri].text = merged.clone();
-                    self.last_plain = Some((mi, ri, merged, fmt));
+                    self.last_plain = Some((mi, ri, merged_md, merged, fmt));
                     self.unmerged_runs += 1;
                     return;
                 }
             }
         }
-        self.md.push(serialize_run(text, fmt, hyperlink));
+        self.push_md(serialize_run(text, fmt, hyperlink));
         if hyperlink.is_some() {
             self.push_rich_link(fmt.to_inline_run(text));
             self.last_plain = None;
@@ -1690,6 +1934,7 @@ impl RunBuf {
                 (
                     self.md.len() - 1,
                     self.rich.len() - 1,
+                    text.to_string(),
                     text.to_string(),
                     fmt,
                 )
@@ -1712,6 +1957,7 @@ impl RunBuf {
             return;
         };
         self.md.truncate(n - 2);
+        self.gaps.truncate(n - 2);
         self.md[n - 3] = serialize_run(&folded, fmt, None);
     }
 
@@ -1753,9 +1999,16 @@ impl RunBuf {
     /// stays: that's a paragraph break). The caller pushes the md run before
     /// the rich run, so the sentinel sits one before the end.
     fn drop_single_sentinel(&mut self) {
+        if self.keep_br {
+            return;
+        }
         let n = self.md.len();
         if n >= 2 && self.md[n - 2] == BR_SENTINEL && (n < 3 || self.md[n - 3] != BR_SENTINEL) {
             self.md.remove(n - 2);
+            self.gaps.remove(n - 2);
+            // The fragment after the dropped `<br>` starts a new annotation:
+            // the boundary reads as a space.
+            self.gaps[n - 2] = true;
         }
     }
 }
@@ -1776,7 +2029,7 @@ fn same_style(a: &InlineRun, b: &InlineRun) -> bool {
 fn render_inline_fmt(elem: ElementRef, base: Fmt) -> String {
     let mut runs = RunBuf::default();
     collect_runs(elem, base, None, &mut runs);
-    finalize(&runs.md)
+    finalize(&runs)
 }
 
 /// A heading's Markdown — docling's `_handle_heading` makes the heading ONE
@@ -1789,15 +2042,20 @@ fn render_heading(elem: ElementRef, base: Fmt) -> String {
     let mut runs = RunBuf::default();
     collect_runs(elem, base, None, &mut runs);
     if runs.parts.is_empty() {
-        return finalize(&runs.md);
+        return finalize(&runs);
     }
-    let text = runs
-        .parts
-        .iter()
-        .map(|p| p.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    // The parts concatenated with the source's boundaries (#997).
+    let mut text = String::new();
+    for p in &runs.parts {
+        let t = p.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !text.is_empty() && p.gap {
+            text.push(' ');
+        }
+        text.push_str(t);
+    }
     let plain = Fmt {
         raw: base.raw,
         ..Fmt::default()
@@ -1837,39 +2095,28 @@ fn shared_hyperlink(parts: &[TextPart]) -> Option<String> {
 fn render_inline(elem: ElementRef, base: Fmt) -> (String, Vec<InlineRun>) {
     let mut runs = RunBuf::default();
     collect_runs(elem, base, None, &mut runs);
-    (finalize(&runs.md), runs.rich)
+    (finalize(&runs), runs.rich)
 }
 
 /// docling represents a `<br>` with a sentinel that the serializer rewrites.
 const BR_SENTINEL: &str = "\u{e000}";
 const BR_CHAR: char = '\u{e000}';
 
-/// A `<pre>` part's text: each `<br>` sentinel with at most one space on
-/// either side (` ?SENT ?`) is a newline; the ends are trimmed (#769).
+/// A `<pre>` part's text: each `<br>` sentinel is a newline and nothing
+/// else (docling#5397, #1178 — the spaces beside it are the code's
+/// indentation; it used to take one space on either side along, ` ?SENT ?`,
+/// eating a column of every indented line after a `<br>`).
+///
+/// No trim: a `<pre>`'s interior runs keep their whitespace (#997); the
+/// callers trim the block's own edges.
 pub(super) fn pre_line_breaks(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let space_br = chars[i] == ' ' && chars.get(i + 1) == Some(&BR_CHAR);
-        if chars[i] == BR_CHAR || space_br {
-            i += if space_br { 2 } else { 1 };
-            if chars.get(i) == Some(&' ') {
-                i += 1;
-            }
-            out.push('\n');
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out.trim().to_string()
+    text.replace(BR_CHAR, "\n")
 }
 
 /// upstream's `_resolve_line_breaks` (docling#4675, #769): in text that is
 /// one paragraph — a heading, a caption, a list item — every `<br>`
 /// sentinel with the spaces before it and the spaces and sentinels after it
-/// (` *SENT[ SENT]*`) is one line break; the ends are trimmed.
+/// (` *SENT[ SENT]*`) is one line break.
 pub(super) fn resolve_line_breaks(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -1891,13 +2138,22 @@ pub(super) fn resolve_line_breaks(text: &str) -> String {
             i = j.max(i + 1);
         }
     }
-    out.trim().to_string()
+    // Never trims (docling#3891): it also runs on single inline runs, whose
+    // edge whitespace is the run boundary; callers trim block edges.
+    out
 }
 
 /// Join runs with single spaces, then turn `<br>` sentinels into newlines,
 /// stripping the spaces the join inserted around them.
-fn finalize(runs: &[String]) -> String {
-    let joined = runs.join(" ");
+fn finalize(buf: &RunBuf) -> String {
+    // Joined where the source had whitespace (#997), never elsewhere.
+    let mut joined = String::new();
+    for (i, run) in buf.md.iter().enumerate() {
+        if i > 0 && buf.gaps.get(i).copied().unwrap_or(true) {
+            joined.push(' ');
+        }
+        joined.push_str(run);
+    }
     if !joined.contains(BR_SENTINEL) {
         return joined;
     }
@@ -1924,10 +2180,12 @@ fn collect_runs(elem: ElementRef, fmt: Fmt, hyperlink: Option<&str>, runs: &mut 
     for child in elem.children() {
         match child.value() {
             HtmlNode::Text(text) => {
+                runs.ws_before(text);
                 let normalized = normalize_ws(text);
                 if !normalized.is_empty() {
                     runs.push_text(&normalized, fmt, hyperlink);
                 }
+                runs.ws_after(text);
             }
             HtmlNode::Element(_) => {
                 if let Some(cref) = ElementRef::wrap(child) {
@@ -1977,6 +2235,74 @@ fn contains_block(elem: ElementRef) -> bool {
 /// The inline formatting an element applies to its children — the same tag
 /// set [`collect_element`] matches, for callers that block-walk an inline
 /// wrapper (#284) and still owe the wrapper's formatting to its inline text.
+/// A `<pre>` with inline structure as Markdown: each annotated segment a
+/// code span over its verbatim text (#997, docling#3891 — preformatted, so
+/// every interior space is significant and stays inside its span), same-
+/// annotation neighbours merged, only the block's edges trimmed.
+fn pre_runs_md(pre: ElementRef, base: Fmt) -> String {
+    fn walk(
+        el: ElementRef,
+        fmt: Fmt,
+        link: Option<&str>,
+        out: &mut Vec<(String, Fmt, Option<String>)>,
+    ) {
+        for child in el.children() {
+            match child.value() {
+                HtmlNode::Text(t) => push(out, t, fmt, link),
+                HtmlNode::Element(e) => {
+                    let Some(cref) = ElementRef::wrap(child) else {
+                        continue;
+                    };
+                    if is_hidden(e) || matches!(e.name(), "script" | "style" | "img") {
+                        continue;
+                    }
+                    match e.name() {
+                        "br" => push(out, BR_SENTINEL, fmt, link),
+                        "a" => {
+                            let href = e.attr("href").map(normalize_url);
+                            walk(cref, fmt, href.as_deref().or(link), out);
+                        }
+                        name => walk(cref, tag_fmt(name, fmt), link, out),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn push(out: &mut Vec<(String, Fmt, Option<String>)>, t: &str, fmt: Fmt, link: Option<&str>) {
+        match out.last_mut() {
+            Some((text, f, l)) if *f == fmt && l.as_deref() == link => text.push_str(t),
+            _ => out.push((t.to_string(), fmt, link.map(str::to_string))),
+        }
+    }
+    let mut segs = Vec::new();
+    walk(pre, Fmt { code: true, ..base }, None, &mut segs);
+    if let Some(head) = segs.first_mut() {
+        head.0 = head.0.trim_start_matches('\n').to_string();
+    }
+    if let Some(tail) = segs.last_mut() {
+        tail.0 = tail.0.trim_end().to_string();
+    }
+    let n = segs.len();
+    let mut md = String::new();
+    for (i, (text, fmt, link)) in segs.iter().enumerate() {
+        let text = pre_line_breaks(text);
+        if text.is_empty() {
+            continue;
+        }
+        if text.trim().is_empty() && text.contains('\n') {
+            // A run of `<br>` alone: a line break between its neighbours,
+            // never inside a code span.
+            if 0 < i && i + 1 < n {
+                md.push('\n');
+            }
+            continue;
+        }
+        md.push_str(&serialize_run(&text, *fmt, link.as_deref()));
+    }
+    md
+}
+
 fn tag_fmt(name: &str, base: Fmt) -> Fmt {
     match name {
         "b" | "strong" => Fmt { bold: true, ..base },
@@ -2066,7 +2392,10 @@ fn collect_element(elem: ElementRef, fmt: Fmt, hyperlink: Option<&str>, runs: &m
         // the structured stream it folds the next same-formatting segment into
         // the previous run with a newline (docling keeps `a<br>b` as one item).
         "br" => {
-            runs.md.push(BR_SENTINEL.to_string());
+            runs.push_md(BR_SENTINEL.to_string());
+            // A line break is a boundary: what follows is not glued on
+            // (a heading's `Title<br>line` reads `Title line`).
+            runs.pending = true;
             runs.merge_next = true;
         }
         "a" => {
@@ -2101,16 +2430,30 @@ fn collect_element(elem: ElementRef, fmt: Fmt, hyperlink: Option<&str>, runs: &m
                 } else {
                     fmt
                 };
-                runs.md.push(serialize_run(&joined, run_fmt, link));
+                // The Markdown side keeps the fragments' own boundaries
+                // (#997): `<span>[</span>1<span>]</span>` is `[1]`.
+                let mut joined_md = String::new();
+                for (i, part) in inner.parts.iter().enumerate() {
+                    if i > 0 && part.gap {
+                        joined_md.push(' ');
+                    }
+                    joined_md.push_str(&part.text);
+                }
+                if inner.parts.first().is_some_and(|p| p.gap) {
+                    runs.pending = true;
+                }
+                runs.push_md(serialize_run(&joined_md, run_fmt, link));
+                runs.pending = inner.pending;
                 if link.is_some() {
                     runs.push_rich_link(run_fmt.to_inline_run(&joined));
                 } else {
                     runs.push_rich(run_fmt.to_inline_run(&joined));
                 }
                 runs.parts.push(TextPart {
-                    text: joined,
+                    text: joined_md,
                     fmt: run_fmt,
                     hyperlink: link.map(str::to_string),
+                    gap: runs.gaps.last().copied().unwrap_or(false),
                 });
                 runs.last_plain = None;
                 runs.unmerged_runs += 1;
@@ -2159,8 +2502,14 @@ fn serialize_run(text: &str, fmt: Fmt, hyperlink: Option<&str>) -> String {
     if fmt.italic {
         res = format!("*{res}*");
     }
+    // Under the Markdown formatting fallback (#1205), `<u>`, then the
+    // strikethrough, then `<sub>`/`<sup>` — docling-core's order.
+    res = docling_core::fallback::underline(res, fmt.underline && !fmt.code);
     if fmt.strike {
         res = format!("~~{res}~~");
+    }
+    if !fmt.code {
+        res = docling_core::fallback::script(res, fmt.script);
     }
     if let Some(href) = hyperlink {
         res = docling_core::hyperlink::markdown_link(&res, href);
@@ -2177,8 +2526,7 @@ fn extract_pre(pre: ElementRef) -> (Option<String>, String) {
     if language.is_none() {
         language = pre.value().attr("class").and_then(lang_from_class);
     }
-    // Each `<br>` is a newline (#769), with at most one space around it
-    // taken along.
+    // Each `<br>` is a newline (#769), the spaces beside it kept (#1178).
     let mut text = String::new();
     for node in pre.descendants() {
         match node.value() {
@@ -2190,7 +2538,12 @@ fn extract_pre(pre: ElementRef) -> (Option<String>, String) {
     if text.contains(BR_CHAR) {
         text = pre_line_breaks(&text);
     }
-    (language, text.trim_matches('\n').to_string())
+    // Preformatted: interior whitespace is significant, only the block's
+    // edges go (HTML drops the newline right after `<pre>`).
+    (
+        language,
+        text.trim_start_matches('\n').trim_end().to_string(),
+    )
 }
 
 /// Extract a language hint from a `class` like `language-rust` or `lang-rust`.
@@ -2287,6 +2640,38 @@ pub(super) fn subtree_text(elem: ElementRef, out: &mut String) {
     }
 }
 
+/// A table's own `<tr>`s in the order of the HTML table model, without
+/// descending into nested tables (a recursive `select` would pull a nested
+/// table's cells into the outer grid). Row groups are unwrapped and the
+/// `tfoot`s' rows come after every other row, wherever the element sits in
+/// the source — HTML 4 required it before `tbody` (upstream's
+/// `_unwrap_table_sections`, docling#4323), so an HTML4-style table does not
+/// print its `Total` row before the rows it totals.
+pub(crate) fn table_rows<'a>(table: ElementRef<'a>) -> Vec<ElementRef<'a>> {
+    let mut rows: Vec<ElementRef<'a>> = Vec::new();
+    let mut foot: Vec<ElementRef<'a>> = Vec::new();
+    for child in table.children().filter_map(ElementRef::wrap) {
+        let name = child.value().name();
+        let into = match name {
+            "tr" => {
+                rows.push(child);
+                continue;
+            }
+            "thead" | "tbody" => &mut rows,
+            "tfoot" => &mut foot,
+            _ => continue,
+        };
+        into.extend(
+            child
+                .children()
+                .filter_map(ElementRef::wrap)
+                .filter(|c| c.value().name() == "tr"),
+        );
+    }
+    rows.extend(foot);
+    rows
+}
+
 /// Build a table's grid from its `<tr>`s. `render_cell` yields each cell's
 /// flat Markdown text, whether the cell is *rich* (docling's `RichTableCell`),
 /// and — for a rich cell — its structured block content for
@@ -2295,23 +2680,7 @@ fn parse_table_cells(
     table: ElementRef,
     render_cell: impl Fn(ElementRef) -> (String, Vec<Node>),
 ) -> Option<Table> {
-    // Collect this table's own rows without descending into nested tables (a
-    // recursive `select` would pull a nested table's cells into the outer grid).
-    let mut trs: Vec<ElementRef> = Vec::new();
-    for child in table.children().filter_map(ElementRef::wrap) {
-        match child.value().name() {
-            "tr" => trs.push(child),
-            "thead" | "tbody" | "tfoot" => {
-                trs.extend(
-                    child
-                        .children()
-                        .filter_map(ElementRef::wrap)
-                        .filter(|c| c.value().name() == "tr"),
-                );
-            }
-            _ => {}
-        }
-    }
+    let trs = table_rows(table);
 
     // A `<tr>` whose cells are all spanning `<th>`s is a "row header" (e.g. a
     // rowspan label alone in its `<tr>`): it doesn't advance the row index, and
@@ -2396,8 +2765,7 @@ fn parse_table_cells(
             // into, so they are *row* headers — flagging them `column_header`
             // (as docling did until 2.126) made docling-core 2.96 fold the
             // first data row into the Markdown header (`Year - 2025`).
-            let is_th = all_th && !row_header;
-            let is_rh = row_header || (!all_th && cell.value().name() == "th");
+            let (is_th, is_rh) = cell_header_flags(cell.value(), all_th, row_header);
             any_rich |= !cell_nodes.is_empty();
             let mut anchor_filled = false;
             for r in start_row_span..start_row_span + rowspan {
@@ -2433,6 +2801,8 @@ fn parse_table_cells(
         .map(|row| row.into_iter().map(Option::unwrap_or_default).collect())
         .collect();
     (!rows.is_empty()).then_some(Table {
+        footnotes: Vec::new(),
+        footnotes_as_runs: false,
         rows,
         location: None,
         structure: Some(docling_core::TableStructure {
@@ -2447,6 +2817,7 @@ fn parse_table_cells(
         caption: None,
         caption_parent: Default::default(),
         caption_location: None,
+        document_index: false,
     })
 }
 
@@ -2822,26 +3193,34 @@ fn table_caption_text(table: ElementRef) -> Option<String> {
 /// The text of a `<figcaption>`/`<caption>` element (docling's
 /// `_emit_caption`).
 fn caption_text(cap: ElementRef) -> Option<String> {
-    // A caption is plain text (formatting/links are stripped), but
-    // docling's `to_single_text_element` builds it per source text node:
-    // each fragment is stripped and the fragments are joined with single
-    // spaces — so tag boundaries always yield a space ("a b ." for
-    // `a <a>b</a>.`, "[ 49 ]" for a cite's `[`/`49`/`]` spans).
-    // A `<br>` is a line break (`_resolve_line_breaks`, #769).
-    let mut parts: Vec<String> = Vec::new();
+    // A caption is plain text (formatting/links are stripped): docling's
+    // `normalize_whitespace().to_single_text_element()` concatenates the
+    // source text nodes with their own boundary whitespace, one space where
+    // there was any (#997: `a <a>b</a>.` is "a b.", a cite's `[`/`49`/`]`
+    // spans "[49]"). A `<br>` is a line break (`_resolve_line_breaks`, #769).
+    let mut buf = RunBuf::default();
     for node in cap.descendants() {
         match node.value() {
             HtmlNode::Text(t) => {
+                buf.ws_before(t);
                 let frag = normalize_ws(t);
                 if !frag.is_empty() {
-                    parts.push(frag);
+                    buf.push_md(frag);
                 }
+                buf.ws_after(t);
             }
-            HtmlNode::Element(e) if e.name() == "br" => parts.push(BR_SENTINEL.to_string()),
+            HtmlNode::Element(e) if e.name() == "br" => buf.push_md(BR_SENTINEL.to_string()),
             _ => {}
         }
     }
-    let text = resolve_line_breaks(&parts.join(" "));
+    let mut joined = String::new();
+    for (i, frag) in buf.md.iter().enumerate() {
+        if i > 0 && buf.gaps[i] {
+            joined.push(' ');
+        }
+        joined.push_str(frag);
+    }
+    let text = resolve_line_breaks(&joined).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
@@ -3030,6 +3409,533 @@ mod tests {
         HtmlBackend.convert(&src).unwrap()
     }
 
+    /// The JSON items under `parent_ref` (a `children` list of `$ref`s).
+    fn children_of<'j>(json: &'j serde_json::Value, r: &str) -> Vec<&'j str> {
+        let item = resolve(json, r);
+        item["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["$ref"].as_str().unwrap())
+            .collect()
+    }
+
+    fn resolve<'j>(json: &'j serde_json::Value, r: &str) -> &'j serde_json::Value {
+        if r == "#/body" {
+            return &json["body"];
+        }
+        let (kind, i) = r[2..].split_once('/').unwrap();
+        &json[kind][i.parse::<usize>().unwrap()]
+    }
+
+    /// docling#5037 (#1023): an image caption — `<figcaption>` or the `alt`
+    /// text — is a child of its picture, so it stays in the picture's
+    /// section; upstream's `test_image_caption_stays_in_the_section_of_its_image`.
+    #[test]
+    fn image_caption_stays_in_the_section_of_its_image() {
+        for figure in [
+            r#"<figure><img src="x.png" alt="x"><figcaption>Caption text</figcaption></figure>"#,
+            r#"<img src="x.png" alt="Caption text">"#,
+        ] {
+            let doc = convert(&format!(
+                "<html><body><h1>One</h1>{figure}<p>Para one.</p>\
+                 <h1>Two</h1><p>Para two.</p></body></html>"
+            ));
+            let json = doc.export_to_json_value();
+            let pic = &json["pictures"][0];
+            let pic_ref = pic["self_ref"].as_str().unwrap();
+            let section = resolve(&json, pic["parent"]["$ref"].as_str().unwrap());
+            assert_eq!(section["text"], "One", "{figure}");
+            let cap_ref = pic["captions"][0]["$ref"].as_str().unwrap();
+            assert_eq!(resolve(&json, cap_ref)["text"], "Caption text");
+            assert_eq!(resolve(&json, cap_ref)["parent"]["$ref"], pic_ref);
+            assert_eq!(children_of(&json, pic_ref), [cap_ref], "{figure}");
+            let para = json["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["text"] == "Para one.")
+                .unwrap();
+            assert_eq!(
+                children_of(&json, section["self_ref"].as_str().unwrap()),
+                [pic_ref, para["self_ref"].as_str().unwrap()],
+                "{figure}"
+            );
+            let body: Vec<_> = children_of(&json, "#/body")
+                .into_iter()
+                .map(|r| resolve(&json, r)["label"].as_str().unwrap())
+                .collect();
+            assert_eq!(body, ["title", "title"], "{figure}");
+            // Markdown is unchanged: the caption, then its picture.
+            let md = doc.export_to_markdown();
+            assert!(md.contains("Caption text\n\n<!-- image -->"), "{md}");
+        }
+    }
+
+    fn texts_of_bytes(bytes: Vec<u8>) -> Vec<String> {
+        let src = SourceDocument::from_bytes("page.html", InputFormat::Html, bytes);
+        HtmlBackend.convert(&src).unwrap().export_to_json_value()["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn page(text: &str, head: &str) -> String {
+        let head = if head.is_empty() {
+            String::new()
+        } else {
+            format!("<head>{head}</head>")
+        };
+        format!("<html>{head}<body><h1>Doc</h1><p>{text}</p></body></html>")
+    }
+
+    /// `tests/test_backend_html_encoding.py` (docling#5274, #1179): UTF-8
+    /// without a declaration, a declaration over a UTF-8 guess, a UTF-8 BOM,
+    /// and ASCII pages in UTF-16 / UTF-32 with and without a mark.
+    #[test]
+    fn html_encodings_like_docling() {
+        for text in [
+            "Zażółć gęślą jaźń",
+            "é é é",
+            "Qualcomm® AI Engine for Qualcomm® Hexagon™ NPU",
+            "Größe und Maße",
+            "Où est le café ?",
+        ] {
+            assert_eq!(texts_of_bytes(page(text, "").into_bytes()), ["Doc", text]);
+        }
+        for (charset, text) in [
+            ("windows-1251", "Привет, мир"),
+            ("windows-1252", "café au lait"),
+            ("shift_jis", "日本語のテキスト"),
+            ("windows-1252", "Ã©tÃ©"),
+        ] {
+            let enc = encoding_rs::Encoding::for_label(charset.as_bytes()).unwrap();
+            let html = page(text, &format!(r#"<meta charset="{charset}">"#));
+            let (bytes, _, errors) = enc.encode(&html);
+            assert!(!errors, "{charset}");
+            assert_eq!(texts_of_bytes(bytes.into_owned())[1], text, "{charset}");
+        }
+        let text = "Zażółć gęślą jaźń";
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(page(text, "").as_bytes());
+        assert_eq!(texts_of_bytes(bom), ["Doc", text]);
+        let html = page("plain text", "");
+        let utf16 = |le: bool| -> Vec<u8> {
+            html.encode_utf16()
+                .flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })
+                .collect()
+        };
+        let utf32 = |le: bool| -> Vec<u8> {
+            html.chars()
+                .flat_map(|c| {
+                    if le {
+                        (c as u32).to_le_bytes()
+                    } else {
+                        (c as u32).to_be_bytes()
+                    }
+                })
+                .collect()
+        };
+        let with = |mut bom: Vec<u8>, body: Vec<u8>| {
+            bom.extend(body);
+            bom
+        };
+        for (name, bytes) in [
+            ("utf-16-le", utf16(true)),
+            ("utf-16-be", utf16(false)),
+            ("utf-16", with(vec![0xff, 0xfe], utf16(true))),
+            ("utf-32", with(vec![0xff, 0xfe, 0, 0], utf32(true))),
+            ("utf-32-be", utf32(false)),
+        ] {
+            assert_eq!(texts_of_bytes(bytes), ["Doc", "plain text"], "{name}");
+        }
+    }
+
+    /// `(text, column_header, row_header)` of the first table's cells.
+    fn header_flags(doc: &DoclingDocument) -> Vec<(String, bool, bool)> {
+        doc.export_to_json_value()["tables"][0]["data"]["table_cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["text"].as_str().unwrap().to_string(),
+                    c["column_header"].as_bool().unwrap(),
+                    c["row_header"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// docling#5446 (#1174, `test_table_th_scope_sets_the_header_flags`,
+    /// the W3C "two headers" table): a `<th scope>` names what it heads, in
+    /// the JSON and in the flat table's structure.
+    #[test]
+    fn table_th_scope_sets_the_header_flags() {
+        let head = r#"<tr><td></td><th scope="col">Monday</th><th scope="col">Tuesday</th></tr>"#;
+        let body = r#"<tr><th scope="row">09:00 - 11:00</th><td>Closed</td><td>Open</td></tr><tr><th scope="row">11:00 - 13:00</th><td>Open</td><td>Closed</td></tr>"#;
+        let plain = format!("{head}{body}");
+        for table in [
+            plain.clone(),
+            format!("<thead>{head}</thead><tbody>{body}</tbody>"),
+            plain
+                .replace(r#""col""#, r#""COLGROUP""#)
+                .replace(r#""row""#, r#""RowGroup""#),
+            plain.replace(">Monday<", "><b>Monday</b><"),
+        ] {
+            let doc = convert(&format!("<table>{table}</table>"));
+            let flags = header_flags(&doc);
+            let of = |t: &str| {
+                let c = flags
+                    .iter()
+                    .find(|c| c.0 == t)
+                    .unwrap_or_else(|| panic!("{t}: {flags:?}"));
+                (c.1, c.2)
+            };
+            for day in ["Monday", "Tuesday"] {
+                assert_eq!(of(day), (true, false), "{table}");
+            }
+            for slot in ["09:00 - 11:00", "11:00 - 13:00"] {
+                assert_eq!(of(slot), (false, true), "{table}");
+            }
+            // The flat table's structure carries the same flags.
+            let Some(Node::Table(t)) = doc.nodes.iter().find(|n| matches!(n, Node::Table(_)))
+            else {
+                panic!("no table");
+            };
+            let st = t.structure.as_ref().unwrap();
+            assert!(st.col_header[0][1] && !st.row_header[0][1], "{table}");
+            assert!(!st.col_header[1][0] && st.row_header[1][0], "{table}");
+        }
+    }
+
+    /// `test_table_th_without_scope_keeps_the_row_based_flags`.
+    #[test]
+    fn table_th_without_scope_keeps_the_row_based_flags() {
+        let doc = convert(
+            "<table><tr><th>Day</th><th>Hours</th></tr><tr><th>Monday</th><td>09:00 - 17:00</td></tr></table>",
+        );
+        let f = |t: &str, c, r| (t.to_string(), c, r);
+        assert_eq!(
+            header_flags(&doc),
+            [
+                f("Day", true, false),
+                f("Hours", true, false),
+                f("Monday", false, true),
+                f("09:00 - 17:00", false, false)
+            ]
+        );
+    }
+
+    /// docling#5388 (#1175, `test_inline_quotation_gets_its_quotation_marks`):
+    /// a `<q>` reads with its quotation marks — in a heading, a paragraph,
+    /// nested, a list item and a table cell; `orig` keeps the curly marks.
+    #[test]
+    fn inline_quotation_gets_its_quotation_marks() {
+        let doc = convert(concat!(
+            "<html><body>",
+            "<h2>The <q>best</q> part</h2>",
+            "<p>She said <q>stop</q> and left.</p>",
+            "<p><q>He wrote <q>no</q> twice</q></p>",
+            "<ul><li><b>Note:</b> <q>maybe</q></li></ul>",
+            "<table><tr><td><q>cell</q></td></tr></table>",
+            "</body></html>"
+        ));
+        let md = doc.export_to_markdown();
+        assert!(
+            md.starts_with(concat!(
+                "## The \"best\" part\n\n",
+                "She said \"stop\" and left.\n\n",
+                "\"He wrote 'no' twice\"\n\n",
+                "- **Note:** \"maybe\"\n\n",
+                "| \"cell\""
+            )),
+            "{md}"
+        );
+        let origs: Vec<String> = doc.export_to_json_value()["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["orig"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            origs.contains(&"She said “stop” and left.".to_string()),
+            "{origs:?}"
+        );
+    }
+
+    /// `test_inline_quotation_marks_follow_the_language`: the nearest `lang`
+    /// picks the marks; an unknown language gets English ones.
+    #[test]
+    fn inline_quotation_marks_follow_the_language() {
+        let doc = convert(concat!(
+            r#"<html lang="de"><body>"#,
+            "<p>Er sagte <q>Hallo <q>du</q></q>.</p>",
+            r#"<p lang="fr-CA">Il a dit <q>salut</q>.</p>"#,
+            r#"<p lang="ja"><q>はい</q></p>"#,
+            r#"<p lang="xx"><q>unknown</q></p>"#,
+            "</body></html>"
+        ));
+        let origs: Vec<String> = doc.export_to_json_value()["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["orig"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            origs,
+            [
+                "Er sagte „Hallo ‚du‘“.",
+                "Il a dit «salut».",
+                "「はい」",
+                "“unknown”"
+            ]
+        );
+    }
+
+    fn captions(doc: &DoclingDocument) -> Vec<String> {
+        doc.export_to_json_value()["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["label"] == "caption")
+            .map(|t| t["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// docling#4745 (#1177, `test_figure_keeps_one_caption`): a figure keeps
+    /// one caption, claimed by the first image that makes a picture — a
+    /// hidden image claims nothing, an image in the figcaption is not walked,
+    /// and images in a paragraph of the figure claim it too.
+    #[test]
+    fn figure_keeps_one_caption() {
+        for (figure, md) in [
+            (
+                r#"<figure><img src="a.png"/><img src="b.png"/><figcaption>cap</figcaption></figure>"#,
+                "cap\n\n<!-- image -->\n\n<!-- image -->",
+            ),
+            (
+                r#"<figure><img src="a.png"/><figcaption>cap</figcaption></figure>"#,
+                "cap\n\n<!-- image -->",
+            ),
+            (
+                r#"<figure><img src="a.png" style="display:none"/><img src="b.png"/><figcaption>cap</figcaption></figure>"#,
+                "cap\n\n<!-- image -->",
+            ),
+            (
+                r#"<figure><img src="a.png" aria-hidden="true"/><img src="b.png"/><figcaption>cap</figcaption></figure>"#,
+                "cap\n\n<!-- image -->",
+            ),
+            (
+                r#"<figure><figcaption><img src="icon.png"/>cap</figcaption><img src="b.png"/></figure>"#,
+                "cap\n\n<!-- image -->",
+            ),
+            (
+                r#"<figure><p><img src="a.png"/><img src="b.png"/></p><figcaption>cap</figcaption></figure>"#,
+                "cap\n\n<!-- image -->\n\n<!-- image -->",
+            ),
+        ] {
+            let doc = convert(&format!("<html><body><h1>Title</h1>{figure}</body></html>"));
+            assert_eq!(captions(&doc), ["cap"], "{figure}");
+            assert_eq!(
+                doc.export_to_markdown().trim(),
+                format!("# Title\n\n{md}"),
+                "{figure}"
+            );
+        }
+    }
+
+    /// `test_figure_later_image_falls_back_to_its_alt_text`.
+    #[test]
+    fn figure_later_image_falls_back_to_its_alt_text() {
+        let doc = convert(concat!(
+            "<html><body><h1>Title</h1>",
+            r#"<figure><img src="a.png" alt="panel A"/><img src="b.png" alt="panel B"/>"#,
+            "<figcaption>cap</figcaption></figure></body></html>"
+        ));
+        assert_eq!(captions(&doc), ["cap", "panel B"]);
+        let v = doc.export_to_json_value();
+        let first = v["pictures"][0]["captions"][0]["$ref"].as_str().unwrap();
+        let idx: usize = first.rsplit('/').next().unwrap().parse().unwrap();
+        assert_eq!(v["texts"][idx]["text"], "cap");
+        assert_eq!(
+            doc.export_to_markdown().trim(),
+            "# Title\n\ncap\n\n<!-- image -->\n\npanel B\n\n<!-- image -->"
+        );
+    }
+
+    fn texts_and_layers(doc: &DoclingDocument) -> Vec<(String, String)> {
+        doc.export_to_json_value()["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["text"].as_str().unwrap().to_string(),
+                    t["content_layer"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// docling#5313 (#1176, `test_hidden_heading_does_not_hide_visible_body`):
+    /// a hidden heading does not end the furniture prelude, in the item tree
+    /// as in the Markdown.
+    #[test]
+    fn hidden_heading_does_not_hide_visible_body() {
+        for heading in [
+            r#"<h1 style="display: none">Hidden</h1>"#,
+            r#"<h2 style="visibility: hidden">Hidden</h2>"#,
+            r#"<h3 aria-hidden="true">Hidden</h3>"#,
+            r#"<div style="display: none"><h1>Hidden</h1></div>"#,
+            r#"<section aria-hidden="true"><div><h2>Hidden</h2></div></section>"#,
+        ] {
+            let doc = convert(&format!(
+                "<html><body><p>Before.</p>{heading}<p>After.</p></body></html>"
+            ));
+            let body = |t: &str| (t.to_string(), "body".to_string());
+            assert_eq!(
+                texts_and_layers(&doc),
+                [body("Before."), body("After.")],
+                "{heading}"
+            );
+            assert_eq!(
+                doc.export_to_markdown().trim(),
+                "Before.\n\nAfter.",
+                "{heading}"
+            );
+        }
+    }
+
+    /// `test_hidden_body_keeps_furniture_before_first_heading`: the walk does
+    /// not check `<body>` itself, so neither does the heading search.
+    #[test]
+    fn hidden_body_keeps_furniture_before_first_heading() {
+        let doc = convert(
+            r#"<html><body aria-hidden="true"><p>Nav</p><h1>Title</h1><p>Text</p></body></html>"#,
+        );
+        let pair = |t: &str, l: &str| (t.to_string(), l.to_string());
+        assert_eq!(
+            texts_and_layers(&doc),
+            [
+                pair("Nav", "furniture"),
+                pair("Title", "body"),
+                pair("Text", "body")
+            ]
+        );
+    }
+
+    /// docling#4998 (#1023): sibling `<code>` children of a `<pre>` are one
+    /// code block, not three code runs of an inline group; upstream's
+    /// `test_preformatted_blocks_preserve_inline_whitespace` cases.
+    #[test]
+    fn pre_sibling_code_tags_are_one_code_block() {
+        for (pre, expected) in [
+            (
+                "<pre><code>line one</code>\n<code>line two</code>\n<code>line three</code></pre>",
+                "line one\nline two\nline three",
+            ),
+            (
+                "<pre><code>x = 'a  b'</code> <code>y</code></pre>",
+                "x = 'a  b' y",
+            ),
+            (
+                "<pre><code>\n    if ok:\n        run()\n\n</code></pre>",
+                "    if ok:\n        run()",
+            ),
+            // docling#5397 (#1178): the spaces next to a `<br>` are kept.
+            (
+                "<pre>def f():<br>    if ok:<br>        run()</pre>",
+                "def f():\n    if ok:\n        run()",
+            ),
+            ("<pre>first<br>second</pre>", "first\nsecond"),
+        ] {
+            let doc = convert(&format!("<html><body>{pre}</body></html>"));
+            let json = doc.export_to_json_value();
+            let codes: Vec<_> = json["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["label"] == "code")
+                .map(|t| t["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(codes, [expected], "{pre}");
+            let md = doc.export_to_markdown();
+            assert_eq!(md, format!("```\n{expected}\n```\n"), "{pre}");
+        }
+    }
+
+    /// docling#4323 (#1023): `<tfoot>` rows are kept and come after every
+    /// other row group, wherever the element sits; a footer `rowspan` does
+    /// not reach back into the body. Upstream's `test_table_tfoot_rows_are_kept`.
+    #[test]
+    fn table_tfoot_rows_are_kept_last() {
+        const THEAD: &str = "<thead><tr><th>Item</th><th>Amount</th></tr></thead>";
+        const TFOOT: &str = "<tfoot><tr><td>Total</td><td>10</td></tr></tfoot>";
+        let widgets = "<tbody><tr><td>Widgets</td><td>10</td></tr></tbody>";
+        let cases = [
+            (
+                format!("{THEAD}{widgets}{TFOOT}"),
+                vec![["Item", "Amount"], ["Widgets", "10"], ["Total", "10"]],
+            ),
+            (
+                format!("{THEAD}{TFOOT}{widgets}"),
+                vec![["Item", "Amount"], ["Widgets", "10"], ["Total", "10"]],
+            ),
+            (
+                format!(
+                    "<tbody><tr><td>Widgets</td><td>4</td></tr></tbody>{TFOOT}\
+                     <tbody><tr><td>Gadgets</td><td>6</td></tr></tbody>"
+                ),
+                vec![["Widgets", "4"], ["Gadgets", "6"], ["Total", "10"]],
+            ),
+            (
+                format!(
+                    "{THEAD}<tfoot><tr><td rowspan=\"2\">Total</td><td>10</td></tr></tfoot>{widgets}"
+                ),
+                vec![["Item", "Amount"], ["Widgets", "10"], ["Total", "10"]],
+            ),
+        ];
+        for (body, expected) in cases {
+            let doc = convert(&format!("<table>{body}</table>"));
+            let json = doc.export_to_json_value();
+            let tables = json["tables"].as_array().unwrap();
+            assert_eq!(tables.len(), 1, "{body}");
+            let data = &tables[0]["data"];
+            assert_eq!(data["num_rows"], 3, "{body}");
+            let grid: Vec<Vec<&str>> = data["grid"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    row.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|c| c["text"].as_str().unwrap())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(grid, expected, "{body}");
+            if body.contains("rowspan=") {
+                let total = data["table_cells"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["text"] == "Total")
+                    .unwrap();
+                assert_eq!(total["row_span"], 1, "{body}");
+            }
+            // The Markdown table keeps the same row order.
+            let md = doc.export_to_markdown();
+            let rows: Vec<&str> = md.lines().filter(|l| !l.starts_with("|--")).collect();
+            for (line, want) in rows.iter().zip(&expected) {
+                assert!(line.contains(want[0]), "{body}\n{md}");
+            }
+        }
+    }
+
     /// #769 (docling#4675): one-paragraph text turns each run of `<br>`
     /// sentinels, with the spaces around them, into one line break; `<pre>`
     /// text turns each sentinel (with one space either side) into one.
@@ -3044,9 +3950,13 @@ mod tests {
             resolve_line_breaks(&format!("a {b} {b}{b} b  c")),
             "a\nb  c"
         );
-        assert_eq!(resolve_line_breaks(&format!(" {b} ")), "");
+        // No trim: callers trim the block's edges (#997).
+        assert_eq!(resolve_line_breaks(&format!(" {b} ")), "\n");
         assert_eq!(pre_line_breaks(&format!("Code{b}line")), "Code\nline");
-        assert_eq!(pre_line_breaks(&format!("a  {b}  b{b}{b}c")), "a \n b\n\nc");
+        assert_eq!(
+            pre_line_breaks(&format!("a  {b}  b{b}{b}c")),
+            "a  \n  b\n\nc"
+        );
     }
 
     /// docling's `_handle_heading` builds the heading with
@@ -3071,11 +3981,12 @@ mod tests {
             "<p><b><time>May 21, 6:29 <abbr>p.m.</abbr></time></b> and <b>x</b><b>y</b> <i>z</i></p>",
         )
         .export_to_markdown();
-        assert!(md.contains("**May 21, 6:29 p.m.** and **x y** *z*"), "{md}");
+        // Faithful merge (#997): `<b>x</b><b>y</b>` has no space between.
+        assert!(md.contains("**May 21, 6:29 p.m.** and **xy** *z*"), "{md}");
         let md =
             convert("<ul><li><a href=\"#e\"><span>1</span><span>Etymology</span></a></li></ul>")
                 .export_to_markdown();
-        assert!(md.contains("[1 Etymology](#e)"), "{md}");
+        assert!(md.contains("[1Etymology](#e)"), "{md}");
     }
 
     /// docling#4287 (2.129): a zero `colspan`/`rowspan` covers no grid slot,
@@ -3349,7 +4260,7 @@ mod tests {
         );
         assert_eq!(
             doc.export_to_markdown(),
-            "# Title\n\nHello **bold** and *italic* and [link](https://x.com/) .\n"
+            "# Title\n\nHello **bold** and *italic* and [link](https://x.com/).\n"
         );
     }
 
@@ -3361,10 +4272,14 @@ mod tests {
 
     #[test]
     fn inline_images_produce_no_marker_but_anchor_wrapped_images_stay_pictures() {
-        // An image inside text emits nothing (docling never renders inline image
-        // markers); the surrounding text is unaffected.
+        // An image inside a paragraph's text leaves no marker in the text; it
+        // is a picture after the paragraph, captioned by its `alt` (#1177,
+        // upstream's paragraph branch — docling 2.151.1 prints the same).
         let inline = convert("<p>before <img src=\"x.png\" alt=\"logo\"> after</p>");
-        assert_eq!(inline.export_to_markdown(), "before after\n");
+        assert_eq!(
+            inline.export_to_markdown(),
+            "before after\n\nlogo\n\n<!-- image -->\n"
+        );
         // A non-anchor wrapper around a lone image (`<span><img></span>`) is inline
         // too, so it is dropped entirely.
         let span = convert("<span><img src=\"x.png\" alt=\"logo\"></span><h2>Home</h2>");

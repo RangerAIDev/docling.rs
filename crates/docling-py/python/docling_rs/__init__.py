@@ -51,6 +51,7 @@ from .options import (
     DocumentStream,
     HeadingHierarchyOptions,
     InputFormat,
+    ScriptPositionOptions,
     PdfFormatOption,
     PdfPipelineOptions,
     TableFormerMode,
@@ -116,6 +117,7 @@ __all__ = [
     "ConfidenceReport",
     "PageConfidenceScores",
     "QualityGrade",
+    "TextLineCell",
     "ErrorItem",
     "ConversionError",
     "EncryptionError",
@@ -138,6 +140,7 @@ __all__ = [
     "PdfPipelineOptions",
     "PdfFormatOption",
     "TableStructureOptions",
+    "ScriptPositionOptions",
     "TableFormerMode",
     "AcceleratorOptions",
     "AcceleratorDevice",
@@ -217,7 +220,20 @@ class ConversionResult:
     to read the input — ``[{"kind": "stream_length", "object": [4, 0],
     "offset": 202, "declared": 5, "recovered": 3}]``, ``[]`` for a
     well-formed file — when the converter was built with
-    ``pdf_report_repairs=True`` and the input is a PDF, else ``None``."""
+    ``pdf_report_repairs=True`` and the input is a PDF, else ``None``.
+    ``.ocr_status`` (#1210) says whether the conversion had the OCR it
+    needed: ``"available"``, ``"unavailable"`` — the OCR models could not be
+    loaded (install them with :func:`download_models`) and the conversion
+    went on without them, so scanned pages and text inside images are
+    missing although the status is ``SUCCESS`` — or ``None`` when nothing
+    asked for OCR. ``.ocr_unavailable_reason`` is the load error behind an
+    ``"unavailable"``. ``.ocr_cells`` (#1246) holds the OCR'd text lines of
+    the PDF/image pipeline, ``{page_no: [TextLineCell, ...]}`` keyed by the
+    real 1-based page number — text, ``bbox`` (page points, top-left
+    origin), recognition ``confidence``, ``from_ocr=True`` — the ``from_ocr``
+    cells of docling's ``generate_parsed_pages``; pages read from their text
+    layer have no entry, and a conversion without the pipeline has ``{}``.
+    :meth:`textline_cells` reads one page."""
 
     def __init__(
         self,
@@ -229,6 +245,9 @@ class ConversionResult:
         metadata: Optional[Dict[str, Any]] = None,
         confidence: Optional[ConfidenceReport] = None,
         pdf_repairs: Optional[List[Dict[str, Any]]] = None,
+        ocr_status: Optional[str] = None,
+        ocr_unavailable_reason: Optional[str] = None,
+        ocr_cells: Optional[Dict[int, List[TextLineCell]]] = None,
     ):
         self.status = ConversionStatus(status)
         self.document = document
@@ -238,6 +257,14 @@ class ConversionResult:
         self.metadata = dict(metadata) if metadata is not None else None
         self.confidence = confidence if confidence is not None else ConfidenceReport()
         self.pdf_repairs = list(pdf_repairs) if pdf_repairs is not None else None
+        self.ocr_status = ocr_status
+        self.ocr_unavailable_reason = ocr_unavailable_reason
+        self.ocr_cells = dict(ocr_cells) if ocr_cells is not None else {}
+
+    def textline_cells(self, page_no: int) -> List[TextLineCell]:
+        """The OCR'd text-line cells of the 1-based page ``page_no``, in
+        pipeline order; ``[]`` when the page was not OCR'd."""
+        return list(self.ocr_cells.get(page_no, ()))
 
 
 # Imported here because datamodel re-exports ConversionResult from this module.
@@ -245,6 +272,7 @@ from .datamodel.base_models import (  # noqa: E402
     ConfidenceReport,
     PageConfidenceScores,
     QualityGrade,
+    TextLineCell,
 )
 
 
@@ -284,6 +312,10 @@ class DocumentConverter:
       assembly (docling's ``HeadingHierarchyModel``, #302 — bookmarks >
       numbering > font style). Also accepted docling-shaped, via
       ``pipeline_options.heading_hierarchy_options.enabled``.
+    * ``script_positions`` — PDF: mark superscript and subscript text as
+      ``formatting.script`` runs (docling's ``ScriptPositionModel``, #1005);
+      off by default. Also accepted docling-shaped, via
+      ``pipeline_options.script_position_options.enabled``.
     * ``fetch_images`` — resolve remote/local ``<img src>`` for HTML/EPUB
       (the alias of ``image_sources="remote"``; #646).
     * ``image_sources`` — which image references resolve (#646): ``"none"``
@@ -370,7 +402,10 @@ class DocumentConverter:
       is upstream docling-core's own option here and works off the items'
       ``prov.page_no`` in the engine's JSON (PDF and DjVu pages, slides, sheets); the
       engine-side ``--page-break-placeholder`` of the CLI / serve / Node is
-      not a kwarg of this wrapper.
+      not a kwarg of this wrapper. So is the Markdown formatting fallback:
+      ``document.export_to_markdown(formatting_fallback_mode=…)`` (docling-core
+      ≥ 2.107) reads the runs' ``formatting`` in the engine's JSON; the
+      engine-side ``formatting_fallback_mode`` is not a kwarg here.
     * ``text_layer_only`` — skip the whole PDF ML stack and read the embedded
       text layer only (the docling.rs fast path behind the CLI's ``--text-layer-only``).
       ``"auto"`` decides per document: the text layer alone when it carries
@@ -379,6 +414,9 @@ class DocumentConverter:
       of a few typed-in form fields over scans).
     * ``list_attachments`` — email (.eml/.msg): append an Attachments section
       with names and content types (#251; the payload is never embedded).
+    * ``parse_calendar_invitations`` — email (.eml): append the events of its
+      calendar invitations as a Calendar section (docling#5357; default
+      ``True``); ``False`` keeps a calendar body as text.
     * ``ebcdic_layout`` — EBCDIC (#252): the copybook layout, inline
       ``EbcdicLayout`` JSON or a file path (default: the ``<stem>.layout.json``
       sidecar next to the source).
@@ -491,6 +529,11 @@ class DocumentConverter:
       (docling only renders images then; without either, crops keep the
       engine's 2.0 px/pt render). Every picture's ``image.dpi`` is
       72·scale (#519).
+    * ``use_embedded_picture_images`` — docling's option of that name
+      (#1007, docling#5143; also read off ``PdfPipelineOptions``): a PDF
+      picture whose region holds exactly one embedded image with nothing
+      drawn over it gets that bitmap at native resolution (``dpi`` 72)
+      instead of the render crop.
     * ``artifacts_path`` — override the model cache dir (docling's
       ``artifacts_path``); defaults to ``~/.cache/docling.rs``.
     """
@@ -503,8 +546,10 @@ class DocumentConverter:
         do_ocr: bool = True,
         do_table_structure: bool = True,
         force_full_page_ocr: bool = False,
+        replace_broken_text_layer: bool = False,
         no_text_panels: bool = False,
         heading_hierarchy: bool = False,
+        script_positions: bool = False,
         do_picture_classification: bool = False,
         do_code_enrichment: bool = False,
         do_formula_enrichment: bool = False,
@@ -570,8 +615,10 @@ class DocumentConverter:
         page_range: Optional[Tuple[int, int]] = None,
         images_scale: Optional[float] = None,
         generate_page_images: bool = False,
+        use_embedded_picture_images: bool = False,
         text_layer_only: Union[bool, str] = False,
         list_attachments: bool = False,
+        parse_calendar_invitations: bool = True,
         ebcdic_layout: Optional[str] = None,
         video_frames: Optional[Union[int, str]] = None,
         video_scene_threshold: Optional[float] = None,
@@ -606,10 +653,22 @@ class DocumentConverter:
             ) or getattr(
                 getattr(pdf_opts, "ocr_options", None), "force_full_page_ocr", False
             )
+            # docling's OcrOptions.replace_broken_text_layer (#1006); the
+            # direct field is accepted too.
+            replace_broken_text_layer = getattr(
+                pdf_opts, "replace_broken_text_layer", replace_broken_text_layer
+            ) or getattr(
+                getattr(pdf_opts, "ocr_options", None),
+                "replace_broken_text_layer",
+                False,
+            )
             no_text_panels = getattr(pdf_opts, "no_text_panels", no_text_panels)
             hh = getattr(pdf_opts, "heading_hierarchy_options", None)
             if hh is not None:
                 heading_hierarchy = bool(getattr(hh, "enabled", heading_hierarchy))
+            sp = getattr(pdf_opts, "script_position_options", None)
+            if sp is not None:
+                script_positions = bool(getattr(sp, "enabled", script_positions))
             do_picture_classification = getattr(
                 pdf_opts, "do_picture_classification", do_picture_classification
             )
@@ -670,6 +729,12 @@ class DocumentConverter:
                 scale = getattr(pdf_opts, "images_scale", None)
                 if scale is not None:
                     images_scale = float(scale)
+            # docling's use_embedded_picture_images (#1007, docling#5143).
+            use_embedded_picture_images = bool(
+                getattr(
+                    pdf_opts, "use_embedded_picture_images", use_embedded_picture_images
+                )
+            )
             # Map docling's ocr_options.lang (a list of language ids) onto the
             # engine's en/ch recognition-model switch. First entry wins;
             # anything that isn't recognisably English/Chinese is ignored with
@@ -779,8 +844,10 @@ class DocumentConverter:
             min_image_bytes=min_image_bytes,
             do_ocr=do_ocr,
             force_full_page_ocr=force_full_page_ocr,
+            replace_broken_text_layer=replace_broken_text_layer,
             no_text_panels=no_text_panels,
             heading_hierarchy=heading_hierarchy,
+            script_positions=script_positions,
             do_table_structure=do_table_structure,
             use_web_browser=use_web_browser,
             do_picture_classification=do_picture_classification,
@@ -839,8 +906,10 @@ class DocumentConverter:
             page_range=_page_range(page_range),
             images_scale=images_scale,
             generate_page_images=generate_page_images,
+            use_embedded_picture_images=use_embedded_picture_images,
             text_layer_only=text_layer_only,
             list_attachments=list_attachments,
+            parse_calendar_invitations=parse_calendar_invitations,
             ebcdic_layout=ebcdic_layout,
             video_frames=video_frames,
             video_scene_threshold=video_scene_threshold,
@@ -980,6 +1049,7 @@ class DocumentConverter:
         base_url: Optional[str] = None,
         media_type: Optional[str] = None,
         progress_callback: Optional["progress.ProgressCallback"] = None,
+        source_uri: Optional[Union[str, os.PathLike]] = None,
     ) -> ConversionResult:
         """Convert in-memory bytes; ``name``'s extension drives format detection
         (docling's ``DocumentStream`` counterpart). ``page_range`` and
@@ -988,7 +1058,9 @@ class DocumentConverter:
         against it, and a YouTube watch URL makes the page its transcript.
         ``media_type`` (``Content-Type``) is what a registered backend can
         claim the bytes by (#680), and the format when the name has no known
-        extension."""
+        extension. ``source_uri`` — a path or a ``file:`` URI — names where the
+        bytes live on disk (docling's ``source_uri``, docling#5017), so local
+        figures and images resolve under ``image_sources="local"``."""
         native = self._inner.convert_bytes(
             name,
             data,
@@ -996,6 +1068,7 @@ class DocumentConverter:
             base_url=base_url,
             media_type=media_type,
             progress_callback=_progress_bridge(progress_callback),
+            source_uri=os.fspath(source_uri) if source_uri is not None else None,
         )
         return self._finish(_wrap(native))
 
@@ -1028,6 +1101,7 @@ class DocumentConverter:
         callback = _progress_bridge(progress_callback)
         if isinstance(source, DocumentStream):
             fmt = getattr(source, "format", None)
+            source_uri = getattr(source, "source_uri", None)
             return self._inner.convert_bytes(
                 source.name,
                 _stream_bytes(source.stream),
@@ -1035,6 +1109,7 @@ class DocumentConverter:
                 format=InputFormat(fmt).value if fmt is not None else None,
                 progress_callback=callback,
                 document_index=document_index,
+                source_uri=os.fspath(source_uri) if source_uri is not None else None,
             )
         if isinstance(source, str) and _is_url(source):
             name, data = _fetch_url(source)
@@ -1383,4 +1458,18 @@ def _wrap(native) -> ConversionResult:
             else ConfidenceReport()
         ),
         json.loads(pdf_repairs_json) if pdf_repairs_json is not None else None,
+        getattr(native, "ocr_status", None),
+        getattr(native, "ocr_unavailable_reason", None),
+        _ocr_cells(getattr(native, "ocr_cells_json", None)),
     )
+
+
+def _ocr_cells(ocr_cells_json: Optional[str]) -> Dict[int, List[TextLineCell]]:
+    """The native ``{"<page_no>": [{text, l, t, r, b, confidence}]}``
+    export (#1246) as ``{page_no: [TextLineCell]}``."""
+    if not ocr_cells_json:
+        return {}
+    return {
+        int(page): [TextLineCell._from_native(cell) for cell in cells]
+        for page, cells in json.loads(ocr_cells_json).items()
+    }

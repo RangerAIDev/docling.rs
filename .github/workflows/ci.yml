@@ -1,4 +1,4 @@
-name: CI
+name: "CI"
 
 on:
   push:
@@ -81,6 +81,9 @@ jobs:
 
       - name: Models manifest (no dangling external-data refs, #973)
         run: scripts/ci/test_models_manifest.sh
+
+      - name: Internal dependencies pinned exactly (lockstep releases)
+        run: scripts/ci/test_internal_pins.sh
 
       - name: Clippy
         shell: bash

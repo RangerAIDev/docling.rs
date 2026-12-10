@@ -34,7 +34,8 @@
 //!
 //! - `to` — `md` (default) | `json` | `html` (#492) | `text` (#613: docling's plain
 //!   text, `export_to_text`) | `dclx` | `chunks` | `latex` (#317) |
-//!   `pandoc` (#515: Pandoc's AST as JSON, for `pandoc -f json`) | `vtt`
+//!   `pandoc` (#515: Pandoc's AST as JSON, for `pandoc -f json`) | `typst`
+//!   (#1226: Typst body markup, pictures as placeholders) | `vtt`
 //!   (#614: WebVTT subtitles, a cue per timed text item) | `images` (#243:
 //!   rasterize a PDF's pages to PNG — no conversion, no models;
 //!   the JSON response is `{"pages": [{"page", "width", "height",
@@ -43,7 +44,8 @@
 //! - `scale` — `to=images` render scale in pixels per PDF point:
 //!   0.1–4.0, default 2.0 (= 144 dpi, the ML pipeline's own render scale)
 //! - `strict` — cleaner Markdown instead of docling-legacy output
-//! - `images` — `placeholder` (default; `embedded` for `to=pandoc`, #537) | `embedded`
+//! - `images` — `placeholder` (default; `embedded` for `to=pandoc`, #537, and
+//!   `to=json`, #1258 — where `placeholder` leaves each picture's `image` out) | `embedded`
 //!   (Markdown, HTML and the Pandoc AST)
 //! - `no_ocr`, `text_layer_only`, `no_table_former`, `force_full_page_ocr`,
 //!   `no_text_panels`, `heading_hierarchy` — PDF/image pipeline switches (`no_ocr`:
@@ -81,6 +83,12 @@
 //!   `default` | `full_page` | `layout_regions` | `pdf_aware_layout_regions`
 //!   (`full_page`/`layout_regions` discard the text layer like
 //!   `force_full_page_ocr`)
+//! - `replace_broken_text_layer` — OCR only the PDF pages whose text layer a
+//!   broken font mapping produced (docling's `replace_broken_text_layer`,
+//!   #1006); every other page keeps its text layer
+//! - `script_positions` — mark PDF superscripts and subscripts as
+//!   `formatting.script` runs (docling's `script_position_options.enabled`,
+//!   #1005); off by default
 //! - `ocr_scale` — OCR render scale in px per PDF point (docling's
 //!   `OcrOptions.scale`, #254); unset reads the pipeline's own 2.0 px/pt
 //!   render, docling's default is 3 (216 dpi)
@@ -91,6 +99,14 @@
 //! - `pdf_report_repairs` — report what the PDF reader repaired to read the
 //!   input (#934): `X-Docling-Pdf-Repairs` on a single response, a
 //!   `pdf_repairs` list on a batch / async item; off by default
+//!
+//! A conversion that needed OCR says whether it had it (#1210):
+//! `X-Docling-Ocr-Status: available | unavailable` on a single response (the
+//! load error in `X-Docling-Ocr-Unavailable-Reason` when it is printable), an
+//! `ocr_status` object (`{"status": "unavailable", "reason": "…"}`) on a
+//! batch / async item. Absent when nothing asked for OCR. An unavailable
+//! OCR model keeps the status `success` — the conversion degrades (#244) —
+//! so this is how a client tells an empty scan from a document with no text.
 //! - `pdf_keep_typography` — keep a PDF's typographic punctuation (`„ “`,
 //!   `‚ ‘`, dashes, `…`) as drawn instead of folding it to ASCII (#921)
 //! - `ocr_textline_orientation` — RapidOCR's text-line orientation
@@ -105,6 +121,9 @@
 //!   2.0 px/pt render. The JSON picture `dpi` is 72·scale (#519)
 //! - `page_images` — keep each page's render as the JSON `pages[n].image`
 //!   (docling's `generate_page_images`, #520; off by default)
+//! - `use_embedded_picture_images` — a PDF picture whose box holds exactly
+//!   one embedded image with nothing drawn over it gets that bitmap at native
+//!   resolution instead of the render crop (docling's option, #1007; off)
 //! - `fetch_images` — resolve external `<img src>` for HTML/EPUB/MHTML/JATS (outbound
 //!   fetch, so honored only under `--allow-url-fetch`; the alias of
 //!   `image_sources=remote`)
@@ -144,8 +163,14 @@
 //!   `<!-- page break -->`).
 //!   A break lands only between two rendered blocks on different pages;
 //!   unset (the default) keeps docling's break-free Markdown
+//! - `formatting_fallback_mode` (alias `md_formatting_fallback_mode`) — how
+//!   the Markdown renders underline and sub/superscript (docling-core's
+//!   `MarkdownParams.formatting_fallback_mode`, #1205): `none` (default)
+//!   drops them, `html` writes `<u>`, `<sub>`, `<sup>`
 //! - `list_attachments` — email (.eml/.msg): append an Attachments section
 //!   with names and content types (#251; payload bytes are never embedded)
+//! - `parse_calendar_invitations` — email (.eml): the events of its calendar
+//!   invitations as a Calendar section (docling#5357; default `true`)
 //! - `ebcdic_layout` — EBCDIC (#252): the copybook layout as inline
 //!   `EbcdicLayout` JSON (mandatory for the format — the bytes are
 //!   meaningless without it)
@@ -153,12 +178,15 @@
 //!   the instance's taxonomy (extension schema and linkbases, taxonomy
 //!   packages), docling's `XBRLBackendOptions.taxonomy`; without it the fact
 //!   graph has no presentation/calculation hierarchy
-//! - `chunker`, `chunk_tokenizer`, `chunk_max_tokens`, `chunk_merge_peers` —
-//!   per-request `to=chunks` configuration (#256, mirroring docling's
-//!   service-datamodel `ChunkerType`/`HybridChunkerOptions`): pick one
-//!   chunker (`hierarchical` | `hybrid`; unset returns both), a server-local
+//! - `chunker`, `chunk_tokenizer`, `chunk_max_tokens`, `chunk_merge_peers`,
+//!   `chunk_markdown_tables` — per-request `to=chunks` configuration (#256,
+//!   mirroring docling's service-datamodel
+//!   `ChunkerType`/`HybridChunkerOptions`): pick one chunker
+//!   (`hierarchical` | `hybrid`; unset returns both), a server-local
 //!   relative `tokenizer.json` path, the hybrid token budget (default 256 /
-//!   `DOCLING_CHUNK_MAX_TOKENS`) and peer-merging (default true). An
+//!   `DOCLING_CHUNK_MAX_TOKENS`), peer-merging (default true) and Markdown
+//!   tables instead of triplets (`use_markdown_tables`, default false,
+//!   #1269). An
 //!   explicitly requested `chunker=hybrid` without a usable tokenizer is a
 //!   400 instead of the legacy silent skip
 //!
@@ -636,6 +664,17 @@ pub fn router(cfg: ServeConfig) -> Router {
             post(compat::convert_source_async),
         )
         .route("/v1/status/poll/{id}", get(compat::status_poll))
+        // #1259: upstream's chunk routes (`{chunker}` = hybrid | hierarchical).
+        .route("/v1/chunk/{chunker}/file", post(compat::chunk_file))
+        .route("/v1/chunk/{chunker}/source", post(compat::chunk_source))
+        .route(
+            "/v1/chunk/{chunker}/file/async",
+            post(compat::chunk_file_async),
+        )
+        .route(
+            "/v1/chunk/{chunker}/source/async",
+            post(compat::chunk_source_async),
+        )
         .route("/v1alpha/convert/file", post(compat::convert_file))
         .route("/v1alpha/convert/source", post(compat::convert_source))
         .route("/v1alpha/status/poll/{id}", get(compat::status_poll))
@@ -812,6 +851,9 @@ struct ConvertOptions {
     /// Hybrid peer-merging for `to=chunks` (docling's `merge_peers`, default
     /// true, #256).
     chunk_merge_peers: Option<bool>,
+    /// Markdown tables instead of triplets in `to=chunks` (docling's
+    /// `use_markdown_tables`, default false, #1269) — both chunkers.
+    chunk_markdown_tables: Option<bool>,
 }
 
 impl ConvertOptions {
@@ -952,9 +994,12 @@ fn api_error_code(e: &ApiError) -> Option<&'static str> {
     }
 }
 
-/// `{"error": msg}` plus `"code"` when the error has one.
+/// `{"error": msg, "detail": msg}` plus `"code"` when the error has one.
+/// `detail` is upstream docling-serve's spelling (FastAPI's
+/// `HTTPException`): docling's `DoclingServiceClient` reads only it, e.g. to
+/// fall back from a refused `presigned_url` target to `inbody` (#1267).
 fn error_body(msg: &str, code: Option<&'static str>) -> Json<serde_json::Value> {
-    let mut body = json!({"error": msg});
+    let mut body = json!({"error": msg, "detail": msg});
     if let Some(code) = code {
         body["code"] = json!(code);
     }
@@ -1170,7 +1215,10 @@ fn validate_output(options: &ConvertOptions) -> Result<(String, ImageMode), ApiE
     // #537: `to=pandoc` embeds its pictures unless `images` says otherwise —
     // the AST is fed to `pandoc -t docx`, whose writers drop a target-less
     // picture.
-    let default_images = if to == "pandoc" {
+    // #1258: `to=json` keeps its pictures' bitmaps unless `images` asks for
+    // `placeholder` — the JSON has always embedded them, and an explicit
+    // `placeholder` now leaves them out, as docling-serve does.
+    let default_images = if to == "pandoc" || to == "json" {
         "embedded"
     } else {
         "placeholder"
@@ -1225,6 +1273,7 @@ fn parse_chunk_options(
         tokenizer: options.chunk_tokenizer.clone(),
         max_tokens: options.chunk_max_tokens,
         merge_peers: options.chunk_merge_peers,
+        markdown_tables: options.chunk_markdown_tables,
     })
 }
 
@@ -1267,7 +1316,12 @@ async fn convert(
 
     let st = state.clone();
     let rt = tokio::runtime::Handle::current();
+    // Cancelled when this handler is dropped — the client disconnected
+    // (#1260).
+    let cancel = docling::CancelToken::new();
+    let on_disconnect = CancelOnDrop::new(cancel.clone());
     let stored = tokio::task::spawn_blocking(move || {
+        let _cancel = CancelScope::enter(cancel);
         let out = run_conversion(
             &st,
             sources,
@@ -1282,6 +1336,7 @@ async fn convert(
     })
     .await
     .map_err(|e| ApiError::Internal(format!("convert task: {e}")))?;
+    on_disconnect.disarm();
     drop(permit);
     Ok(stored?.into_response())
 }
@@ -1404,6 +1459,72 @@ impl Drop for JobProgressScope {
     fn drop(&mut self) {
         JOB_PROGRESS.with(|s| *s.borrow_mut() = None);
     }
+}
+
+thread_local! {
+    /// The cancellation token of the sync request converting on this
+    /// blocking thread (#1260), set by the handler around its work — the
+    /// same thread-local route as [`JOB_PROGRESS`], for the same reason.
+    /// An async job sets none: nobody's connection is waiting on it.
+    static REQUEST_CANCEL: std::cell::RefCell<Option<docling::CancelToken>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets this thread's request cancellation token and clears it on drop,
+/// also on a panic, so a pooled thread never carries one request's token
+/// into the next.
+struct CancelScope;
+
+impl CancelScope {
+    fn enter(token: docling::CancelToken) -> Self {
+        REQUEST_CANCEL.with(|s| *s.borrow_mut() = Some(token));
+        Self
+    }
+}
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        REQUEST_CANCEL.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+/// This thread's request cancellation token, `None` off a sync request.
+fn request_cancel() -> Option<docling::CancelToken> {
+    REQUEST_CANCEL.with(|s| s.borrow().clone())
+}
+
+/// Cancels its token when dropped, unless [`disarm`](Self::disarm)ed first
+/// (#1260). A sync handler holds one across the `.await` on its blocking
+/// conversion — the streaming path in the response body too: when the client
+/// disconnects, hyper drops the handler future (or the body), this guard
+/// with it, and the conversion stops at its next page instead of holding
+/// the one shared warm pipeline for every PDF request queued behind it.
+struct CancelOnDrop(Option<docling::CancelToken>);
+
+impl CancelOnDrop {
+    fn new(token: docling::CancelToken) -> Self {
+        Self(Some(token))
+    }
+
+    /// The conversion finished and its answer is on its way: nothing to
+    /// cancel.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
+}
+
+/// The error of a conversion whose client went away (#1260) — never read by
+/// that client, but logged and counted like any failure.
+fn cancelled_error() -> ApiError {
+    ApiError::Internal("conversion cancelled: the client disconnected".into())
 }
 
 /// This thread's job progress slot as a progress callback, `None` on a
@@ -1653,6 +1774,7 @@ async fn job_result(
                 confidence: stored.confidence.clone(),
                 redaction: stored.redaction.clone(),
                 pdf_repairs: stored.pdf_repairs.clone(),
+                ocr_status: stored.ocr_status.clone(),
                 body: stored.body.clone(),
             }
             .into_response(),
@@ -1674,6 +1796,9 @@ struct StoredResponse {
     /// The `X-Docling-Pdf-Repairs` list (#934), when the request asked
     /// `pdf_report_repairs` and the input is a PDF.
     pdf_repairs: Option<header::HeaderValue>,
+    /// The `X-Docling-Ocr-Status` headers (#1210), when the conversion
+    /// asked for OCR: the tag, and the load error when it was unavailable.
+    ocr_status: Option<Vec<(&'static str, header::HeaderValue)>>,
     body: Vec<u8>,
     /// The problems the conversion survived (#497) — a non-empty list is a
     /// `partial_success`, announced in `X-Docling-Status` / `X-Docling-Errors`
@@ -1690,6 +1815,7 @@ impl StoredResponse {
                 errors: self.errors,
                 redaction: None,
                 pdf_repairs: None,
+                ocr_status: None,
             };
             response.headers_mut().insert(
                 "x-docling-status",
@@ -1714,6 +1840,9 @@ impl StoredResponse {
         }
         if let Some(v) = self.pdf_repairs {
             response.headers_mut().insert("x-docling-pdf-repairs", v);
+        }
+        for (name, v) in self.ocr_status.into_iter().flatten() {
+            response.headers_mut().insert(name, v);
         }
         response
     }
@@ -1772,6 +1901,7 @@ fn run_conversion(
                 confidence: None,
                 redaction: None,
                 pdf_repairs: None,
+                ocr_status: None,
                 body: serde_json::to_vec_pretty(&json!({ "pages": pages }))
                     .expect("page JSON serializes"),
             });
@@ -1781,6 +1911,7 @@ fn run_conversion(
         let mut stored = render_stored(state, to, image_mode, &name, &converted.document, options)?;
         stored.redaction = converted.redaction_header();
         stored.pdf_repairs = converted.pdf_repairs_header();
+        stored.ocr_status = converted.ocr_status_headers();
         stored.errors = converted.errors;
         return Ok(stored);
     }
@@ -1834,6 +1965,7 @@ fn run_conversion(
         confidence: None,
         redaction: None,
         pdf_repairs: None,
+        ocr_status: None,
         body: serde_json::to_vec_pretty(&json!({ "results": items }))
             .expect("batch JSON serializes"),
     })
@@ -1858,6 +1990,7 @@ impl OutputNames {
             "latex" => "tex",
             "text" => "txt",
             "pandoc" => "pandoc.json",
+            "typst" => "typ",
             "vtt" => "vtt",
             _ => unreachable!("validated above"),
         };
@@ -1937,6 +2070,7 @@ fn run_conversion_to_target(
         confidence: None,
         redaction: None,
         pdf_repairs: None,
+        ocr_status: None,
         // Upstream's RemoteTargetResult is the bare kind ("no content, the
         // result has been pushed to a remote target"); the credential-free
         // target display and per-item outcomes ride along as extra keys.
@@ -2004,6 +2138,7 @@ fn run_conversion_to_zip(
         confidence: None,
         redaction: None,
         pdf_repairs: None,
+        ocr_status: None,
         body: docling::dclx::zip_bytes(entry_refs),
     })
 }
@@ -2089,6 +2224,7 @@ fn run_conversion_to_put(
         confidence: None,
         redaction: None,
         pdf_repairs: None,
+        ocr_status: None,
         // The echoed target drops the query string: pre-signed URLs carry
         // their signature there, and the ack may transit logs and proxies.
         body: serde_json::to_vec_pretty(&json!({
@@ -2289,6 +2425,7 @@ fn render_stored(
             confidence,
             redaction: None,
             pdf_repairs: None,
+            ocr_status: None,
             body: markdown_string(state, document, image_mode, options).into_bytes(),
         },
         "json" => {
@@ -2301,7 +2438,7 @@ fn render_stored(
                 report.iter().map(|r| ("confidence", r)).collect();
             let mut body = Vec::new();
             document
-                .write_json_pretty_with(&mut body, &extras)
+                .write_json_pretty_with_images(&mut body, &extras, image_mode)
                 .expect("document JSON serializes");
             StoredResponse {
                 errors: Vec::new(),
@@ -2310,6 +2447,7 @@ fn render_stored(
                 confidence,
                 redaction: None,
                 pdf_repairs: None,
+                ocr_status: None,
                 body,
             }
         }
@@ -2331,6 +2469,7 @@ fn render_stored(
                 confidence,
                 redaction: None,
                 pdf_repairs: None,
+                ocr_status: None,
                 body: serde_json::to_vec(&records).expect("chunk records serialize"),
             }
         }
@@ -2341,6 +2480,7 @@ fn render_stored(
             confidence,
             redaction: None,
             pdf_repairs: None,
+            ocr_status: None,
             body: docling::dclx::to_dclx_bytes(document),
         },
         // #317: a text body like Markdown (no download disposition).
@@ -2351,7 +2491,20 @@ fn render_stored(
             confidence,
             redaction: None,
             pdf_repairs: None,
+            ocr_status: None,
             body: document.export_to_latex().into_bytes(),
+        },
+        // #1226: Typst body markup, a text body like LaTeX; pictures are
+        // placeholders — a response has nowhere to put referenced files.
+        "typst" => StoredResponse {
+            errors: Vec::new(),
+            content_type: "text/x-typst; charset=utf-8",
+            disposition: None,
+            confidence,
+            redaction: None,
+            pdf_repairs: None,
+            ocr_status: None,
+            body: document.export_to_typst().into_bytes(),
         },
         // #613: docling's `--to text`, a text body like Markdown.
         "text" => StoredResponse {
@@ -2361,6 +2514,7 @@ fn render_stored(
             confidence,
             redaction: None,
             pdf_repairs: None,
+            ocr_status: None,
             body: text_string(state, document, options).into_bytes(),
         },
         // #614: docling's `--to vtt`, a text body like Markdown.
@@ -2371,6 +2525,7 @@ fn render_stored(
             confidence,
             redaction: None,
             pdf_repairs: None,
+            ocr_status: None,
             body: document.export_to_vtt().into_bytes(),
         },
         // #515: Pandoc's AST, for `pandoc -f json`; pictures follow
@@ -2382,6 +2537,7 @@ fn render_stored(
             confidence,
             redaction: None,
             pdf_repairs: None,
+            ocr_status: None,
             body: pandoc_string(document, image_mode, options).into_bytes(),
         },
         // #492: docling-core's HTML serializer; pictures follow `images`
@@ -2393,6 +2549,7 @@ fn render_stored(
             confidence,
             redaction: None,
             pdf_repairs: None,
+            ocr_status: None,
             body: html_string(document, image_mode).into_bytes(),
         },
         _ => unreachable!("validated above"),
@@ -2412,6 +2569,9 @@ fn mark_partial(item: &mut serde_json::Value, converted: &Converted) {
     }
     if let Some(repairs) = &converted.pdf_repairs {
         item["pdf_repairs"] = json!(repairs);
+    }
+    if let Some(ocr) = &converted.ocr_status {
+        item["ocr_status"] = json!(ocr);
     }
 }
 
@@ -2433,7 +2593,7 @@ fn batch_item(
             item["md"] = json!(markdown_string(state, document, image_mode, options));
         }
         "json" => {
-            let mut value = document.export_to_json_value();
+            let mut value = document.export_to_json_value_with_images(image_mode);
             if let Some(report) = &document.confidence {
                 value["confidence"] = report.to_json();
             }
@@ -2469,6 +2629,7 @@ fn batch_item(
             )));
         }
         "latex" => item["latex"] = json!(document.export_to_latex()),
+        "typst" => item["typst"] = json!(document.export_to_typst()),
         "text" => item["text"] = json!(text_string(state, document, options)),
         "vtt" => item["vtt"] = json!(document.export_to_vtt()),
         "html" => item["html"] = json!(html_string(document, image_mode)),
@@ -2619,6 +2780,7 @@ fn text_batch(
         confidence: None,
         redaction: None,
         pdf_repairs: None,
+        ocr_status: None,
         body: body.into_bytes(),
     }
 }
@@ -3022,9 +3184,32 @@ struct Converted {
     /// request asked `pdf_report_repairs` — `X-Docling-Pdf-Repairs` on a
     /// single response, `pdf_repairs` on a batch / async item.
     pdf_repairs: Option<Vec<docling::PdfRepair>>,
+    /// Whether the conversion had the OCR it asked for (#1210) —
+    /// `X-Docling-Ocr-Status` on a single response, `ocr_status` on a batch
+    /// / async item; `None` when nothing asked for OCR.
+    ocr_status: Option<docling_core::OcrStatus>,
 }
 
 impl Converted {
+    /// The `X-Docling-Ocr-Status` header (#1210) — `available` /
+    /// `unavailable` — and, for an unavailable engine, the load error in
+    /// `X-Docling-Ocr-Unavailable-Reason` (left out when it is not a valid
+    /// header value; the batch item's `ocr_status` always carries it).
+    fn ocr_status_headers(&self) -> Option<Vec<(&'static str, header::HeaderValue)>> {
+        let status = self.ocr_status.as_ref()?;
+        let mut headers = vec![(
+            "x-docling-ocr-status",
+            header::HeaderValue::from_static(status.as_str()),
+        )];
+        if let docling_core::OcrStatus::Unavailable { reason } = status {
+            let one_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Ok(v) = header::HeaderValue::from_str(&one_line) {
+                headers.push(("x-docling-ocr-unavailable-reason", v));
+            }
+        }
+        Some(headers)
+    }
+
     /// The `X-Docling-Pdf-Repairs` value: the list as JSON.
     fn pdf_repairs_header(&self) -> Option<header::HeaderValue> {
         let repairs = self.pdf_repairs.as_ref()?;
@@ -3141,6 +3326,14 @@ fn convert_document_inner(
     // buffered surface — sync, batch item, async job, cloud target — and the
     // streaming path's buffered branch pick it up in one place. A VLM failure
     // is a per-request error like any other, never a server crash.
+    // A batch whose client already went away (#1260) converts nothing more.
+    let cancel = request_cancel();
+    if cancel
+        .as_ref()
+        .is_some_and(docling::CancelToken::is_cancelled)
+    {
+        return Err(cancelled_error());
+    }
     check_picture_description(state, options, true)?;
     if let Some(vlm) = resolve_vlm_options(state, options, true)? {
         let finish = request_converter(state, options)?;
@@ -3160,6 +3353,7 @@ fn convert_document_inner(
                     errors: result.errors,
                     redaction,
                     pdf_repairs: None,
+                    ocr_status: None,
                 })
             });
     }
@@ -3195,6 +3389,8 @@ fn convert_document_inner(
             pipeline.set_ocr_lang(o.ocr_lang().map_err(bad)?);
             pipeline.set_tesseract_lang(o.tesseract_lang().map_err(bad)?);
             pipeline.set_force_full_page_ocr(o.force_full_page_ocr.unwrap_or(false));
+            pipeline.set_replace_broken_text_layer(o.replace_broken_text_layer.unwrap_or(false));
+            pipeline.set_picture_ocr(o.do_picture_ocr.unwrap_or(false));
             pipeline.set_ocr_mode(o.ocr_mode().map_err(bad)?);
             pipeline.set_ocr_scale(o.ocr_scale);
             pipeline.set_word_gap(o.pdf_word_gap().map_err(bad)?);
@@ -3204,13 +3400,20 @@ fn convert_document_inner(
             pipeline.set_heading_hierarchy(docling::HeadingHierarchyOptions::enabled(
                 o.heading_hierarchy.unwrap_or(false),
             ));
+            pipeline.set_script_positions(o.script_positions.unwrap_or(false));
             pipeline.set_document_timeout(o.document_timeout().map_err(bad)?);
+            // The client's disconnect stops the walk between pages like the
+            // budget does (#1260); reset after the conversion so no other
+            // user of the warm pipeline inherits the token.
+            pipeline.set_cancel(cancel.clone());
             // The document's progress events (#783) — an async job's status
             // reads them; the warm pipeline bypasses `convert`, so the
             // reporter brackets the conversion here.
             let reporter = Arc::new(finish.reporter(1, &source.name, None));
             reporter.document_started();
             pipeline.set_progress(reporter.page_hook());
+            // What an earlier request that failed half-way left (#1210).
+            let _ = pipeline.take_ocr_status();
             let converted = match source.format {
                 InputFormat::Pdf => pipeline
                     .convert_outcome(&source.bytes, o.password.as_deref(), &source.name)
@@ -3232,6 +3435,7 @@ fn convert_document_inner(
                             document: c.document,
                             redaction: None,
                             pdf_repairs: None,
+                            ocr_status: None,
                         }
                     }),
                 _ => pipeline
@@ -3241,9 +3445,12 @@ fn convert_document_inner(
                         errors: Vec::new(),
                         redaction: None,
                         pdf_repairs: None,
+                        ocr_status: None,
                     }),
             };
             pipeline.set_progress(None);
+            pipeline.set_cancel(None);
+            reporter.note_ocr_status(pipeline.take_ocr_status());
             // The picture enrichment pass `convert` would have run (#896):
             // `keep_picture_images=false` and the picture description
             // reached every other format but never a PDF or image.
@@ -3258,7 +3465,16 @@ fn convert_document_inner(
             });
             // An encrypted PDF is the client's to fix (422 + `code`, #636);
             // anything else the warm pipeline fails on keeps its status.
-            let mut converted = converted.map_err(|e| pdf_api_error(&e, ApiError::Internal))?;
+            let mut converted = converted.map_err(|e| match e {
+                docling::PdfError::Cancelled => {
+                    eprintln!(
+                        "docling-serve: {}: client disconnected, conversion cancelled",
+                        source.name
+                    );
+                    cancelled_error()
+                }
+                e => pdf_api_error(&e, ApiError::Internal),
+            })?;
             finish.finish_document(&mut converted.document);
             // The warm pipeline bypasses `DocumentConverter::convert`, so the
             // PII pass (#621) is applied here, like the serializer knobs.
@@ -3269,6 +3485,7 @@ fn convert_document_inner(
             converted.pdf_repairs = (source.format == InputFormat::Pdf
                 && finish.reports_pdf_repairs())
             .then(|| docling::pdf_repairs(&source.bytes));
+            converted.ocr_status = reporter.take_ocr_status();
             Ok(converted)
         }
         _ => {
@@ -3280,6 +3497,7 @@ fn convert_document_inner(
                     errors: r.errors,
                     redaction: r.redaction,
                     pdf_repairs: r.pdf_repairs,
+                    ocr_status: r.ocr_status,
                 })
                 .map_err(|e| conversion_api_error(&e))
         }
@@ -3466,7 +3684,13 @@ async fn stream_markdown(
 ) -> Result<Response, ApiError> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Chunk, ApiError>>(8);
     let st = state.clone();
+    // Cancelled when the client goes away (#1260): held by this handler
+    // while it waits for the first chunk (a PDF converts whole before it),
+    // then by the response body — a disconnect drops either.
+    let cancel = docling::CancelToken::new();
+    let on_disconnect = CancelOnDrop::new(cancel.clone());
     tokio::task::spawn_blocking(move || {
+        let _cancel = CancelScope::enter(cancel);
         // Held until this worker (and thus the response body) is done.
         let _permit = permit;
         // Freed page bitmaps go back to the OS when this worker finishes.
@@ -3527,7 +3751,10 @@ async fn stream_markdown(
             let rest = tokio_stream::wrappers::ReceiverStream::new(rx);
             let stream = tokio_stream::once(Ok((first_chunk, Vec::new())))
                 .chain(rest)
-                .map(|item| {
+                .map(move |item| {
+                    // Lives as long as the body: dropped mid-stream, it
+                    // stops the batch's conversion in flight.
+                    let _ = &on_disconnect;
                     item.map(|(text, _)| text.into_bytes()).map_err(|e| {
                         std::io::Error::other(format!(
                             "conversion failed mid-stream: {}",
@@ -3595,6 +3822,7 @@ fn stream_one(
                     eprintln!("docling-serve: partial document: {}", e.describe());
                 }
                 let repairs = converted.pdf_repairs_header();
+                let ocr = converted.ocr_status_headers();
                 let mut doc = converted.document;
                 doc.strict_markdown = options.convert.strict.unwrap_or(st.cfg.strict);
                 doc.page_break_placeholder = options.convert.page_break_placeholder.clone();
@@ -3614,6 +3842,7 @@ fn stream_one(
                     if let Some(v) = repairs {
                         headers.push(("x-docling-pdf-repairs", v));
                     }
+                    headers.extend(ocr.into_iter().flatten());
                 }
                 tx.send(Ok((md, headers)))
             }
@@ -3948,5 +4177,97 @@ mod vlm_tests {
             }
             _ => panic!("expected Bad"),
         }
+    }
+}
+
+/// #1260: a sync request's conversion stops when its client disconnects —
+/// the handler's [`CancelOnDrop`] guard cancels the token the blocking
+/// thread's [`CancelScope`] hands the warm pipeline — and the pipeline stays
+/// usable for the next request. The text-layer path loads no models.
+#[cfg(test)]
+mod cancel_tests {
+    use super::{
+        convert_document, request_cancel, ApiError, AppState, CancelOnDrop, CancelScope,
+        ConvertOptions, ServeConfig,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Semaphore;
+
+    fn state() -> AppState {
+        AppState {
+            pipeline: Mutex::new(None),
+            last_pipeline_use: Mutex::new(std::time::Instant::now()),
+            permits: Arc::new(Semaphore::new(1)),
+            jobs: Mutex::new(Default::default()),
+            readiness: Mutex::new(super::Readiness::Lazy),
+            memory_ceiling_mb: None,
+            cfg: ServeConfig::default(),
+        }
+    }
+
+    fn text_layer() -> ConvertOptions {
+        ConvertOptions {
+            convert: docling::ConvertOptions {
+                text_layer_only: Some(docling::TextLayerOnly::On),
+                ..Default::default()
+            },
+            ..ConvertOptions::default()
+        }
+    }
+
+    fn pdf() -> docling::SourceDocument {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("tests/data/pdf/sources/2206.01062.pdf");
+        docling::SourceDocument::from_file(&path).expect("multi-page PDF fixture")
+    }
+
+    #[test]
+    fn a_disconnected_requests_pdf_is_cancelled_and_the_pipeline_stays_usable() {
+        let st = state();
+        let token = docling::CancelToken::new();
+        let guard = CancelOnDrop::new(token.clone());
+        // The handler future dropped: the client went away.
+        drop(guard);
+        assert!(token.is_cancelled());
+        {
+            let _scope = CancelScope::enter(token);
+            match convert_document(&st, pdf(), &text_layer()) {
+                Err(ApiError::Internal(m)) => assert!(m.contains("cancelled"), "{m}"),
+                Err(e) => panic!("unexpected error: {}", super::api_error_message(e)),
+                Ok(_) => panic!("a cancelled request converted"),
+            }
+        }
+        // The scope cleared the thread's token…
+        assert!(request_cancel().is_none());
+        // …and the next request (same warm pipeline, a live token) converts
+        // in full: no cancellation was inherited.
+        let live = docling::CancelToken::new();
+        let _scope = CancelScope::enter(live);
+        let converted = convert_document(&st, pdf(), &text_layer()).expect("convert");
+        assert!(converted.errors.is_empty());
+        assert!(!converted.document.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_disarmed_guard_cancels_nothing() {
+        let token = docling::CancelToken::new();
+        CancelOnDrop::new(token.clone()).disarm();
+        assert!(!token.is_cancelled());
+    }
+
+    /// The guard is dropped with an aborted handler future — what hyper does
+    /// to a request whose connection closed.
+    #[tokio::test]
+    async fn an_aborted_handler_cancels_its_token() {
+        let token = docling::CancelToken::new();
+        let guard = CancelOnDrop::new(token.clone());
+        let handler = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        handler.abort();
+        let _ = handler.await;
+        assert!(token.is_cancelled());
     }
 }

@@ -167,6 +167,8 @@ impl Ctx {
     fn plain_table(&self, table: &Table) -> Table {
         let mut plain = table.clone();
         for cell in plain.rows.iter_mut().flatten() {
+            // The Markdown-fallback marks (#1205) before the widths count.
+            *cell = crate::fallback::strip_owned(std::mem::take(cell));
             if cell.contains(['*', '~', '`', '[', '\n', '<']) {
                 let text = self.drop_image_markers(&strip_hard_breaks(cell));
                 *cell = plain_inline(&text);
@@ -269,7 +271,22 @@ pub fn to_markdown_with_options(
         (false, true) => front,
         (false, false) => format!("{front}\n{body}\n"),
     };
-    (md, ctx.artifacts)
+    (fallback_tags(md, options.plain_text), ctx.artifacts)
+}
+
+/// The Markdown-fallback marks (#1205) a conversion wrote as `<u>`, `<sub>`
+/// and `<sup>` tags; the plain-text export drops them, as docling-core's
+/// `PlainTextDocSerializer` drops the formatting.
+fn fallback_tags(md: String, plain: bool) -> String {
+    let mode = if plain {
+        crate::FormattingFallback::None
+    } else {
+        crate::FormattingFallback::Html
+    };
+    match crate::fallback::render(&md, mode) {
+        std::borrow::Cow::Borrowed(_) => md,
+        std::borrow::Cow::Owned(s) => s,
+    }
 }
 
 /// Render the block content of a *rich table cell* to Markdown — what
@@ -598,7 +615,7 @@ impl MarkdownStreamer {
             body
         };
         self.emitted_any = true;
-        chunk
+        fallback_tags(chunk, self.plain)
     }
 
     /// Emit the trailing newline that finishes the document (empty if no content
@@ -627,6 +644,11 @@ impl MarkdownStreamer {
 fn strict_text(text: &str, strict: bool) -> String {
     if !strict {
         return text.to_string();
+    }
+    // A list item's leading GFM task box (`[ ] todo`, a docling-JSON check
+    // list item, #1033) is markup, not a stray space inside brackets.
+    if let Some(rest) = text.strip_prefix("[ ] ") {
+        return format!("[ ] {}", strict_text(rest, strict));
     }
     text.replace("\\_", "_")
         .replace(" ,", ",")
@@ -660,12 +682,24 @@ pub fn longest_backtick_run(text: &str) -> usize {
 /// ``` ``a`b`` ``` and `` `x `` is ``` `` `x `` ```.
 pub fn code_span(text: &str) -> String {
     let ticks = "`".repeat(longest_backtick_run(text) + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    let pad = if text.starts_with('`') || text.ends_with('`') || needs_space_pad(text) {
         " "
     } else {
         ""
     };
     format!("{ticks}{pad}{text}{pad}{ticks}")
+}
+
+/// docling-core#981: CommonMark normalizes a code span's line endings to
+/// spaces, then strips one space from each end when both ends hold one and
+/// the content is not all spaces — so a code text with a space at each edge
+/// (`" x "`) gets one pad space per side (`` `  x  ` ``) to survive the
+/// reading. Tabs and no-break spaces are not stripped and need none.
+fn needs_space_pad(text: &str) -> bool {
+    let normalized = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+    normalized.starts_with(' ')
+        && normalized.ends_with(' ')
+        && !normalized.trim_matches(' ').is_empty()
 }
 
 /// A fenced code block whose fence out-lengths every backtick run in `body`
@@ -680,10 +714,11 @@ pub fn code_fence(language: &str, body: &str) -> String {
 /// The code span (or flattened fence) opening at `chars[i]`, a run of
 /// backticks: `(content start, content end, index after the closing run)`.
 /// The closing run is the first later run of exactly the same length — a
-/// run of another length is literal inside the span, as in CommonMark. A
-/// span of two or more backticks sheds the one-space pad [`code_span`]
-/// adds; a single-backtick span keeps its content as it stands, the shape
-/// every reader of the baked text relied on.
+/// run of another length is literal inside the span, as in CommonMark. The
+/// span sheds the one-space pad [`code_span`] adds — CommonMark's rule: a
+/// space (or line ending) at each end, the content not all spaces. A
+/// single-backtick span gets one since docling-core#981 (`` `  x  ` ``
+/// is the code `" x "`).
 pub(crate) fn code_span_bounds(chars: &[char], i: usize) -> Option<(usize, usize, usize)> {
     let n = chars[i..].iter().take_while(|&&c| c == '`').count();
     if n == 0 {
@@ -698,11 +733,11 @@ pub(crate) fn code_span_bounds(chars: &[char], i: usize) -> Option<(usize, usize
         let run = chars[k..].iter().take_while(|&&c| c == '`').count();
         if run == n {
             let (mut s, mut e) = (i + n, k);
-            if n > 1
-                && e - s >= 2
-                && chars[s] == ' '
-                && chars[e - 1] == ' '
-                && chars[s..e].iter().any(|&c| c != ' ')
+            let space = |c: char| matches!(c, ' ' | '\n' | '\r');
+            if e - s >= 2
+                && space(chars[s])
+                && space(chars[e - 1])
+                && chars[s..e].iter().any(|&c| !space(c))
             {
                 s += 1;
                 e -= 1;
@@ -999,6 +1034,7 @@ fn render_list_run(items: &[Node], blocks: &mut Vec<String>, ctx: &Ctx) {
             marker: orig_marker,
             location: _,
             dclx: _,
+            split: _,
             href: _,
             layer,
         } = item
@@ -1139,11 +1175,13 @@ fn render_one(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
         | Node::CommentSection { .. }
         | Node::PictureChildren(_)
         | Node::Commented { .. }
+        | Node::ScriptText { .. }
         | Node::Located { .. }
         | Node::Prov { .. }
         | Node::Track { .. }
         | Node::PageBreak
         | Node::PageInfo { .. }
+        | Node::ProvContinuation { .. }
         | Node::DoclangOnly(_) => {}
         _ if !ctx.layer_visible() => return,
         _ => {}
@@ -1185,8 +1223,11 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             });
         }
         Node::CheckboxItem { checked, text } => {
-            let mark = if *checked { "- [x] " } else { "- [ ] " };
-            blocks.push(ctx.breaks(&ctx.text(&format!("{mark}{text}"))));
+            // docling-core#955: the box needs a space after it, unless the
+            // text brings its own (a DocLang `<checkbox/> y` reads `" y"`).
+            let mark = if *checked { "- [x]" } else { "- [ ]" };
+            let sep = if text.starts_with(' ') { "" } else { " " };
+            blocks.push(ctx.breaks(&ctx.text(&format!("{mark}{sep}{text}"))));
         }
         Node::Code {
             language,
@@ -1216,9 +1257,18 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
                 code_fence(lang, body)
             });
         }
-        // A CodeFormula-decoded display formula renders as docling's `$$…$$`
-        // (the un-enriched pipeline emits a placeholder paragraph instead).
-        Node::Formula { latex, .. } => blocks.push(format!("$${latex}$$")),
+        // A decoded display formula renders as docling's `$$…$$`. Without
+        // decoded text docling-core's `MarkdownTextSerializer` prints the
+        // placeholder when the item has source text (`orig`: a PDF formula
+        // region converted without formula enrichment, #1120) and nothing
+        // when it has neither.
+        Node::Formula { latex, orig, .. } => {
+            if !latex.is_empty() {
+                blocks.push(format!("$${latex}$$"));
+            } else if !orig.is_empty() {
+                blocks.push(FORMULA_NOT_DECODED.to_string());
+            }
+        }
         Node::Table(table) => {
             // docling renders a table's caption as a text line before the grid.
             // `caption` is already escaped (backend convention), like a paragraph.
@@ -1234,6 +1284,11 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             };
             if !rendered.is_empty() {
                 blocks.push(rendered);
+            }
+            // docling-core#675: the footnotes follow the grid, one paragraph
+            // each (`serialize_footnotes` with a `\n\n` delimiter).
+            for note in table.footnotes.iter().filter(|n| !n.is_empty()) {
+                blocks.push(ctx.text(note));
             }
         }
         // Classification predictions don't affect docling's Markdown output;
@@ -1259,13 +1314,22 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
                 .as_ref()
                 .filter(|d| d.is_alt_text() && ctx.alt_text && !d.text.is_empty());
             let marker = picture_marker(image.as_ref(), ctx, alt.map(|d| d.text.as_str()));
-            if let Some(desc) = description {
+            // A docling-native `meta.description` (docling#5015) is the
+            // item's meta, which docling-core's serializer appends *after*
+            // the item; the legacy-annotation kinds precede the image.
+            let native = description
+                .as_ref()
+                .filter(|d| d.is_docling_meta() && !d.text.is_empty());
+            if let Some(desc) = description.as_ref().filter(|d| !d.is_docling_meta()) {
                 let shown = !desc.is_alt_text() || (ctx.alt_text && !marker.starts_with("!["));
                 if !desc.text.is_empty() && shown {
                     blocks.push(ctx.breaks(&ctx.text(&desc.text)));
                 }
             }
             blocks.push(marker);
+            if let Some(desc) = native {
+                blocks.push(ctx.breaks(&ctx.text(&desc.text)));
+            }
         }
         // A chart renders as docling's picture-with-meta markdown: the caption,
         // the placeholder, the humanized classification ("line_chart" ->
@@ -1366,6 +1430,9 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             }
         }
         Node::Commented { inner, .. } => render_one(inner, blocks, ctx),
+        // The item's text is already the runs' text (docling's Markdown of
+        // its inline group: the runs joined, no markup — `H2O`).
+        Node::ScriptText { inner, .. } => render_one(inner, blocks, ctx),
         // Layout provenance is DocLang-only; render the wrapped node.
         Node::Located { inner, .. } | Node::Prov { inner, .. } | Node::Track { inner, .. } => {
             render_one(inner, blocks, ctx)
@@ -1373,7 +1440,7 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
         // Page breaks are DocLang-only; docling omits them from Markdown.
         Node::PageBreak => {}
         // Page markers feed the JSON export only.
-        Node::PageInfo { .. } => {}
+        Node::PageInfo { .. } | Node::ProvContinuation { .. } => {}
         // A link destination (#852) feeds the JSON export only.
         Node::Anchor { .. } => {}
         // Runs of adjacent list items are merged by `render`; a stray single
@@ -1628,6 +1695,10 @@ fn flatten_header_rows(header_rows: &[Vec<String>], num_cols: usize) -> Vec<Stri
         .collect()
 }
 
+/// docling-core's Markdown for a formula item whose text was never decoded
+/// (a PDF formula region converted without formula enrichment).
+pub(crate) const FORMULA_NOT_DECODED: &str = "<!-- formula-not-decoded -->";
+
 pub(crate) fn render_table(table: &Table, compact: bool) -> String {
     if table.rows.is_empty() {
         return String::new();
@@ -1642,9 +1713,17 @@ pub(crate) fn render_table(table: &Table, compact: bool) -> String {
     // `tabulate` strips data cells of surrounding whitespace but leaves the
     // header texts as-is.
     let num_headers = table.header_row_count().min(table.rows.len());
+    // A cell's Markdown-fallback marks (#1205) are its tags before the
+    // column widths are measured, as docling-core pads the tagged text.
     let escaped = |r: usize| -> Vec<String> {
         (0..num_cols)
-            .map(|c| escape_cell(table.rows[r].get(c).map(String::as_str).unwrap_or("")))
+            .map(|c| {
+                let cell = table.rows[r].get(c).map(String::as_str).unwrap_or("");
+                escape_cell(&crate::fallback::render(
+                    cell,
+                    crate::FormattingFallback::Html,
+                ))
+            })
             .collect()
     };
     let header_rows: Vec<Vec<String>> = (0..num_headers).map(escaped).collect();
@@ -1741,6 +1820,41 @@ mod tests {
     use super::*;
     use crate::{PictureImage, TableCell, TableStructure};
 
+    /// docling-core's formula Markdown (#1120): `$$…$$` for decoded text, the
+    /// placeholder for an undecoded formula that has source text, nothing
+    /// for one with neither — never an empty `$$$$`. The chunker prints the
+    /// same, and an empty formula still takes its item slot.
+    #[test]
+    fn an_undecoded_formula_prints_the_placeholder() {
+        let formula = |latex: &str, orig: &str| Node::Formula {
+            latex: latex.into(),
+            orig: orig.into(),
+            location: None,
+        };
+        let mut doc = DoclingDocument::new("t");
+        doc.nodes = vec![
+            formula("E = mc^2", "E = mc 2"),
+            formula("", "E = mc 2"),
+            formula("", ""),
+            Node::Paragraph {
+                text: "After.".into(),
+            },
+        ];
+        assert_eq!(
+            doc.export_to_markdown().trim(),
+            "$$E = mc^2$$\n\n<!-- formula-not-decoded -->\n\nAfter."
+        );
+        let chunks: Vec<String> = crate::chunker::HierarchicalChunker
+            .chunk(&doc)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(
+            chunks,
+            ["$$E = mc^2$$", "<!-- formula-not-decoded -->", "After."]
+        );
+    }
+
     /// #385: where one list ends and the next begins is the backend's call
     /// (`first_in_list`), never the serializer's. An ordered run `1.` → `5.`
     /// is one list (an AsciiDoc numbered list around a nested one), and so are
@@ -1756,6 +1870,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -1808,6 +1923,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -1820,6 +1936,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -1849,6 +1966,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2260,6 +2378,8 @@ mod tests {
         // the padded GitHub serializer (covered by the regression fixtures).
         doc.compact_tables = true;
         doc.push(Node::Table(Table {
+            footnotes: Vec::new(),
+            footnotes_as_runs: false,
             rows: vec![vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]],
             location: None,
             structure: None,
@@ -2268,6 +2388,7 @@ mod tests {
             caption: None,
             caption_parent: Default::default(),
             caption_location: None,
+            document_index: false,
         }));
         let md = doc.export_to_markdown();
         assert_eq!(md, "| a | b |\n| - | - |\n| 1 | 2 |\n");
@@ -2277,6 +2398,8 @@ mod tests {
     fn renders_padded_github_table_by_default() {
         let mut doc = DoclingDocument::new("t");
         doc.push(Node::Table(Table {
+            footnotes: Vec::new(),
+            footnotes_as_runs: false,
             rows: vec![vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]],
             location: None,
             structure: None,
@@ -2285,6 +2408,7 @@ mod tests {
             caption: None,
             caption_parent: Default::default(),
             caption_location: None,
+            document_index: false,
         }));
         let md = doc.export_to_markdown();
         // Numeric data columns are right-aligned; columns padded to header+2.
@@ -2304,6 +2428,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2376,6 +2501,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2388,6 +2514,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2399,6 +2526,8 @@ mod tests {
             pretty: None,
         });
         doc.push(Node::Table(Table {
+            footnotes: Vec::new(),
+            footnotes_as_runs: false,
             rows: vec![vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]],
             location: None,
             structure: None,
@@ -2407,6 +2536,7 @@ mod tests {
             caption: None,
             caption_parent: Default::default(),
             caption_location: None,
+            document_index: false,
         }));
         doc.push(Node::Picture {
             caption: Some("Fig 1".into()),
@@ -2707,6 +2837,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: Some(ContentLayer::Furniture),
@@ -2800,6 +2931,39 @@ mod tests {
         assert_eq!(code_span("a ``` b"), "````a ``` b````");
         assert_eq!(code_span("`x"), "`` `x ``");
         assert_eq!(code_span("x`"), "`` x` ``");
+        // docling-core#981 (`test_markdown_inline_code_span_preserves_spaces`,
+        // all 19 cases): edge spaces survive CommonMark's strip.
+        let cases = [
+            (" x ", "`  x  `"),
+            ("  x  ", "`   x   `"),
+            (" ", "` `"),
+            ("   ", "`   `"),
+            (" x", "` x`"),
+            ("x ", "`x `"),
+            (" \t ", "`  \t  `"),
+            (" \u{a0} ", "`  \u{a0}  `"),
+            ("\tx\t", "`\tx\t`"),
+            ("\u{a0}x\u{a0}", "`\u{a0}x\u{a0}`"),
+            (" `x` ", "``  `x`  ``"),
+            ("\nx ", "` \nx  `"),
+            (" x\n", "`  x\n `"),
+            ("\nx\n", "` \nx\n `"),
+            ("\r\nx\r\n", "` \r\nx\r\n `"),
+            ("\rx\r", "` \rx\r `"),
+            (" x\ny ", "`  x\ny  `"),
+            (" \n ", "` \n `"),
+            (" \r\n ", "` \r\n `"),
+        ];
+        for (code, want) in cases {
+            assert_eq!(code_span(code), want, "{code:?}");
+            // And the readers of baked spans get the code back.
+            let chars: Vec<char> = want.chars().collect();
+            let (s, e, after) = code_span_bounds(&chars, 0).unwrap();
+            assert_eq!(after, chars.len());
+            if !code.contains(['\n', '\r']) {
+                assert_eq!(chars[s..e].iter().collect::<String>(), code, "{want:?}");
+            }
+        }
         for (span, text) in [
             ("`x`", "x"),
             ("``a`b``", "a`b"),
@@ -3049,6 +3213,7 @@ mod tests {
             level,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,

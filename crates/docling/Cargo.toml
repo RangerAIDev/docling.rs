@@ -19,13 +19,14 @@ rust-version.workspace = true
 exclude = ["tests", "benches"]
 
 [features]
-# HEIC/HEIF image input (#211): forwards to docling-pdf's libheif decode.
+# HEIC/HEIF image input (#211): docling-pdf's pure-Rust heifer decode
+# (#1249) — no native library, so in the default set.
 heif = ["pdf", "docling-pdf/heif"]
 # The default build is the full converter. The ML pipelines and the HTTP
 # client are feature-sliced so `--no-default-features` leaves the pure-Rust
 # declarative converters (DOCX/HTML/MD/XLSX/PPTX/… → md/json) — a set that
 # compiles for wasm32-unknown-unknown (issue #79, see crates/docling-wasm).
-default = ["preserve-order", "pdf", "asr", "fetch-images", "fetch-url", "vlm", "ner", "youtube"]
+default = ["preserve-order", "pdf", "heif", "asr", "fetch-images", "fetch-url", "vlm", "ner", "youtube"]
 # docling's JSON field order (#970): forwards docling-core's `preserve-order`,
 # which enables `serde_json/preserve_order` for the whole build. A consumer that
 # needs sorted `serde_json::Map`s elsewhere disables it and gets a key-sorted
@@ -35,7 +36,7 @@ preserve-order = ["docling-core/preserve-order"]
 # docling-pdf). resvg rides along so SVG input (#212) can rasterize into the
 # same image pipeline; the non-ML SVG path (direct <text> extraction) needs
 # no deps.
-pdf = ["dep:docling-pdf", "docling-pdf/ml", "dep:resvg"]
+pdf = ["dep:docling-pdf", "docling-pdf/ml", "docling-pdf/cid-collections", "docling-pdf/glyph-list", "dep:resvg"]
 # pdfium as an opt-in renderer (`DOCLING_RS_RENDERER=pdfium`, docling's
 # pypdfium2 chain) and the last resort for a file lopdf cannot read — off by
 # default; forwards to docling-pdf's `pdfium` feature.
@@ -95,14 +96,14 @@ csv = "1.4.0"
 # DjVu input (#434): pure-Rust decoder — hidden text layer + JB2/IW44 raster —
 # MIT, no GPL deps (written from the public spec), so no DjVuLibre binary or
 # subprocess; compiles for wasm too. Default features = `std` only.
-djvu-rs = "0.33"
+djvu-rs = "0.45"
 headless_chrome = { version = "1.0", optional = true }
 # O_EXCL temp file with an unpredictable name for the browser pre-render page
 # (avoids a predictable /tmp path a local attacker could pre-plant a symlink at).
 tempfile = { version = "3", optional = true }
-docling-asr = { path = "../docling-asr", version = "2.66.0", optional = true }
-docling-core = { path = "../docling-core", version = "2.66.0", default-features = false }
-docling-pdf = { path = "../docling-pdf", version = "2.66.0", optional = true, default-features = false }
+docling-asr = { path = "../docling-asr", version = "=2.94.2", optional = true }
+docling-core = { path = "../docling-core", version = "=2.94.2", default-features = false }
+docling-pdf = { path = "../docling-pdf", version = "=2.94.2", optional = true, default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 # EXIF of JPEG/PNG/TIFF/WebP/HEIF inputs for the document metadata (#679);
 # pure Rust, no image decoding.
@@ -125,6 +126,10 @@ scraper = "0.27.0"
 # scraper's DOM arena, for naming its node references in the HTML item-tree
 # port (`html_tree.rs`); the version scraper 0.27 itself pins.
 ego-tree = "0.11"
+# The HTML5 named character references (the table html5ever uses, the one
+# Python's `html.unescape` reads) for WebVTT cue text (docling-core#926); the
+# version scraper's html5ever already brings in.
+web_atoms = "0.2"
 # WHATWG charset decoding for non-UTF-8 HTML (#371): BOM / declared
 # `<meta charset>` / windows-1252 fallback, the way BeautifulSoup's
 # UnicodeDammit reads bytes for docling. Already in the tree via calamine.
@@ -205,6 +210,10 @@ name = "textline_orientation_no_model"
 path = "tests/textline_orientation_no_model.rs"
 
 [[test]]
+name = "ocr_unavailable"
+path = "tests/ocr_unavailable.rs"
+
+[[test]]
 name = "youtube"
 path = "tests/youtube.rs"
 
@@ -213,7 +222,11 @@ name = "regression"
 path = "tests/regression.rs"
 
 [dev-dependencies]
+# Builds the crafted OLE2 containers of the `.xls` DoS regression tests
+# (#1271); already in the tree through calamine 0.39.
+cfb = "0.16"
 criterion = "0.5"
+tar = "0.4"
 
 [[bench]]
 name = "parse"
