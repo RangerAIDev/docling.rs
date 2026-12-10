@@ -56,13 +56,9 @@ Cached During Inference
 
 Multi-Head Attention
 
-𝐶𝐶 ; 𝐪𝐪𝑡𝑡,𝑖𝑖 𝑅𝑅 ]}
+𝑅𝑅 ]}
 
-apply
-
-RoPE
-
-{[𝐤𝐤𝑡𝑡,𝑖𝑖
+𝐶𝐶 ; 𝐪𝐪𝑡𝑡,𝑖𝑖
 
 concatenate
 
@@ -74,6 +70,10 @@ concatenate
 
 ...
 
+apply
+
+RoPE
+
 Latent 𝐜𝐜𝑡𝑡𝑄𝑄
 
 apply
@@ -81,6 +81,8 @@ apply
 RoPE
 
 𝐶𝐶 ; 𝐤𝐤𝑡𝑡𝑅𝑅]}
+
+{[𝐤𝐤𝑡𝑡,𝑖𝑖
 
 concatenate
 

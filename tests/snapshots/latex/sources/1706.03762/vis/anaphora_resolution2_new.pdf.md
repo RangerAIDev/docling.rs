@@ -18,7 +18,7 @@ but its its application application should should be be just just
 
 this
 
-this is is what we are what we are missing missing
+this is is what what we are we are missing missing
 
 ,
 
@@ -26,9 +26,7 @@ this is is what we are what we are missing missing
 
 in
 
-in my my opinion &lt;EOS&gt;
-
-opinion
+in my my opinion opinion
 
 .
 
@@ -37,5 +35,7 @@ opinion
 &lt;EOS&gt;
 
 &lt;pad&gt;
+
+&lt;EOS&gt;
 
 &lt;pad&gt;

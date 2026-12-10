@@ -33,23 +33,15 @@ Acceptance point
 
 Robert Schneider AG Rue du Lac 1268 2501 Biel
 
-Telefon
+Telefon: 059/9876540 Telefon
 
-Telefon: 059/9876540
-
-Mobil
-
-Mobil:079/98765 43
+Mobil:079/98765 43 Mobil
 
 E-Mail: robert@rschneider.ch E-Mail:
 
-Internet:
+Internet:www.rschneider.ch Internet:
 
-Internet:www.rschneider.ch
-
-Date:
-
-Date: 01.07.2020
+Date: 01.07.2020 Date:
 
 Payment part
 
