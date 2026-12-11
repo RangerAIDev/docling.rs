@@ -31,7 +31,19 @@
 //! Underline and sub/superscript have no Markdown form and stay plain text.
 //! Rich table cells (`Table::cell_blocks`) render their block content inline
 //! the way upstream's `RichTableCell` does (a nested `itemize`, a nested
-//! `table`), newlines flattened to spaces.
+//! tabular), newlines flattened to spaces.
+//!
+//! Deliberate deviation, so the document compiles: upstream renders a rich
+//! cell's picture as its `figure` and a nested table as its `table` and
+//! flattens the lines, so the `% image` placeholder comments out the rest of
+//! the row (`\end{figure}`, the `&`s, the row's `\\ \hline`) and a float
+//! inside a `tabular` is LaTeX's "Not in outer par mode" anyway. In a cell a
+//! picture is its placeholder and its caption as text, a table its bare
+//! `tabular` (the caption ahead of it), and a line ending in a comment keeps
+//! its line break ([`flatten_cell`]). Likewise a column holding a cell's
+//! list is a `p{…}` column of an equal share of the line instead of `l`: a
+//! list is a paragraph-mode environment, and in an `l` cell's LR mode LaTeX
+//! stops with "perhaps a missing \item" ([`needs_par_mode`]).
 //!
 //! Deliberate deviation: upstream *raises* on a section header deeper than
 //! `\subsubsection`; a conversion should not fail on an `<h5>`, so those
@@ -58,6 +70,66 @@ const PACKAGES: [&str; 11] = [
     r"\usepackage[normalem]{ulem} % strikethrough",
 ];
 const IMAGE_PLACEHOLDER: &str = "% image";
+
+thread_local! {
+    /// Whether the nodes being rendered are a rich table cell's blocks, where
+    /// floats are not allowed (see the module docs). A thread-local rather
+    /// than a parameter: every node kind can sit in a cell, through lists
+    /// and groups, and only the picture and table renderers ask.
+    static IN_CELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Render `blocks` as a rich cell's content: in cell mode, one line except
+/// where a comment ends one.
+fn render_cell_blocks(blocks: &[Node]) -> String {
+    let outer = IN_CELL.with(|c| c.replace(true));
+    let text = render_nodes(blocks, 1, false).join("\n\n");
+    IN_CELL.with(|c| c.set(outer));
+    flatten_cell(&text)
+}
+
+/// A cell's rendered lines joined by spaces, as upstream flattens them, but
+/// a line holding a comment (an unescaped `%`: the `% image` placeholder,
+/// `% formula-not-decoded`, an annotation) keeps its line break — joined,
+/// the comment would swallow the rest of the row.
+fn flatten_cell(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split('\n') {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push(' ');
+        }
+        out.push_str(line);
+        // Kept on the last line too: the row's `&` / `\\` follow the cell.
+        if has_comment(line) {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Whether a rendered cell holds content an `l` column's LR mode rejects
+/// ("Something's wrong--perhaps a missing \\item"): a list environment,
+/// verbatim, or an explicit paragraph break (a nested table's notes).
+fn needs_par_mode(cell: &str) -> bool {
+    ["itemize", "enumerate", "description", "verbatim"]
+        .iter()
+        .any(|env| cell.contains(&format!("\\begin{{{env}}}")))
+        || cell.contains("\\par}")
+}
+
+/// Whether `line` holds a TeX comment: a `%` not escaped by a backslash.
+fn has_comment(line: &str) -> bool {
+    let mut escaped = false;
+    for ch in line.chars() {
+        match ch {
+            '%' if !escaped => return true,
+            '\\' => escaped = !escaped,
+            _ => escaped = false,
+        }
+    }
+    false
+}
+
 const MISSING_TEXT: &str = "% missing-text";
 /// Spaces per nesting level on a nested list's `\begin`/`\end` lines.
 const INDENT: usize = 2;
@@ -68,20 +140,24 @@ pub fn to_latex(doc: &DoclingDocument) -> String {
     let parts = render_nodes(&doc.nodes, 1, false);
     let mut body = parts.join("\n\n");
 
-    // Hoist the first `\title{…}` (no nested braces — upstream's regex) into
-    // the preamble, drop every such occurrence from the body, collapse the
-    // blank runs that leaves behind.
+    // Hoist the first `\title{…}` into the preamble, drop every such
+    // occurrence from the body, collapse the blank runs that leaves behind.
+    // The group is closed by brace depth, escaped braces skipped
+    // (docling-core#983), so a formatted title (`\title{\textbf{Bold}}`) or
+    // one with `\{` is hoisted too; an unclosed one stays in the body.
     let mut title_cmd: Option<String> = None;
-    if let Some(first) = find_title(&body, 0) {
-        title_cmd = Some(format!("\\title{{{}}}", &body[first.1..first.2]));
-        let mut out = String::with_capacity(body.len());
-        let mut pos = 0;
-        let mut cur = Some(first);
-        while let Some((start, _, end)) = cur {
-            out.push_str(&body[pos..start]);
-            pos = end + 1;
-            cur = find_title(&body, pos);
+    let mut out = String::with_capacity(body.len());
+    let mut pos = 0;
+    let mut search = 0;
+    while let Some((start, content_start, close)) = find_title(&body, search) {
+        if title_cmd.is_none() {
+            title_cmd = Some(format!("\\title{{{}}}", &body[content_start..close]));
         }
+        out.push_str(&body[pos..start]);
+        pos = close + 1;
+        search = pos;
+    }
+    if title_cmd.is_some() {
         out.push_str(&body[pos..]);
         body = collapse_blank_runs(&out).trim().to_string();
     }
@@ -109,24 +185,40 @@ pub fn to_latex(doc: &DoclingDocument) -> String {
     }
 }
 
-/// Upstream's `\\title\s*\{([^{}]*)\}`: returns (match start, content start,
-/// closing-brace index) of the first match at or after `from`.
+/// Upstream's `_post_process_title` scan (docling-core#983): a
+/// `\\title\s*\{` match, closed where the brace depth returns to zero over
+/// `\\.|[{}]` tokens (so `\{` / `\}` do not count). Returns (match start,
+/// content start, closing-brace index) of the first closed one at or after
+/// `from`; an unclosed match is skipped, as upstream leaves it in the body.
 fn find_title(text: &str, from: usize) -> Option<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
     let mut search = from;
     while let Some(rel) = text[search..].find("\\title") {
         let start = search + rel;
         let mut i = start + "\\title".len();
-        let bytes = text.as_bytes();
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if bytes.get(i) == Some(&b'{') {
             let content_start = i + 1;
-            if let Some(rel_end) = text[content_start..].find(['{', '}']) {
-                let end = content_start + rel_end;
-                if bytes[end] == b'}' {
-                    return Some((start, content_start, end));
+            let mut depth = 1usize;
+            let mut j = content_start;
+            while j < bytes.len() {
+                match bytes[j] {
+                    // `\\.` with DOTALL: the escaped character, whatever it
+                    // is (a multi-byte one is never a brace, so skipping
+                    // one byte and resuming on a continuation byte is safe).
+                    b'\\' => j += 1,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((start, content_start, j));
+                        }
+                    }
+                    _ => {}
                 }
+                j += 1;
             }
         }
         search = start + 1;
@@ -186,10 +278,15 @@ fn text_item(s: &str) -> String {
     escape_latex(&unescape_text(s))
 }
 
-/// Upstream escapes only `#` in inline code — and does so with a doubled
-/// backslash (its `r"\\#"`), reproduced verbatim. `raw` is the unescaped text.
+/// Inline code, every LaTeX special escaped — a deliberate divergence:
+/// upstream escapes only `#` (docling-core#950, which fixed the doubled
+/// `\\#`), so `\\texttt{a_b}` is a "Missing $ inserted" error and a `%`,
+/// `&`, `{` or `\\` in the code breaks the document the same way. `\\texttt`
+/// is an ordinary text command, so the body-text escapes print the
+/// characters themselves (T1 has `_` in the typewriter face). `raw` is the
+/// unescaped text.
 fn code_inline(raw: &str) -> String {
-    format!("\\texttt{{{}}}", raw.replace('#', "\\\\#"))
+    format!("\\texttt{{{}}}", escape_latex(raw))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,7 +607,18 @@ fn render_one(node: &Node, list_level: usize, inline: bool, parts: &mut Vec<Stri
                 push(parts, "% formula-not-decoded".to_string());
             }
         }
-        Node::Table(t) => push(parts, render_table(t)),
+        Node::Table(t) => {
+            push(parts, render_table(t));
+            // A note docling holds as an empty item over an inline group
+            // (JATS's table notes, docling#4818) has no text for the float's
+            // footnote pass: docling-core's walk writes its runs after the
+            // table, as paragraphs.
+            if t.footnotes_as_runs {
+                for note in t.footnotes.iter().filter(|n| !n.is_empty()) {
+                    push(parts, inline_md(note));
+                }
+            }
+        }
         // The picture's meta as comments in the figure, docling-core's
         // `LaTeXMetaSerializer` order (docling-core#871): the main
         // classification, then the description — an alt-text description
@@ -557,6 +665,25 @@ fn render_one(node: &Node, list_level: usize, inline: bool, parts: &mut Vec<Stri
         // A group on a non-body content layer (a hidden spreadsheet sheet) is
         // not rendered, like every other non-body item.
         Node::Group { layer: Some(_), .. } => {}
+        // docling-core#940's fallback writes a track as its captions and
+        // cues, joined like a group's parts.
+        Node::TrackItem {
+            caption, children, ..
+        } => {
+            let mut cues = render_nodes(children, list_level, inline);
+            if let Some(c) = caption {
+                cues.insert(
+                    0,
+                    render_nodes(
+                        std::slice::from_ref(&Node::Paragraph { text: c.clone() }),
+                        list_level,
+                        inline,
+                    )
+                    .join(""),
+                );
+            }
+            push(parts, cues.join("\n\n"));
+        }
         Node::Group {
             label, children, ..
         } => {
@@ -576,7 +703,9 @@ fn render_one(node: &Node, list_level: usize, inline: bool, parts: &mut Vec<Stri
         Node::TextDump(text) => push(parts, text_item(text)),
         // Notes-layer comments are omitted; an annotated item renders itself.
         Node::CommentSection { .. } => {}
-        Node::Commented { inner, .. } => render_one(inner, list_level, inline, parts),
+        Node::Commented { inner, .. } | Node::ScriptText { inner, .. } => {
+            render_one(inner, list_level, inline, parts)
+        }
         Node::Located { inner, .. } | Node::Prov { inner, .. } | Node::Track { inner, .. } => {
             render_one(inner, list_level, inline, parts)
         }
@@ -594,6 +723,7 @@ fn render_one(node: &Node, list_level: usize, inline: bool, parts: &mut Vec<Stri
         | Node::PictureChildren(_)
         | Node::PageBreak
         | Node::PageInfo { .. }
+        | Node::ProvContinuation { .. }
         | Node::Anchor { .. } => {}
     }
 }
@@ -626,6 +756,16 @@ fn render_field_region(items: &[FieldItem], parts: &mut Vec<String>) {
 /// A picture's `figure`: the image placeholder, the caption, then its meta
 /// comments.
 fn render_figure(caption: Option<&str>, comments: &[String]) -> String {
+    if IN_CELL.with(std::cell::Cell::get) {
+        // No float in a cell: the placeholder, the caption as text, the
+        // meta comments.
+        let mut lines = vec![IMAGE_PLACEHOLDER.to_string()];
+        if let Some(cap) = caption.filter(|c| !c.is_empty()) {
+            lines.push(text_item(cap));
+        }
+        lines.extend(comments.iter().cloned());
+        return lines.join("\n");
+    }
     let mut lines = vec![
         "\\begin{figure}[h]".to_string(),
         IMAGE_PLACEHOLDER.to_string(),
@@ -683,11 +823,7 @@ pub(crate) fn render_table(t: &Table) -> String {
         {
             Some(blocks) => rich
                 .entry(anchor)
-                .or_insert_with(|| {
-                    render_nodes(blocks, 1, false)
-                        .join("\n\n")
-                        .replace('\n', " ")
-                })
+                .or_insert_with(|| render_cell_blocks(blocks))
                 .clone(),
             None => cell_text(flat),
         }
@@ -725,7 +861,24 @@ pub(crate) fn render_table(t: &Table) -> String {
     }
     let mut tabular = String::new();
     if !grid.is_empty() {
-        let colspec = format!("|{}|", vec!["l"; num_cols].join("|"));
+        // A column whose cell needs paragraph mode (a rich cell's list) is a
+        // `p` column of an equal share of the line; the rest stay `l`.
+        let colspec = format!(
+            "|{}|",
+            (0..num_cols)
+                .map(|c| {
+                    if grid
+                        .iter()
+                        .any(|row| row.get(c).is_some_and(|t| needs_par_mode(t)))
+                    {
+                        format!("p{{\\dimexpr\\linewidth/{num_cols}-2\\tabcolsep\\relax}}")
+                    } else {
+                        "l".to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        );
         let mut lines = vec![
             format!("\\begin{{tabular}}{{{colspec}}}"),
             "\\hline".to_string(),
@@ -742,8 +895,24 @@ pub(crate) fn render_table(t: &Table) -> String {
         .filter(|c| !c.is_empty())
         .map(text_item)
         .unwrap_or_default();
-    if tabular.is_empty() && caption.is_empty() {
+    // docling-core#897's `serialize_footnotes`: each note a small-text
+    // paragraph inside the float, after the tabular and a blank line — a
+    // table with notes alone still gets the environment.
+    let notes = if t.footnotes_as_runs {
+        String::new()
+    } else {
+        footnote_paragraphs(&t.footnotes)
+    };
+    if tabular.is_empty() && caption.is_empty() && notes.is_empty() {
         return String::new();
+    }
+    if IN_CELL.with(std::cell::Cell::get) {
+        // A table nested in a cell: its bare tabular, no float.
+        return [caption, tabular]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     let mut content = vec!["\\begin{table}[h]".to_string()];
     if !caption.is_empty() {
@@ -752,8 +921,23 @@ pub(crate) fn render_table(t: &Table) -> String {
     if !tabular.is_empty() {
         content.push(tabular);
     }
+    if !notes.is_empty() {
+        content.extend([String::new(), notes]);
+    }
     content.push("\\end{table}".to_string());
     content.join("\n")
+}
+
+/// `{\footnotesize <text>\par}` per non-empty note, escaped like body text,
+/// joined by blank lines (docling-core#897's `serialize_footnotes`).
+fn footnote_paragraphs(notes: &[String]) -> String {
+    notes
+        .iter()
+        .map(|n| inline_md(n))
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| format!("{{\\footnotesize {n}\\par}}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn cell_text(s: &str) -> String {
@@ -883,6 +1067,113 @@ fn render_list(items: &[Node], depth: usize) -> String {
 mod tests {
     use super::*;
 
+    /// A rich cell's picture and nested table render without a float, and a
+    /// comment line keeps its break, so the row after it survives — upstream
+    /// flattens `\\begin{figure}[h] % image \\end{figure}` onto the row and
+    /// comments out its `&`s and `\\\\ \\hline`.
+    #[test]
+    fn rich_cells_render_without_floats() {
+        let picture = Node::Picture {
+            caption: Some("Logo".into()),
+            caption_href: None,
+            image: None,
+            classification: None,
+            description: None,
+            caption_parent: Default::default(),
+            caption_location: None,
+        };
+        let inner = Table {
+            rows: vec![vec!["a".into(), "b".into()]],
+            ..Table::default()
+        };
+        let table = Table {
+            rows: vec![
+                vec!["Pic".into(), "Nested".into()],
+                vec!["".into(), "".into()],
+            ],
+            cell_blocks: Some(vec![
+                vec![Vec::new(), Vec::new()],
+                vec![
+                    vec![
+                        Node::Paragraph {
+                            text: "Before".into(),
+                        },
+                        picture.clone(),
+                    ],
+                    vec![Node::Table(inner)],
+                ],
+            ]),
+            ..Table::default()
+        };
+        let tex = render_table(&table);
+        assert!(!tex.contains("figure"), "{tex}");
+        assert_eq!(tex.matches("\\begin{table}").count(), 1, "{tex}");
+        assert!(
+            tex.contains("Before  % image\nLogo & \\begin{tabular}{|l|l|} \\hline a & b \\\\ \\hline \\end{tabular} \\\\ \\hline"),
+            "{tex}"
+        );
+        // Out of a cell the picture is still docling's figure.
+        let body = render_nodes(&[picture], 1, false).join("\n");
+        assert_eq!(
+            body,
+            "\\begin{figure}[h]\n% image\n\\caption{Logo}\n\\end{figure}"
+        );
+        // A comment on a cell's last line keeps its break; `\\%` is no comment.
+        assert_eq!(flatten_cell("a\n% image"), "a % image\n");
+        assert_eq!(flatten_cell("50\\% off\nnext"), "50\\% off next");
+        assert!(has_comment("\\\\% after a line break"));
+    }
+
+    /// A column holding a rich cell's list is a `p` column, so the list has
+    /// the paragraph mode an `l` cell lacks ("perhaps a missing \\item");
+    /// the other columns, and tables without one, stay `l`.
+    #[test]
+    fn list_cells_get_paragraph_columns() {
+        let item = |text: &str, first: bool| Node::ListItem {
+            ordered: false,
+            number: 1,
+            first_in_list: first,
+            text: text.into(),
+            level: 0,
+            marker: None,
+            location: None,
+            split: None,
+            dclx: None,
+            href: None,
+            layer: None,
+        };
+        let table = Table {
+            rows: vec![
+                vec!["Name".into(), "Where".into(), "Note".into()],
+                vec!["Teal".into(), "".into(), "Quack".into()],
+            ],
+            cell_blocks: Some(vec![
+                vec![Vec::new(), Vec::new(), Vec::new()],
+                vec![
+                    Vec::new(),
+                    vec![item("Pond", true), item("Marsh", false)],
+                    Vec::new(),
+                ],
+            ]),
+            ..Table::default()
+        };
+        let tex = render_table(&table);
+        assert!(
+            tex.contains("\\begin{tabular}{|l|p{\\dimexpr\\linewidth/3-2\\tabcolsep\\relax}|l|}"),
+            "{tex}"
+        );
+        assert!(
+            tex.contains("Teal & \\begin{itemize} \\item Pond \\item Marsh \\end{itemize} & Quack"),
+            "{tex}"
+        );
+        let plain = Table {
+            rows: vec![vec!["a".into(), "b".into()]],
+            ..Table::default()
+        };
+        assert!(render_table(&plain).contains("\\begin{tabular}{|l|l|}"));
+        assert!(!needs_par_mode("50\\% \\textbf{off}"));
+    }
+
     #[test]
     fn inline_markers_become_latex_commands() {
         assert_eq!(
@@ -896,14 +1187,69 @@ mod tests {
         assert_eq!(inline_md("x * * y"), "x * * y");
     }
 
+    /// docling-core#897 (`test_floating_footnotes_preserve_order_and_sources`,
+    /// `test_table_with_only_footnotes`,
+    /// `test_latex_footnotes_escape_text_outside_verbatim`): a table's notes
+    /// are small-text paragraphs inside its float, after the tabular and a
+    /// blank line; notes alone still get the environment; the text is
+    /// escaped like body text. Notes docling holds as runs (JATS) stay after
+    /// the table.
+    #[test]
+    fn table_footnotes_stay_in_the_float() {
+        let table = |rows: Vec<Vec<String>>, notes: &[&str], runs: bool| Table {
+            rows,
+            footnotes: notes.iter().map(|n| n.to_string()).collect(),
+            footnotes_as_runs: runs,
+            ..Default::default()
+        };
+        let cells = || vec![vec!["a".to_string(), "b".to_string()]];
+        assert_eq!(
+            render_table(&table(cells(), &["First note", "Second note"], false)),
+            "\\begin{table}[h]\n\\begin{tabular}{|l|l|}\n\\hline\na & b \\\\ \\hline\n\\end{tabular}\n\n\
+             {\\footnotesize First note\\par}\n\n{\\footnotesize Second note\\par}\n\\end{table}"
+        );
+        assert_eq!(
+            render_table(&table(Vec::new(), &["Only note"], false)),
+            "\\begin{table}[h]\n\n{\\footnotesize Only note\\par}\n\\end{table}"
+        );
+        assert!(
+            render_table(&table(cells(), &["Cost $5 & 10%\\_discount #1 {x}"], false))
+                .contains("{\\footnotesize Cost \\$5 \\& 10\\%\\_discount \\#1 \\{x\\}\\par}")
+        );
+        let jats = table(cells(), &["a note"], true);
+        assert!(!render_table(&jats).contains("footnotesize"));
+        let mut doc = DoclingDocument::new("t");
+        doc.push(Node::Table(jats));
+        assert!(
+            to_latex(&doc).contains("\\end{table}\n\na note"),
+            "{}",
+            to_latex(&doc)
+        );
+    }
+
     #[test]
     fn inline_code_and_formulas() {
-        // Only `#` is escaped in code, with upstream's doubled backslash.
-        assert_eq!(inline_md("Run `a_b #1`"), "Run \\texttt{a_b \\\\#1}");
+        // `#` with one backslash (docling-core#950:
+        // `test_latex_inline_code_escapes_hash_with_a_single_backslash`),
+        // and, unlike upstream, every other special too ([`code_inline`]).
+        assert_eq!(inline_md("Run `a_b #1`"), "Run \\texttt{a\\_b \\#1}");
+        assert_eq!(
+            inline_md("`50% & {x} ~a^b \\n`"),
+            "\\texttt{50\\% \\& \\{x\\} \\textasciitilde{}a\\textasciicircum{}b \\textbackslash{}n}"
+        );
+        assert_eq!(
+            inline_md("Use `C# and F#` here."),
+            "Use \\texttt{C\\# and F\\#} here."
+        );
+        // `test_latex_inline_code_without_hash_is_unchanged`.
+        assert_eq!(
+            inline_md("`git checkout -b feature`"),
+            "\\texttt{git checkout -b feature}"
+        );
         // Formatting around a code span is dropped (a `CodeItem` upstream).
         assert_eq!(
             inline_md("Some *`formatted\\_code`*"),
-            "Some \\texttt{formatted_code}"
+            "Some \\texttt{formatted\\_code}"
         );
         assert_eq!(
             inline_md("area $A= \\pi r^{2}$ ."),
@@ -995,18 +1341,55 @@ mod tests {
         assert!(!tex.ends_with('\n'));
     }
 
+    /// docling-core#983's `test_latex_title_with_braces`: a title with
+    /// formatting or escaped braces is hoisted into the preamble, once.
     #[test]
-    fn title_with_braces_stays_in_the_body() {
-        // Upstream's hoisting regex refuses nested braces: an escaped `{`
-        // in the title keeps the `\title` inline and adds no `\maketitle`.
+    fn title_with_braces_is_hoisted() {
+        for (text, expected) in [
+            ("Plain", r"\title{Plain}"),
+            ("**Bold**", r"\title{\textbf{Bold}}"),
+            ("**Bold** title", r"\title{\textbf{Bold} title}"),
+            ("Set {a}", r"\title{Set \{a\}}"),
+            ("Unmatched {", r"\title{Unmatched \{}"),
+        ] {
+            let mut doc = DoclingDocument::new("t");
+            doc.push(Node::Heading {
+                level: 1,
+                text: text.into(),
+            });
+            doc.push(Node::Paragraph {
+                text: "Body remains.".into(),
+            });
+            let tex = to_latex(&doc);
+            let at = tex
+                .find(expected)
+                .unwrap_or_else(|| panic!("{text}: {tex}"));
+            assert!(at < tex.find(r"\begin{document}").unwrap(), "{tex}");
+            assert_eq!(tex.matches(r"\maketitle").count(), 1, "{tex}");
+            assert!(tex.find(r"\maketitle").unwrap() < tex.find("Body remains.").unwrap());
+        }
+    }
+
+    /// `test_latex_keeps_first_title_when_later_title_is_formatted`.
+    #[test]
+    fn first_title_wins_when_a_later_one_is_formatted() {
         let mut doc = DoclingDocument::new("t");
-        doc.push(Node::Heading {
-            level: 1,
-            text: "a {b}".into(),
-        });
+        for (title, body) in [
+            ("**First**", "Between titles."),
+            ("*Second*", "After titles."),
+        ] {
+            doc.push(Node::Heading {
+                level: 1,
+                text: title.into(),
+            });
+            doc.push(Node::Paragraph { text: body.into() });
+        }
         let tex = to_latex(&doc);
-        assert!(tex.contains("\\begin{document}\n\n\\title{a \\{b\\}}\n\n\\end{document}"));
-        assert!(!tex.contains("\\maketitle"));
+        assert_eq!(tex.matches(r"\title{").count(), 1, "{tex}");
+        assert!(tex.contains(r"\title{\textbf{First}}"), "{tex}");
+        assert!(!tex.contains("Second"), "{tex}");
+        assert_eq!(tex.matches(r"\maketitle").count(), 1);
+        assert!(tex.contains("Between titles.") && tex.contains("After titles."));
     }
 
     #[test]
@@ -1019,6 +1402,7 @@ mod tests {
             level,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,

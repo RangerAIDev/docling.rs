@@ -65,6 +65,8 @@ impl DeclarativeBackend for LatexBackend {
                 .map(Path::to_path_buf),
             custom_macros: Vec::new(),
             custom_macro_num_args: HashMap::new(),
+            budget: MacroBudget::from_env(),
+            fragment_depth: std::cell::Cell::new(0),
             masked_macro_spans: Vec::new(),
             suppress_image_path_caption: false,
             input_stack: HashSet::new(),
@@ -77,10 +79,9 @@ impl DeclarativeBackend for LatexBackend {
         conv.run(&text);
         let mut doc = DoclingDocument::new(&source.name);
         let (nodes, mut tree) = conv.doc.finish();
-        // The tree is docling's own, so DocLang serializes it as docling-core
-        // does (#884); the flat nodes lose footnote labels, inline formulas
-        // in captions and cells, and raw text.
-        tree.doclang = true;
+        // The walker keeps each run's own whitespace (docling's LaTeX
+        // backend always did): the runs are schema 1.11.0's (#997).
+        tree.inline_whitespace = true;
         doc.nodes = nodes;
         doc.tree = Some(tree);
         Ok(doc)
@@ -169,7 +170,6 @@ const MACROS_STRUCTURAL: &[&str] = &[
     "textrm",
     "textnormal",
     "mbox",
-    "href",
     "newline",
     "hfill",
     "break",
@@ -553,9 +553,164 @@ impl Cx {
 #[derive(Default)]
 struct Builder {
     tree: ItemTree,
+    /// `_list_item_lines` (docling#4518, #1182): the open line of a list
+    /// item — the `inline` group a formula starting the item opened, which
+    /// takes the text that follows until a blank line or other content.
+    item_lines: HashMap<usize, usize>,
 }
 
+/// `_ITEM_TEXT_LABELS`: body text that can become a list item's text or go
+/// on its line.
+const ITEM_TEXT_LABELS: [&str; 3] = ["text", "paragraph", "list_item"];
+
 impl Builder {
+    /// `parent` when it is a list item.
+    fn list_item(&self, parent: Option<usize>) -> Option<usize> {
+        parent.filter(|&p| self.label(p) == Some("list_item"))
+    }
+
+    /// `doc.add_list_item(text="", enumerated=…)`.
+    fn add_list_item(&mut self, parent: Option<usize>, enumerated: bool) -> usize {
+        let id = self.add_text(parent, "list_item", "");
+        self.set_enumerated(id, enumerated);
+        id
+    }
+
+    fn set_enumerated(&mut self, id: usize, enumerated: bool) {
+        if let TreeKind::Text {
+            list: Some(meta), ..
+        } = &mut self.tree.items[id].kind
+        {
+            meta.enumerated = enumerated;
+        }
+    }
+
+    /// `_is_empty_list_item`: no text, no children but footnotes.
+    fn is_empty_list_item(&self, item: usize) -> bool {
+        matches!(&self.tree.items[item].kind, TreeKind::Text { text, .. } if text.is_empty())
+            && self.tree.items[item]
+                .children
+                .iter()
+                .all(|&c| self.label(c) == Some("footnote"))
+    }
+
+    /// `_open_item_line`: the item's line while content can still go on it —
+    /// its last child but footnotes; anything else added after it ends it.
+    fn open_item_line(&mut self, item: usize) -> Option<usize> {
+        let line = *self.item_lines.get(&item)?;
+        let last = self.tree.items[item]
+            .children
+            .iter()
+            .rev()
+            .find(|&&c| self.label(c) != Some("footnote"))
+            .copied();
+        if last == Some(line) {
+            return Some(line);
+        }
+        self.item_lines.remove(&item);
+        None
+    }
+
+    /// `_start_item_line`: open the empty item's line, ahead of the
+    /// footnotes attached to it (the Markdown export puts only a first
+    /// inline group on the item's line).
+    fn start_item_line(&mut self, item: usize) -> usize {
+        let line = self.add_group(Some(item), "group", "inline");
+        let children = &mut self.tree.items[item].children;
+        if let Some(pos) = children.iter().position(|&c| c == line) {
+            children.remove(pos);
+            children.insert(0, line);
+        }
+        self.item_lines.insert(item, line);
+        line
+    }
+
+    fn end_item_line(&mut self, parent: Option<usize>) {
+        if let Some(p) = parent {
+            self.item_lines.remove(&p);
+        }
+    }
+
+    /// `_add_text`: `text` under `parent`, or — under a list item — the
+    /// item's own text while it is empty, on its open line, or a child;
+    /// split at blank lines, which would end the list in Markdown.
+    fn add_body_text(&mut self, parent: Option<usize>, label: &str, text: &str) {
+        let Some(item) = self
+            .list_item(parent)
+            .filter(|_| ITEM_TEXT_LABELS.contains(&label))
+        else {
+            self.add_text(parent, label, text.trim());
+            return;
+        };
+        let blank_lines = cached_regex!(r"\n\s*\n");
+        for (i, paragraph) in blank_lines.split(text.trim_end()).enumerate() {
+            if i > 0 {
+                self.item_lines.remove(&item);
+            }
+            if let Some(line) = self.open_item_line(item) {
+                // The runs of an inline group join without a separator, so
+                // text that continues the line keeps one leading space.
+                let stripped = paragraph.trim();
+                if !stripped.is_empty() {
+                    let text = if paragraph.starts_with(char::is_whitespace) {
+                        format!(" {stripped}")
+                    } else {
+                        stripped.to_string()
+                    };
+                    self.add_text(Some(line), label, &text);
+                }
+                continue;
+            }
+            let paragraph = paragraph.trim();
+            if paragraph.is_empty() {
+                continue;
+            }
+            if self.is_empty_list_item(item) {
+                if let TreeKind::Text { text, .. } = &mut self.tree.items[item].kind {
+                    *text = paragraph.to_string();
+                }
+            } else {
+                self.add_text(Some(item), label, paragraph);
+            }
+        }
+    }
+
+    /// `_open_inline_group`: the group for a paragraph with inline math —
+    /// in a list item its open line, or a new one if the item is empty;
+    /// elsewhere in a new empty text item. The flag: it continues a line.
+    fn open_inline_group(&mut self, parent: Option<usize>, label: &str) -> (usize, bool) {
+        if let Some(item) = self
+            .list_item(parent)
+            .filter(|_| ITEM_TEXT_LABELS.contains(&label))
+        {
+            if let Some(line) = self.open_item_line(item) {
+                return (line, true);
+            }
+            if self.is_empty_list_item(item) {
+                return (self.start_item_line(item), false);
+            }
+        }
+        let paragraph = self.add_text(parent, label, "");
+        (self.add_group(Some(paragraph), "group", "inline"), false)
+    }
+
+    /// `_add_formula`: a display formula; one starting a list item opens
+    /// the item's line, which takes the text that follows.
+    fn add_formula(&mut self, parent: Option<usize>, text: &str) {
+        let mut parent = parent;
+        if let Some(item) = self.list_item(parent) {
+            let line = match self.open_item_line(item) {
+                Some(line) => Some(line),
+                None if self.is_empty_list_item(item) => Some(self.start_item_line(item)),
+                None => None,
+            };
+            if line.is_some() {
+                parent = line;
+            }
+        }
+        self.add_text(parent, "formula", text);
+    }
+
     fn add_text(&mut self, parent: Option<usize>, label: &str, text: &str) -> usize {
         let list = (label == "list_item").then(ListMeta::default);
         self.tree.add(
@@ -636,6 +791,7 @@ impl Builder {
             parent,
             None,
             TreeKind::Table {
+                footnotes: Vec::new(),
                 table,
                 rich_cells: Vec::new(),
                 captions: Vec::new(),
@@ -766,6 +922,12 @@ impl Flat<'_> {
     /// items one level deeper, spliced into the enclosing list's run.
     fn nodes(&self, id: usize, first_in_list: bool, list_level: u8) -> Vec<Node> {
         let item = &self.tree.items[id];
+        if item.kind_label() == Some("list_item")
+            && item.layer != Some(ContentLayer::Furniture)
+            && !self.claimed.contains(&id)
+        {
+            return self.list_item_nodes(id, first_in_list, list_level.saturating_sub(1));
+        }
         if let TreeKind::Group { label, .. } = &item.kind {
             if label == "list" && list_level > 0 {
                 return item
@@ -778,6 +940,77 @@ impl Flat<'_> {
         self.node(id, first_in_list, list_level.saturating_sub(1))
             .into_iter()
             .collect()
+    }
+
+    /// A list item as docling-core's list serializer prints it (docling#4518,
+    /// #1182): the item's line — its text, or the inline group a formula
+    /// starting it opened — numbered by its position among its group's items
+    /// when the list is enumerated; then its children: a text is a block of
+    /// the item (`Node::ListText` with `item_child`, which docling-core 2.109
+    /// writes after a blank line at the item's content column), a nested
+    /// list one level deeper, anything else after the list.
+    fn list_item_nodes(&self, id: usize, first_in_list: bool, level: u8) -> Vec<Node> {
+        let item = &self.tree.items[id];
+        let TreeKind::Text { text, list, .. } = &item.kind else {
+            return Vec::new();
+        };
+        let ordered = list.as_ref().is_some_and(|m| m.enumerated);
+        let number = item.parent.map_or(1, |p| {
+            self.tree.items[p]
+                .children
+                .iter()
+                .take_while(|&&c| c != id)
+                .filter(|&&c| self.tree.items[c].kind_label() == Some("list_item"))
+                .count() as u64
+                + 1
+        });
+        let is_inline = |c: usize| matches!(&self.tree.items[c].kind, TreeKind::Group { label, .. } if label == "inline");
+        let line = item
+            .children
+            .first()
+            .copied()
+            .filter(|&c| text.is_empty() && is_inline(c));
+        let md = match line {
+            Some(group) => self.render_inline(group).0,
+            None => escape_text(text),
+        };
+        let mut out = vec![Node::ListItem {
+            ordered,
+            number,
+            first_in_list,
+            text: md,
+            level,
+            marker: None,
+            location: None,
+            split: None,
+            dclx: None,
+            href: None,
+            layer: None,
+        }];
+        for &c in &item.children {
+            if Some(c) == line || self.claimed.contains(&c) {
+                continue;
+            }
+            let child = &self.tree.items[c];
+            match &child.kind {
+                TreeKind::Group { label, .. } if label == "list" => {
+                    out.extend(self.nodes(c, false, level + 1));
+                }
+                TreeKind::Text { .. } | TreeKind::Group { .. } => {
+                    let text = self.item_md(c);
+                    if !text.is_empty() {
+                        out.push(Node::ListText {
+                            level,
+                            text,
+                            glue: false,
+                            item_child: true,
+                        });
+                    }
+                }
+                _ => out.extend(self.node(c, false, level)),
+            }
+        }
+        out
     }
 
     /// One item's node; `level` is a list item's nesting depth.
@@ -855,6 +1088,7 @@ impl Flat<'_> {
                         level,
                         marker: None,
                         location: None,
+                        split: None,
                         dclx: None,
                         href: None,
                         layer: None,
@@ -879,6 +1113,7 @@ impl Flat<'_> {
                 table,
                 rich_cells,
                 captions,
+                ..
             } => {
                 let mut flat = table.clone();
                 if let Some(cells) = &mut flat.cells {
@@ -951,7 +1186,10 @@ impl Flat<'_> {
                 });
             }
         }
-        (parts.join(" "), runs)
+        // The runs carry their own boundary whitespace (they always did in
+        // the walker); docling-core 2.106 concatenates them (#997):
+        // `states $h_t$,`, not `states  $h_t$ ,`.
+        (parts.concat(), runs)
     }
 
     /// An item's own Markdown text (an inline group's, or its escaped text).
@@ -962,6 +1200,7 @@ impl Flat<'_> {
         match &self.tree.items[id].kind {
             TreeKind::Text { label, text, .. } if label == "formula" => format!("$${text}$$"),
             TreeKind::Text { text, .. } => escape_text(text),
+            TreeKind::Group { label, .. } if label == "inline" => self.render_inline(id).0,
             TreeKind::Group { .. } => self.group_md(id),
             _ => String::new(),
         }
@@ -1084,6 +1323,85 @@ fn collapse_layout_whitespace(text: &str) -> String {
     out
 }
 
+/// How deep custom-macro fragments may nest before the rest is kept as
+/// written ([`Converter::parse_latex_fragment_to_text`]).
+const MAX_FRAGMENT_DEPTH: usize = 64;
+
+/// docling#5610's `MacroExpansionBudget`: each expansion of a `\def` /
+/// `\newcommand` macro spends one expansion and the length of its result
+/// (in characters); past either limit — `DOCLING_RS_LATEX_MAX_MACRO_EXPANSIONS`
+/// (docling's `max_macro_expansions`, 50 000) or
+/// `DOCLING_RS_LATEX_MAX_MACRO_EXPANSION_CHARS` (`max_macro_expansion_chars`,
+/// 2 000 000) — no more macros expand in the document, with one warning, and
+/// the remaining ones stay as written.
+struct MacroBudget {
+    max_expansions: usize,
+    max_chars: usize,
+    expansions: std::cell::Cell<usize>,
+    chars: std::cell::Cell<usize>,
+    exceeded: std::cell::Cell<bool>,
+}
+
+impl MacroBudget {
+    const DEFAULT_MAX_EXPANSIONS: usize = 50_000;
+    const DEFAULT_MAX_CHARS: usize = 2_000_000;
+
+    fn from_env() -> Self {
+        Self::new(
+            docling_core::env::parse("DOCLING_RS_LATEX_MAX_MACRO_EXPANSIONS")
+                .unwrap_or(Self::DEFAULT_MAX_EXPANSIONS),
+            docling_core::env::parse("DOCLING_RS_LATEX_MAX_MACRO_EXPANSION_CHARS")
+                .unwrap_or(Self::DEFAULT_MAX_CHARS),
+        )
+    }
+
+    fn new(max_expansions: usize, max_chars: usize) -> Self {
+        Self {
+            max_expansions,
+            max_chars,
+            expansions: Default::default(),
+            chars: Default::default(),
+            exceeded: Default::default(),
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exceeded.get()
+    }
+
+    fn remaining_chars(&self) -> usize {
+        self.max_chars.saturating_sub(self.chars.get())
+    }
+
+    /// Stop all further expansion, with one warning for the document.
+    fn exceed(&self) {
+        if self.exceeded.replace(true) {
+            return;
+        }
+        eprintln!(
+            "warning: LaTeX macro expansion limit reached (max_macro_expansions={}, \
+             max_macro_expansion_chars={}); the remaining macros are kept unexpanded",
+            self.max_expansions, self.max_chars
+        );
+    }
+
+    /// Record one expansion of `chars` characters, if the budget allows it.
+    fn spend(&self, chars: usize) -> bool {
+        if self.is_exhausted() {
+            return false;
+        }
+        if self.expansions.get() + 1 > self.max_expansions
+            || self.chars.get().saturating_add(chars) > self.max_chars
+        {
+            self.exceed();
+            return false;
+        }
+        self.expansions.set(self.expansions.get() + 1);
+        self.chars.set(self.chars.get() + chars);
+        true
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The converter (`LatexDocumentBackend` + mixins)
 
@@ -1093,6 +1411,11 @@ struct Converter {
     /// dict order), name → body.
     custom_macros: Vec<(String, String)>,
     custom_macro_num_args: HashMap<String, usize>,
+    /// The document's macro-expansion budget (docling#5610).
+    budget: MacroBudget,
+    /// How deep [`Converter::parse_latex_fragment_to_text`] is nested: a
+    /// macro whose expansion invokes itself re-enters it once per level.
+    fragment_depth: std::cell::Cell<usize>,
     /// The masked definitions, as char ranges of the source.
     masked_macro_spans: Vec<(usize, usize)>,
     /// Inside a `figure`: `\includegraphics` adds no `Image: <path>` caption.
@@ -1506,25 +1829,31 @@ impl Converter {
                     Part::Formula(_) => "",
                 })
                 .collect();
-            let combined = combined.trim();
-            if !combined.is_empty() {
+            if !combined.trim().is_empty() {
                 match cx.heading {
                     Some(level) => {
-                        self.doc.add_heading(cx.parent, combined, level);
+                        self.doc.add_heading(cx.parent, combined.trim(), level);
                     }
                     None => {
                         self.doc
-                            .add_text(cx.parent, cx.label.unwrap_or("text"), combined);
+                            .add_body_text(cx.parent, cx.label.unwrap_or("text"), &combined);
                     }
                 }
             }
             return;
         }
-        let paragraph = match cx.heading {
-            Some(level) => self.doc.add_heading(cx.parent, "", level),
-            None => self.doc.add_text(cx.parent, cx.label.unwrap_or("text"), ""),
+        let (group, continues_line) = match cx.heading {
+            Some(level) => {
+                let paragraph = self.doc.add_heading(cx.parent, "", level);
+                (
+                    self.doc.add_group(Some(paragraph), "group", "inline"),
+                    false,
+                )
+            }
+            None => self
+                .doc
+                .open_inline_group(cx.parent, cx.label.unwrap_or("text")),
         };
-        let group = self.doc.add_group(Some(paragraph), "group", "inline");
         let mut merged: Vec<Part> = Vec::new();
         for part in parts {
             match (part, merged.last_mut()) {
@@ -1532,7 +1861,9 @@ impl Converter {
                 (part, _) => merged.push(part),
             }
         }
-        if let Some(Part::Text(t)) = merged.first_mut() {
+        // Text that continues a list item's line keeps its leading
+        // whitespace: the runs of an inline group join without a separator.
+        if let Some(Part::Text(t)) = merged.first_mut().filter(|_| !continues_line) {
             *t = t.trim_start().to_string();
         }
         if let Some(Part::Text(t)) = merged.last_mut() {
@@ -1561,11 +1892,12 @@ impl Converter {
             let parts: Vec<&str> = text.split("\n\n").collect();
             buf.push(Part::Text(parts[0].to_string()));
             self.flush(buf, cx);
+            self.doc.end_item_line(cx.parent);
             for part in &parts[1..parts.len() - 1] {
                 let stripped = part.trim();
                 if !stripped.is_empty() {
                     self.doc
-                        .add_text(cx.parent, cx.label.unwrap_or("paragraph"), stripped);
+                        .add_body_text(cx.parent, cx.label.unwrap_or("paragraph"), stripped);
                 }
             }
             buf.push(Part::Text(parts[parts.len() - 1].to_string()));
@@ -1682,7 +2014,7 @@ impl Converter {
         if is_display {
             self.flush(buf, cx);
             let math = self.clean_math(verbatim, "display");
-            self.doc.add_text(cx.parent, "formula", &math);
+            self.doc.add_formula(cx.parent, &math);
         } else {
             let math = self.clean_math(verbatim, "inline");
             if !math.is_empty() {
@@ -1748,10 +2080,16 @@ impl Converter {
             if !arg.is_empty() {
                 buf.push(Part::Text(format!("[{arg}]")));
             }
-        } else if name == "url" {
-            let url = self.extract_macro_arg(node);
-            if !url.is_empty() {
-                buf.push(Part::Text(url));
+        } else if name == "url" || name == "href" {
+            // docling#4600: an `\href` stays inline as `[text](url)`, in the
+            // paragraph, heading or list item it sits in.
+            let link = if name == "href" {
+                self.href_link_text(node)
+            } else {
+                self.extract_macro_arg(node)
+            };
+            if !link.is_empty() {
+                buf.push(Part::Text(link));
             }
         } else if MACROS_COLOR.contains(&name) {
         } else if MACROS_TEXT_STYLE.contains(&name) {
@@ -1878,30 +2216,6 @@ impl Converter {
             }
         } else if MACROS_ESCAPED.contains(&name) {
             self.doc.add_text(cx.parent, text_label, name);
-        } else if name == "href" {
-            let Some(args) = node.args().filter(|a| a.len() >= 2) else {
-                return;
-            };
-            let arg_text = |arg: &Option<N>| -> String {
-                match arg {
-                    Some(n) => match n.group_list() {
-                        Some(list) => self.nodes_to_text(list),
-                        None => n.verbatim().trim_matches(|c| "{} ".contains(c)).to_string(),
-                    },
-                    None => String::new(),
-                }
-            };
-            let url = arg_text(&args[0]);
-            let display = arg_text(&args[1]);
-            let link = match (url.is_empty(), display.is_empty()) {
-                (false, false) => docling_core::hyperlink::markdown_link(&display, &url),
-                (false, true) => url,
-                (true, false) => display,
-                (true, true) => String::new(),
-            };
-            if !link.is_empty() {
-                self.doc.add_text(cx.parent, "reference", &link);
-            }
         } else if MACROS_SPACING.contains(&name) {
             if name == "newline" {
                 self.doc.add_text(cx.parent, text_label, "\n");
@@ -1939,27 +2253,51 @@ impl Converter {
     /// `\input` / `\include`: the file parsed in place, relative to the
     /// source file, `.tex` implied, kept inside the source's directory.
     fn process_input(&mut self, filepath: &str, cx: Cx) {
-        let Some(base_dir) = self.base_dir.clone() else {
+        let Some((resolved, nodes)) = self.read_input(filepath) else {
             return;
         };
+        self.input_stack.insert(resolved.clone());
+        self.process_nodes(&nodes, cx);
+        self.input_stack.remove(&resolved);
+    }
+
+    /// `_read_input`: an `\input` file's resolved path and nodes — `None`
+    /// outside the base directory, in a cycle, past the depth cap, or
+    /// unreadable.
+    fn read_input(&self, filepath: &str) -> Option<(PathBuf, Vec<N>)> {
+        let base_dir = self.base_dir.clone()?;
         let mut input_path = base_dir.join(filepath);
         if input_path.extension().is_none() {
             input_path.set_extension("tex");
         }
-        let Some(resolved) = within(&base_dir, &input_path) else {
-            return;
-        };
+        let resolved = within(&base_dir, &input_path)?;
         if self.input_stack.contains(&resolved) || self.input_stack.len() >= MAX_INPUT_DEPTH {
-            return;
+            return None;
         }
-        let Ok(bytes) = std::fs::read(&input_path) else {
-            return;
-        };
-        let content = decode_latex(&bytes);
-        self.input_stack.insert(resolved.clone());
-        let nodes = parse(&content);
-        self.process_nodes(&nodes, cx);
-        self.input_stack.remove(&resolved);
+        let bytes = std::fs::read(&input_path).ok()?;
+        Some((resolved, parse(&decode_latex(&bytes))))
+    }
+
+    /// `_splice_list_inputs` (docling#5413): each `\input` of a list body
+    /// replaced by its file's nodes — plain text inclusion, so an `\item`
+    /// in the file starts a new item of the enclosing list.
+    fn splice_list_inputs(&mut self, nodes: &[N]) -> Vec<N> {
+        let mut spliced = Vec::new();
+        for n in nodes {
+            if !matches!(n.macro_name(), Some("input" | "include")) {
+                spliced.push(n.clone());
+                continue;
+            }
+            let filepath = self.extract_macro_arg(n);
+            let Some((resolved, sub)) = self.read_input(&filepath) else {
+                continue;
+            };
+            self.input_stack.insert(resolved.clone());
+            let inner = self.splice_list_inputs(&sub);
+            self.input_stack.remove(&resolved);
+            spliced.extend(inner);
+        }
+        spliced
     }
 
     /// `\includegraphics`: a raster file becomes the picture's PNG payload
@@ -2041,7 +2379,7 @@ impl Converter {
             }
             _ if ENV_MATH.contains(&unstarred.as_str()) || name == "math" => {
                 let math = self.clean_math(node.verbatim(), name);
-                self.doc.add_text(cx.parent, "formula", &math);
+                self.doc.add_formula(cx.parent, &math);
             }
             "subequations" => self.process_nodes(nodelist, body),
             _ if ENV_THEOREM.contains(&unstarred.as_str()) => {
@@ -2059,7 +2397,9 @@ impl Converter {
                 }
             }
             _ if ENV_QUOTE.contains(&name) => self.process_nodes(nodelist, body),
-            _ if ENV_LIST.contains(&name) => self.process_list(nodelist, cx.parent),
+            _ if ENV_LIST.contains(&name) => {
+                self.process_list(nodelist, cx.parent, name == "enumerate")
+            }
             "tabular" | "tabular*" | "tabularx" | "longtable" => {
                 if let Some(parsed) = self.parse_table(node) {
                     let table = self.doc.add_table(cx.parent, parsed.table);
@@ -2131,29 +2471,58 @@ impl Converter {
             Some((node.verbatim().to_string(), "Tikz".to_string()));
     }
 
-    fn process_list(&mut self, nodelist: &[N], parent: Option<usize>) {
+    /// `_process_list` (docling#4518, #1182): every `\item` adds exactly one
+    /// list item — docling-core numbers an item by its position among its
+    /// group's children — even an empty one, `enumerated` in an `enumerate`;
+    /// the item's content goes inside it ([`Self::process_list_item`]).
+    /// Before the first `\item`, whitespace, comments and macros such as
+    /// `\setlength` add nothing and stray text is an item. `\input` files
+    /// are spliced into the body first (docling#5413).
+    fn process_list(&mut self, nodelist: &[N], parent: Option<usize>, enumerated: bool) {
         let group = self.doc.add_group(parent, "list", "list");
+        let mut leading: Vec<N> = Vec::new();
         let mut items: Vec<Vec<N>> = Vec::new();
-        let mut current: Vec<N> = Vec::new();
-        for n in nodelist {
+        for n in self.splice_list_inputs(nodelist) {
             if n.macro_name() == Some("item") {
-                if !current.is_empty() {
-                    items.push(std::mem::take(&mut current));
-                }
                 // The `\item` node itself stays when it has an argument list.
-                if n.has_args() {
-                    current.push(n.clone());
-                }
+                items.push(if n.has_args() { vec![n] } else { Vec::new() });
+            } else if let Some(item) = items.last_mut() {
+                item.push(n);
             } else {
-                current.push(n.clone());
+                leading.push(n);
             }
         }
-        if !current.is_empty() {
-            items.push(current);
+        self.process_nodes(&leading, Cx::new(Some(group), Some("list_item")));
+        let strays: Vec<usize> = self.doc.tree.items[group].children.clone();
+        for stray in strays {
+            if self.doc.label(stray) == Some("list_item") {
+                self.doc.set_enumerated(stray, enumerated);
+            }
         }
         for item in items {
-            self.process_nodes(&item, Cx::new(Some(group), Some("list_item")));
+            self.process_list_item(item, group, enumerated);
         }
+    }
+
+    /// `_process_list_item`: one `\item` as one list item, its content
+    /// inside it — the first paragraph its text, later paragraphs, display
+    /// math, quotes and nested lists its children. A `\newline` before any
+    /// content has nothing to break and is dropped.
+    fn process_list_item(&mut self, item_nodes: Vec<N>, group: usize, enumerated: bool) {
+        let mut nodes = Vec::new();
+        let mut content_seen = false;
+        for n in item_nodes {
+            if !content_seen {
+                if n.macro_name() == Some("newline") {
+                    continue;
+                }
+                let blank = matches!(&n.kind, K::Chars(t) if t.trim().is_empty());
+                content_seen = !(n.macro_name() == Some("item") || blank);
+            }
+            nodes.push(n);
+        }
+        let item = self.doc.add_list_item(Some(group), enumerated);
+        self.process_nodes(&nodes, Cx::new(Some(item), None));
     }
 
     /// `_process_bibliography`: one `[key] text` list item per `\bibitem`.
@@ -2224,16 +2593,23 @@ impl Converter {
 
     /// `_expand_macros`: argument-less custom macros replaced by their
     /// bodies (`\\name(?![a-zA-Z])`, in registration order), repeated until
-    /// nothing changes (ten rounds at most) so chains resolve.
+    /// nothing changes (ten rounds at most) so chains resolve. Every
+    /// replacement spends the document's [`MacroBudget`]; past it the
+    /// remaining calls stay as written (docling#5610 — `\def\a{\a\a…}`
+    /// used to grow to 10¹⁰ copies in ten rounds).
     fn expand_macros(&self, latex: &str) -> String {
         let mut s = latex.to_string();
         for _ in 0..10 {
+            if self.budget.is_exhausted() {
+                break;
+            }
             let previous = s.clone();
             for (name, def) in &self.custom_macros {
                 if self.num_args(name) > 0 || !s.contains(&format!("\\{name}")) {
                     continue;
                 }
-                s = replace_macro_calls(&s, name, def);
+                let def_chars = def.chars().count();
+                s = replace_macro_calls(&s, name, def, || self.budget.spend(def_chars));
             }
             if s == previous {
                 break;
@@ -2242,19 +2618,19 @@ impl Converter {
         s
     }
 
+    /// `_expand_custom_macro_invocation`: a custom macro's expansion and the
+    /// argument groups it consumes. Past the [`MacroBudget`] the macro is
+    /// returned as written and its arguments stay in the following nodes.
     fn expand_custom_macro_invocation(&self, node: &N, following: &[N]) -> (String, usize) {
         let Some(name) = node.macro_name() else {
             return (String::new(), 0);
         };
         let def = self.custom_macro(name).unwrap_or("").to_string();
         let expected = self.num_args(name);
-        if expected == 0 {
-            return (def, 0);
-        }
         let mut values: Vec<String> = Vec::new();
         let mut consumed = 0;
         for next in following {
-            if values.len() >= expected {
+            if expected == 0 || values.len() >= expected {
                 break;
             }
             match &next.kind {
@@ -2266,18 +2642,49 @@ impl Converter {
                 _ => break,
             }
         }
-        if values.len() < expected {
+        if expected == 0 || values.len() < expected {
+            if !self.budget.spend(def.chars().count()) {
+                return (node.verbatim().to_string(), 0);
+            }
             return (def, 0);
         }
+        // `_render_custom_macro_expansion`: each substitution's length is
+        // computed before the string is built, so `#1#1#1…` over a long
+        // argument cannot allocate past the budget.
+        let max_length = self.budget.remaining_chars();
         let mut expansion = def;
         for idx in (1..=values.len()).rev() {
-            expansion = expansion.replace(&format!("#{idx}"), &values[idx - 1]);
+            let placeholder = format!("#{idx}");
+            let value = &values[idx - 1];
+            let uses = expansion.matches(&placeholder).count();
+            let length = (expansion.chars().count() + uses * value.chars().count())
+                .saturating_sub(uses * placeholder.chars().count());
+            if length > max_length {
+                self.budget.exceed();
+                return (node.verbatim().to_string(), 0);
+            }
+            expansion = expansion.replace(&placeholder, value);
+        }
+        if !self.budget.spend(expansion.chars().count()) {
+            return (node.verbatim().to_string(), 0);
         }
         (expansion, consumed)
     }
 
+    /// `_parse_latex_fragment_to_text`. Past the budget the fragment is kept
+    /// as written: parsing it again would expand its macros again. A
+    /// divergence for safety: past [`MAX_FRAGMENT_DEPTH`] nested fragments
+    /// (`\newcommand\a[1]{\a{#1}}` re-enters here once per expansion) the
+    /// fragment is kept as written too — Python stops such a chain at its
+    /// recursion limit, a native stack would overflow first.
     fn parse_latex_fragment_to_text(&self, fragment: &str) -> String {
-        self.nodes_to_text(&parse(fragment))
+        if self.budget.is_exhausted() || self.fragment_depth.get() >= MAX_FRAGMENT_DEPTH {
+            return fragment.to_string();
+        }
+        self.fragment_depth.set(self.fragment_depth.get() + 1);
+        let text = self.nodes_to_text(&parse(fragment));
+        self.fragment_depth.set(self.fragment_depth.get() - 1);
+        text
     }
 
     // -- text extraction (`utils/text.py`) -----------------------------------------
@@ -2352,6 +2759,26 @@ impl Converter {
         }
     }
 
+    /// docling's `_href_link_text` (docling#4600): `[text](url)` for
+    /// `\href[options]{url}{text}`, or whichever part is set. The URL is
+    /// the second-to-last argument taken verbatim — `_` and `#` are not
+    /// markup there — and the text the last, read as text.
+    fn href_link_text(&self, node: &N) -> String {
+        let Some(args) = node.args().filter(|a| a.len() >= 2) else {
+            return String::new();
+        };
+        let url = args[args.len() - 2]
+            .as_ref()
+            .map(|n| n.verbatim().trim_matches(|c| "{} ".contains(c)).to_string())
+            .unwrap_or_default();
+        let text = self.extract_macro_arg(node);
+        match (url.is_empty(), text.is_empty()) {
+            (false, false) => format!("[{text}]({url})"),
+            (false, true) => url,
+            _ => text,
+        }
+    }
+
     fn extract_macro_arg(&self, node: &N) -> String {
         match node.last_arg() {
             Some(arg) => match arg.group_list() {
@@ -2371,9 +2798,13 @@ impl Converter {
         };
         let mut parts = Vec::new();
         for arg in args.iter().flatten() {
-            let text = match arg.group_list() {
-                Some(list) => self.nodes_to_text(list),
-                None => arg
+            let text = match (arg.group_list(), &arg.kind) {
+                (Some(list), _) => self.nodes_to_text(list),
+                // A characters argument — `\verb`'s content — is kept as is:
+                // its own braces and spaces are the text (docling#5190,
+                // #1183; `\verb|{x}|` read `x`).
+                (None, K::Chars(chars)) => chars.clone(),
+                (None, _) => arg
                     .verbatim()
                     .trim_matches(|c| "{} ".contains(c))
                     .to_string(),
@@ -2437,6 +2868,9 @@ impl Converter {
         }
         if MACROS_CITATION.contains(&name) {
             return (node.verbatim().to_string(), 0);
+        }
+        if name == "href" {
+            return (self.href_link_text(node), 0);
         }
         if name == "\\" {
             return ("\n".into(), 0);
@@ -2521,16 +2955,31 @@ impl Converter {
             }
         };
 
+        // docling#5504: what follows a row's `\\` — whitespace, `\hline`,
+        // `\bottomrule` after the last one — is no row of one empty cell; a
+        // trailing cell is kept when the row has cells or it has content.
+        let finish_row = |current_cell: &mut Vec<N>,
+                          current_row: &mut Vec<Option<PendingCell>>,
+                          rows: &mut Vec<Vec<Option<PendingCell>>>| {
+            if !current_cell.is_empty()
+                && (!current_row.is_empty()
+                    || self.contains_math(current_cell)
+                    || !self.nodes_to_text(current_cell).trim().is_empty())
+            {
+                finish_cell(current_cell, current_row, 1, 1);
+            }
+            current_cell.clear();
+            if !current_row.is_empty() {
+                rows.push(std::mem::take(current_row));
+            }
+        };
+
         for n in nodelist {
             match &n.kind {
                 K::Macro { name, .. } => match name.as_str() {
-                    "\\" => {
-                        if !current_cell.is_empty() {
-                            finish_cell(&mut current_cell, &mut current_row, 1, 1);
-                        }
-                        if !current_row.is_empty() {
-                            rows.push(std::mem::take(&mut current_row));
-                        }
+                    // `\tabularnewline` ends a row like `\\` (docling#5560).
+                    "\\" | "tabularnewline" => {
+                        finish_row(&mut current_cell, &mut current_row, &mut rows);
                     }
                     "multicolumn" | "multirow" => {
                         // Upstream slices the environment's text with the
@@ -2584,12 +3033,7 @@ impl Converter {
                 _ => current_cell.push(n.clone()),
             }
         }
-        if !current_cell.is_empty() {
-            finish_cell(&mut current_cell, &mut current_row, 1, 1);
-        }
-        if !current_row.is_empty() {
-            rows.push(current_row);
-        }
+        finish_row(&mut current_cell, &mut current_row, &mut rows);
         if rows.is_empty() {
             return None;
         }
@@ -2649,6 +3093,8 @@ impl Converter {
         let grid = table_grid(&cells, &vec![vec![String::new(); num_cols]; num_rows]);
         Some(ParsedTable {
             table: Table {
+                footnotes: Vec::new(),
+                footnotes_as_runs: false,
                 rows: grid,
                 location: None,
                 structure: None,
@@ -2657,6 +3103,7 @@ impl Converter {
                 caption: None,
                 caption_parent: Default::default(),
                 caption_location: None,
+                document_index: false,
             },
             rich,
         })
@@ -3328,15 +3775,16 @@ fn replace_shortcuts(segment: &str, shortcuts: &[(String, String)]) -> String {
     fuzz_re().replace_all(&s, "").into_owned()
 }
 
-/// Every `\name` not followed by an ASCII letter, replaced by `def`.
-fn replace_macro_calls(s: &str, name: &str, def: &str) -> String {
+/// Every `\name` not followed by an ASCII letter, replaced by `def` while
+/// `allow()` grants it (the [`MacroBudget`]); the rest stay as written.
+fn replace_macro_calls(s: &str, name: &str, def: &str, mut allow: impl FnMut() -> bool) -> String {
     let pattern = format!("\\{name}");
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find(&pattern) {
         let after = &rest[i + pattern.len()..];
         out.push_str(&rest[..i]);
-        if after.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        if after.starts_with(|c: char| c.is_ascii_alphabetic()) || !allow() {
             out.push_str(&pattern);
         } else {
             out.push_str(def);
@@ -3409,10 +3857,16 @@ fn extract_verbatim_content(latex: &str, env: &str) -> String {
         return latex.to_string();
     };
     let mut body_start = start + begin.len();
-    // An optional `[…]` right after `\begin{env}` (non-greedy, may span lines).
-    if latex[body_start..].starts_with('[') {
-        if let Some(close) = latex[body_start..].find(']') {
-            body_start += close + 1;
+    // An optional `[…]` right after `\begin{env}`, whose braced values may
+    // hold brackets (`caption={A [nested] cap}`), then minted's mandatory
+    // `{language}` (docling#4544, #1183: both used to start the code).
+    if let Some(len) = optional_argument_len(&latex[body_start..]) {
+        body_start += len;
+    }
+    if env == "minted" {
+        match braced_group_len(&latex[body_start..]) {
+            Some(len) => body_start += len,
+            None => return latex.to_string(),
         }
     }
     let Some(stop) = latex[body_start..].find(&end) else {
@@ -3431,6 +3885,51 @@ fn extract_verbatim_content(latex: &str, env: &str) -> String {
         }
     }
     body.trim_end().to_string()
+}
+
+/// The length of a `{…}` group at the start of `s` that holds text and
+/// at most one level of nested groups — upstream's `_BRACED_GROUP`
+/// (`\{(?:[^{}]|\{[^{}]*\})*\}`); `None` when `s` does not start with one.
+fn braced_group_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'{') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'}' => return Some(i + 1),
+            b'{' => {
+                let close = b[i + 1..].iter().position(|&c| c == b'}' || c == b'{')?;
+                if b[i + 1 + close] == b'{' {
+                    return None;
+                }
+                i += close + 2;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The length of an optional `[…]` argument at the start of `s` whose
+/// braced values may hold brackets — upstream's `_OPTIONAL_ARGUMENT`
+/// (`\[(?:[^\[\]{}]|<braced group>)*\]`); `None` when there is none.
+fn optional_argument_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b']' => return Some(i + 1),
+            b'[' | b'}' => return None,
+            b'{' => i += braced_group_len(&s[i..])?,
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn validate_tikz_nodelist(nodes: &[N], depth: usize) -> bool {

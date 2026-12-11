@@ -52,11 +52,17 @@ pub(crate) fn read(source: &SourceDocument, password: Option<&str>) -> DocumentM
         InputFormat::Epub => Package::open_slice(bytes)
             .and_then(|mut pkg| {
                 let container = pkg.read("META-INF/container.xml")?;
-                let opf = pkg.read(&crate::backend::epub::rootfile_path(&container)?)?;
+                let (_, opf) =
+                    crate::backend::epub::read_package_document(&mut pkg, &container).ok()?;
                 Some(from_opf(&opf))
             })
             .unwrap_or_default(),
         InputFormat::Image => from_exif(bytes),
+        // A YAML frontmatter block (#1275).
+        InputFormat::Md => source
+            .text()
+            .map(|t| crate::backend::markdown::frontmatter_metadata(&t))
+            .unwrap_or_default(),
         #[cfg(any(feature = "pdf", feature = "pdf-text"))]
         InputFormat::Pdf => from_pdf_info(docling_pdf::info::document_info(bytes, password)),
         #[cfg(feature = "asr")]

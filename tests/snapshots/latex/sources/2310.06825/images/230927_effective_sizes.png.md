@@ -1,32 +1,16 @@
 %
 
-70
-
-72
-
-65
-
-60
-
 U
 
-L 55
+L
 
 M
 
 M
-
-50
-
-45
-
-70
 
 %
 
-65
-
-e 60
+e
 
 g
 
@@ -38,6 +22,14 @@ W
 
 n
 
+70
+
+72
+
+65
+
+60
+
 55
 
 50
@@ -46,23 +38,23 @@ n
 
 70
 
-%
+65
 
-g n 68
+60
 
-n
+55
 
-0
+50
 
-S
+45
 
-e
+70
 
-R
-
-Effective LLaMA
+68
 
 66
+
+Effective LLaMA
 
 64
 
@@ -72,13 +64,13 @@ size 23B (3.3x)
 
 size 38B (5.4x)
 
-LLaMA 2
-
-LLaMA 2
-
-Mistral Mistral
-
 7
+
+LLaMA 2
+
+LLaMA 2
+
+Mistral
 
 13
 
@@ -88,17 +80,21 @@ Mistral Mistral
 
 7
 
+Mistral
+
 13
 
 34
 
 70
 
-Model size (billion parameters)
+7
 
 Model size (billion parameters)
 
 LLaMA 2
+
+Model size (billion parameters)
 
 LLaMA 2
 
@@ -111,8 +107,6 @@ size 13B (1.9x)
 Effective LLaMA
 
 size 21B (3x)
-
-7
 
 13
 
@@ -134,7 +128,25 @@ Model size (billion parameters)
 
 68
 
-% 66
+%
+
+g
+
+n
+
+n
+
+0
+
+S
+
+e
+
+R
+
+%
+
+66
 
 n
 

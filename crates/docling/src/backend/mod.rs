@@ -23,9 +23,12 @@ macro_rules! cached_regex {
 }
 
 mod abw;
+pub(crate) mod afp;
 mod asciidoc;
+pub(crate) mod boxnote;
 #[cfg(feature = "web-browser")]
 pub(crate) mod browser;
+pub(crate) mod calendar;
 pub(crate) mod cfb;
 pub(crate) mod cgm;
 mod chandra;
@@ -41,12 +44,18 @@ mod docx;
 mod docx_chain_parity;
 mod docx_drawingml;
 mod docx_hidden;
+#[cfg(test)]
+mod docx_sync_1295_tests;
+#[cfg(test)]
+mod docx_sync_tests;
 mod docx_tree;
 #[cfg(test)]
 mod docx_upstream_unit;
 mod dos_codepage;
 mod ebcdic;
 mod email;
+#[cfg(test)]
+mod email_sync_tests;
 pub(crate) mod epub;
 pub mod feed;
 mod html;
@@ -56,8 +65,11 @@ pub mod images;
 mod interchange;
 pub mod ipynb;
 pub(crate) mod iwork;
+mod iwork_cells;
 mod iwork_charts;
 pub(crate) mod jats;
+#[cfg(test)]
+mod jats_sync_tests;
 mod keynote;
 mod keynote_iwa;
 mod keynote_xml;
@@ -66,18 +78,24 @@ mod latex_walker;
 mod lotus;
 pub(crate) mod lwp;
 pub(crate) mod macwp;
-mod markdown;
+pub(crate) mod markdown;
 mod mc;
 mod md_tree;
+pub(crate) mod media;
+pub(crate) mod mediawiki;
 mod metafile;
 mod mhtml;
 pub(crate) mod msg;
+mod numbers;
+mod numbers_iwa;
+mod numbers_xml;
 mod numfmt;
 mod odf;
 mod odf_tree;
 pub(crate) mod offcrypto;
 mod officeart;
 mod omml;
+mod omml_unicode;
 pub(crate) mod ooxml;
 mod pages;
 mod pages_iwa;
@@ -86,6 +104,11 @@ mod palmdoc;
 mod ppt;
 mod pptx;
 mod pptx_chart;
+mod pptx_chartex;
+#[cfg(test)]
+mod pptx_sync_tests;
+#[cfg(test)]
+mod pptx_upstream_unit;
 mod print_file;
 mod quattro;
 pub(crate) mod ris;
@@ -111,13 +134,21 @@ mod wpd;
 mod wps;
 pub(crate) mod xbrl;
 mod xbrl_dts;
+mod xbrl_inline;
+#[cfg(feature = "vlm")]
+pub(crate) use doclang_tree::PAGE_SIZE as DOCLANG_PAGE_SIZE;
+pub(crate) use xbrl_inline::is_ixbrl;
 mod xls;
 mod xlsx;
 mod xlsx_drawings;
+mod xlsx_richdata;
 pub(crate) mod xml_depth;
 
 pub use abw::AbwBackend;
+pub use afp::AfpBackend;
 pub use asciidoc::AsciiDocBackend;
+pub use boxnote::BoxNoteBackend;
+pub use calendar::CalendarBackend;
 pub use chandra::looks_like_chandra;
 #[cfg(feature = "vlm")]
 pub(crate) use chandra::parse_chandra_pages as chandra_pages;

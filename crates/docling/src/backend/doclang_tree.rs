@@ -25,10 +25,10 @@ use docling_core::{ContentLayer, PictureImage, Script, Table, TableCell};
 
 /// docling-core's `DOCLANG_DFLT_RESOLUTION`: the square page every DocLang
 /// document is laid out on.
-pub(super) const PAGE_SIZE: f32 = 512.0;
+pub(crate) const PAGE_SIZE: f32 = 512.0;
 
 /// `_ELEMENT_HEAD_TAGS`: the property tokens an element head may hold.
-fn is_head_tag(name: &str) -> bool {
+pub(super) fn is_head_tag(name: &str) -> bool {
     matches!(
         name,
         "label"
@@ -41,6 +41,12 @@ fn is_head_tag(name: &str) -> bool {
             | "custom"
             | "thread"
             | "xref"
+            // DocLang 0.10's temporal tokens (docling-core#940), then the
+            // 0.9 names they replaced — older files keep reading.
+            | "hours"
+            | "minutes"
+            | "seconds"
+            | "msecs"
             | "hour"
             | "minute"
             | "second"
@@ -133,12 +139,6 @@ fn unescape_xml(s: &str) -> String {
     out
 }
 
-/// minidom's `toxml()` of an element: its source markup (the serializer's
-/// output is canonical, so the slice is what minidom would re-emit).
-fn source_xml(n: XmlNode) -> String {
-    n.document().input_text()[n.range()].to_string()
-}
-
 fn is_ws_text(n: XmlNode) -> bool {
     n.is_text() && n.text().unwrap_or("").trim().is_empty()
 }
@@ -170,27 +170,60 @@ fn split_head_body<'a, 'i>(el: XmlNode<'a, 'i>) -> (Vec<XmlNode<'a, 'i>>, Vec<Xm
     (head, body)
 }
 
-/// `_get_text`: the element's character data, each text node stripped
-/// (verbatim inside `<content>`), `<br/>` a newline, `<location>` skipped.
+/// `_get_text` (`_trimmed_text`): the element's text, trimmed at the
+/// block's outer edges only — the reading rules already gave every text node
+/// its reading, so the inner boundaries stay (`Advanced <bold>Topics</bold>`
+/// is not `AdvancedTopics`); `<content>` text is protected from the trim.
 fn get_text(el: XmlNode) -> String {
-    let mut out = String::new();
-    let preserve = el.tag_name().name() == "content";
+    let mut frags = Vec::new();
+    fragments(el, &mut frags);
+    while let Some((text, false)) = frags.first() {
+        let t = text.trim_start_matches(XML_WS);
+        if t.is_empty() {
+            frags.remove(0);
+        } else {
+            frags[0].0 = t.to_string();
+            break;
+        }
+    }
+    while let Some((text, false)) = frags.last() {
+        let t = text.trim_end_matches(XML_WS);
+        if t.is_empty() {
+            frags.pop();
+        } else {
+            let last = frags.len() - 1;
+            frags[last].0 = t.to_string();
+            break;
+        }
+    }
+    frags.into_iter().map(|(t, _)| t).collect()
+}
+
+/// `_collect_text`: the element's text verbatim (a run's edges are its own).
+fn collect_text(el: XmlNode) -> String {
+    let mut frags = Vec::new();
+    fragments(el, &mut frags);
+    frags.into_iter().map(|(t, _)| t).collect()
+}
+
+/// `_XML_WHITESPACE`.
+const XML_WS: &[char] = &[' ', '\t', '\r', '\n'];
+
+/// `_collect_fragments`: `(text, protected)` — the text nodes in order,
+/// `<content>`'s protected, `<br/>` a newline, element heads skipped.
+fn fragments(el: XmlNode, out: &mut Vec<(String, bool)>) {
+    let protected = el.tag_name().name() == "content";
     for n in el.children() {
         if n.is_text() {
-            for data in pieces(n) {
-                if !data.trim().is_empty() {
-                    out.push_str(if preserve { &data } else { data.trim() });
-                }
-            }
+            out.push((n.text().unwrap_or("").to_string(), protected));
         } else if n.is_element() {
             match n.tag_name().name() {
-                "location" => {}
-                "br" => out.push('\n'),
-                _ => out.push_str(&get_text(n)),
+                t if is_head_tag(t) => {}
+                "br" => out.push(("\n".to_string(), false)),
+                _ => fragments(n, out),
             }
         }
     }
-    out
 }
 
 /// `_is_empty_text_block`: no text and no children but element-head tokens.
@@ -231,7 +264,6 @@ fn simple_text_block(el: XmlNode) -> Option<String> {
                     | "superscript"
                     | "rtl"
                     | "handwriting"
-                    | "checkbox"
                     | "content"
             ) {
                 return None;
@@ -266,27 +298,77 @@ fn simple_text_block(el: XmlNode) -> Option<String> {
     result
 }
 
-/// `_extract_text_with_formatting`: a single styled child (nested styles
-/// accumulate) gives the item its `Formatting`; anything else is plain.
-fn text_with_formatting(el: XmlNode) -> (String, Option<Formatting>) {
+/// `_extract_text_with_formatting`: a single styled child with no text
+/// beside it (nested styles accumulate) gives the item its `Formatting`;
+/// anything else is plain — trimmed at the block's edges for a block host
+/// (`trim`), verbatim for a run inside an inline group.
+fn text_with_formatting(el: XmlNode, trim: bool) -> (String, Option<Formatting>) {
     let children: Vec<XmlNode> = el
         .children()
-        .filter(|c| c.is_element() && c.tag_name().name() != "location")
+        .filter(|c| c.is_element() && !is_head_tag(c.tag_name().name()))
         .collect();
-    if children.len() == 1 {
-        let child = children[0];
+    if let [child] = children[..] {
         let tag = child.tag_name().name();
-        if matches!(
-            tag,
-            "bold" | "italic" | "strikethrough" | "underline" | "superscript" | "subscript" | "rtl"
-        ) {
-            let (text, fmt) = text_with_formatting(child);
+        let text_beside = el
+            .children()
+            .any(|n| n.is_text() && !n.text().unwrap_or("").is_empty());
+        if !text_beside
+            && matches!(
+                tag,
+                "bold"
+                    | "italic"
+                    | "strikethrough"
+                    | "underline"
+                    | "superscript"
+                    | "subscript"
+                    | "rtl"
+            )
+        {
+            let (text, fmt) = text_with_formatting(child, trim);
             let mut fmt = fmt.unwrap_or_default();
             apply_style(&mut fmt, tag);
             return (text, Some(fmt));
         }
     }
-    (get_text(el), None)
+    let text = if trim { get_text(el) } else { collect_text(el) };
+    (text, None)
+}
+
+/// `_plain_run_text`: a text node's or a `<content>`'s text, `None` for
+/// anything else.
+fn plain_run_text(n: XmlNode) -> Option<String> {
+    if n.is_text() {
+        Some(n.text().unwrap_or("").to_string())
+    } else if has_tag(n, "content") {
+        Some(collect_text(n))
+    } else {
+        None
+    }
+}
+
+/// `_checkbox_text_block`: the checkbox and its text when the body of `el`
+/// holds nothing else — the plain run right after the symbol, verbatim
+/// (docling-core#955: `<checkbox/> y` is `" y"`, `<checkbox/>y` is `"y"`).
+fn checkbox_text_block<'a, 'i>(el: XmlNode<'a, 'i>) -> Option<(XmlNode<'a, 'i>, String)> {
+    let (_, body) = split_head_body(el);
+    let nodes: Vec<XmlNode> = body
+        .into_iter()
+        .filter(|n| n.is_element() || (n.is_text() && !n.text().unwrap_or("").is_empty()))
+        .collect();
+    let first = *nodes.first().filter(|n| has_tag(**n, "checkbox"))?;
+    match nodes[..] {
+        [_] => Some((first, String::new())),
+        [_, run] => plain_run_text(run).map(|t| (first, t)),
+        _ => None,
+    }
+}
+
+fn checkbox_label(el: XmlNode) -> &'static str {
+    if el.attribute("class") == Some("selected") {
+        "checkbox_selected"
+    } else {
+        "checkbox_unselected"
+    }
 }
 
 fn apply_style(fmt: &mut Formatting, tag: &str) {
@@ -309,6 +391,7 @@ fn layer_from_nodes(nodes: &[XmlNode]) -> Option<ContentLayer> {
             Some("furniture") => Some(ContentLayer::Furniture),
             Some("notes") => Some(ContentLayer::Notes),
             Some("invisible") => Some(ContentLayer::Invisible),
+            Some("background") => Some(ContentLayer::Background),
             _ => None,
         })
 }
@@ -321,8 +404,274 @@ fn label_from_nodes<'a>(nodes: &[XmlNode<'a, '_>]) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-fn layer_of(el: XmlNode) -> Option<ContentLayer> {
+/// `_extract_hyperlink` (docling-core#1019): the nearest element-head
+/// `<href>`, on `el` or on an enclosing element — an href applies to all
+/// content of its element, so runs inherit their host's (and an inner one
+/// overrides it). Only the leading head nodes of each level count. A target
+/// with a scheme is read as pydantic's `AnyUrl`, anything else (a relative
+/// path, a fragment) as a `Path`; an empty `uri` is no link.
+fn extract_hyperlink(el: XmlNode) -> Option<String> {
+    let mut current = Some(el);
+    while let Some(e) = current.filter(|e| e.is_element()) {
+        for n in e.children() {
+            if is_ws_text(n) || n.is_comment() || n.is_pi() {
+                continue;
+            }
+            if !(n.is_element() && is_head_tag(n.tag_name().name())) {
+                break;
+            }
+            if has_tag(n, "href") {
+                let uri = n.attribute("uri").unwrap_or("");
+                return (!uri.is_empty()).then(|| super::html_tree::docling_href(uri));
+            }
+        }
+        current = e.parent();
+    }
+    None
+}
+
+/// `_extract_thread_id`: the `thread_id` of a `<thread>` in `el`'s head.
+pub(super) fn thread_id(el: XmlNode) -> Option<String> {
+    split_head_body(el)
+        .0
+        .into_iter()
+        .find(|n| has_tag(*n, "thread"))
+        .and_then(|n| n.attribute("thread_id"))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+pub(super) fn layer_of(el: XmlNode) -> Option<ContentLayer> {
     layer_from_nodes(&split_head_body(el).0)
+}
+
+/// One cue of a `<track>` cue block, in the order the block holds them.
+pub(super) enum TrackCue<'a, 'i> {
+    /// A transcript turn: its text and voice.
+    Turn { text: String, voice: Option<String> },
+    /// A `<frame>`: the still at the block's start.
+    Frame(XmlNode<'a, 'i>),
+}
+
+/// A `<track>` cue block: its start and end in milliseconds (an instant
+/// when it has no end time) and its cues.
+pub(super) struct TrackBlock<'a, 'i> {
+    pub start: u64,
+    pub end: u64,
+    pub cues: Vec<TrackCue<'a, 'i>>,
+}
+
+/// A `<track>`'s body (docling-core#940's `_parse_track`): its `<cover>`
+/// and its cue blocks — each `<bdiv/>` and what follows it up to the next
+/// one; a `<cover>` counts only before the first block.
+pub(super) fn parse_track<'a, 'i>(
+    el: XmlNode<'a, 'i>,
+) -> (Option<XmlNode<'a, 'i>>, Vec<TrackBlock<'a, 'i>>) {
+    let (_, body) = split_head_body(el);
+    let mut cover = None;
+    let mut blocks = Vec::new();
+    let mut block: Option<Vec<XmlNode>> = None;
+    for n in body {
+        if has_tag(n, "bdiv") {
+            if let Some(b) = block.take() {
+                blocks.extend(track_cue_block(&b));
+            }
+            block = Some(vec![n]);
+        } else if let Some(b) = block.as_mut() {
+            b.push(n);
+        } else if has_tag(n, "cover") {
+            cover = Some(n);
+        }
+    }
+    if let Some(b) = block {
+        blocks.extend(track_cue_block(&b));
+    }
+    (cover, blocks)
+}
+
+/// `_parse_track_cue_block`: the timestamp runs after the `<bdiv/>` — a
+/// `<seconds>` anchors a run, a coarser unit or a new `<seconds>` after it
+/// starts the next — give the start and the end (none: an instant; an end
+/// before the start reads as one too); then a `<voice>` starts a turn (one
+/// without text too), a `<frame>` is the block's still, `<chapter>` and
+/// `<audio>` are skipped (upstream warns), and everything else is the
+/// current turn's text. A block without a turn or a frame keeps its time as
+/// an empty turn. `None` — the block skipped — without a start time or with
+/// an invalid timestamp value.
+fn track_cue_block<'a, 'i>(nodes: &[XmlNode<'a, 'i>]) -> Option<TrackBlock<'a, 'i>> {
+    fn unit_msecs(name: &str) -> Option<u64> {
+        Some(match name {
+            "hours" => 3_600_000,
+            "minutes" => 60_000,
+            "seconds" => 1000,
+            "msecs" => 1,
+            _ => return None,
+        })
+    }
+    let mut runs: Vec<u64> = Vec::new();
+    // A Python dict: a unit set again keeps its place, takes the new value.
+    let mut run: Vec<(&str, u64)> = Vec::new();
+    let mut content: Vec<XmlNode> = Vec::new();
+    let end_run = |run: &mut Vec<(&str, u64)>, runs: &mut Vec<u64>| {
+        if !run.is_empty() {
+            let ms = run.iter().fold(0u64, |acc, (unit, v)| {
+                acc.saturating_add(unit_msecs(unit).unwrap_or(0).saturating_mul(*v))
+            });
+            runs.push(ms);
+            run.clear();
+        }
+    };
+    for &node in &nodes[1..] {
+        // Comments and processing instructions do not count.
+        if !(node.is_element() || node.is_text()) {
+            continue;
+        }
+        let name = node.is_element().then(|| node.tag_name().name());
+        if content.is_empty() && name.and_then(unit_msecs).is_some() {
+            let name = name.unwrap_or_default();
+            if run.iter().any(|(u, _)| *u == "seconds") && name != "msecs" {
+                end_run(&mut run, &mut runs);
+            }
+            let value = node
+                .attribute("value")
+                .filter(|v| !v.is_empty())
+                .unwrap_or("0");
+            let Some(v) = value
+                .chars()
+                .all(|c| c.is_ascii_digit())
+                .then(|| value.parse::<u64>().ok())
+                .flatten()
+            else {
+                eprintln!(
+                    "warning: doclang: <track> cue block with an invalid <{name}> value {value:?}; skipped"
+                );
+                return None;
+            };
+            match run.iter_mut().find(|(u, _)| *u == name) {
+                Some(slot) => slot.1 = v,
+                None => run.push((name, v)),
+            }
+        } else if content.is_empty()
+            && !(node.is_text() && node.text().unwrap_or("").trim().is_empty())
+        {
+            end_run(&mut run, &mut runs);
+            content.push(node);
+        } else if !content.is_empty() {
+            content.push(node);
+        }
+    }
+    end_run(&mut run, &mut runs);
+    let Some(&start) = runs.first() else {
+        eprintln!("warning: doclang: <track> cue block without a start time; skipped");
+        return None;
+    };
+    let mut end = runs.get(1).copied().unwrap_or(start);
+    if end < start {
+        eprintln!("warning: doclang: <track> cue block ends before it starts; read as an instant");
+        end = start;
+    }
+    let mut cues = Vec::new();
+    let mut voice: Option<String> = None;
+    let mut turn: Vec<XmlNode> = Vec::new();
+    let mut in_turn = false;
+    let mut has_items = false;
+    let add_turn = |turn: &[XmlNode],
+                    in_turn: bool,
+                    voice: &Option<String>,
+                    cues: &mut Vec<TrackCue<'a, 'i>>,
+                    has_items: &mut bool| {
+        let text = track_turn_text(turn);
+        if !text.is_empty() || in_turn {
+            cues.push(TrackCue::Turn {
+                text,
+                voice: voice.clone(),
+            });
+            *has_items = true;
+        }
+    };
+    for node in content {
+        match node.is_element().then(|| node.tag_name().name()) {
+            Some("frame") => {
+                cues.push(TrackCue::Frame(node));
+                has_items = true;
+            }
+            Some(name @ ("chapter" | "audio")) => {
+                eprintln!("warning: doclang: <{name}> in <track> is not supported yet; skipped");
+            }
+            Some("voice") => {
+                add_turn(&turn, in_turn, &voice, &mut cues, &mut has_items);
+                let v = get_text(node);
+                let v = v.trim_matches(py_space);
+                voice = (!v.is_empty()).then(|| v.to_string());
+                turn.clear();
+                in_turn = true;
+            }
+            _ => turn.push(node),
+        }
+    }
+    in_turn = in_turn || !has_items;
+    add_turn(&turn, in_turn, &voice, &mut cues, &mut has_items);
+    Some(TrackBlock { start, end, cues })
+}
+
+/// Python's `str.isspace`, what `\s` and `strip()` match.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
+}
+
+/// `_track_turn_text`: the turn's text — whitespace runs collapsed to one
+/// space except inside `<content>`, the edges stripped but not into
+/// preserved text.
+fn track_turn_text(nodes: &[XmlNode]) -> String {
+    let mut segments: Vec<(String, bool)> = Vec::new();
+    let collapse = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        let mut ws = false;
+        for c in s.chars() {
+            if py_space(c) {
+                ws = true;
+            } else {
+                if ws {
+                    out.push(' ');
+                    ws = false;
+                }
+                out.push(c);
+            }
+        }
+        if ws {
+            out.push(' ');
+        }
+        out
+    };
+    for &n in nodes {
+        if n.is_text() {
+            // minidom's Text and CDATA nodes, each collapsed on its own.
+            for piece in pieces(n) {
+                segments.push((collapse(&piece), false));
+            }
+        } else if n.is_element() {
+            segments.push((get_text(n), n.tag_name().name() == "content"));
+        }
+    }
+    for (text, preserved) in segments.iter_mut() {
+        if *preserved {
+            break;
+        }
+        *text = text.trim_start_matches(py_space).to_string();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    for (text, preserved) in segments.iter_mut().rev() {
+        if *preserved {
+            break;
+        }
+        *text = text.trim_end_matches(py_space).to_string();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    segments.into_iter().map(|(t, _)| t).collect()
 }
 
 /// `_code_language_label_from_doclang`: the DocLang (Linguist) label back
@@ -360,33 +709,28 @@ fn otsl_token<'a>(n: XmlNode<'a, '_>) -> Option<&'a str> {
 /// One fragment of an OTSL body after `_nodes_to_xml`'s reparse: stripped
 /// character data, or an element (a token, a `<location>`, or cell content).
 enum Part<'a, 'i> {
-    Text(String),
+    Text(XmlNode<'a, 'i>),
     El(XmlNode<'a, 'i>),
 }
 
-/// `_otsl_extract_tokens_and_text` on the body nodes: `<content>` wrappers
-/// are unwrapped (their text and elements become direct parts), text is
-/// stripped and dropped when blank.
+/// `_otsl_extract_tokens_and_text` on the body nodes: every non-empty text
+/// node (already read per the reading rules; an unwrapped `<content>` stays
+/// literal) and every element, a `<content>` included, as a part.
 fn otsl_parts<'a, 'i>(nodes: &[XmlNode<'a, 'i>], out: &mut Vec<Part<'a, 'i>>) {
     for n in nodes {
         if n.is_text() {
-            for data in pieces(*n) {
-                let t = data.trim();
-                if !t.is_empty() {
-                    out.push(Part::Text(t.to_string()));
-                }
+            if !n.text().unwrap_or("").is_empty() {
+                out.push(Part::Text(*n));
             }
-        } else if has_tag(*n, "content") {
-            let inner: Vec<XmlNode> = n.children().collect();
-            otsl_parts(&inner, out);
         } else if n.is_element() {
             out.push(Part::El(*n));
         }
     }
 }
 
-/// A parsed OTSL cell: the docling `TableCell` plus, for a rich cell, the
-/// element parts whose items go under the cell's group.
+/// A parsed OTSL cell: the docling `TableCell` plus, for a rich cell (one
+/// holding an element), its body nodes — an inline group's runs when they
+/// are virtual text, else blocks under an `unspecified` group.
 struct OtslCell<'a, 'i> {
     cell: TableCell,
     rich: Vec<XmlNode<'a, 'i>>,
@@ -399,6 +743,12 @@ pub(super) struct Builder<'p> {
     /// The `.dclx` package, when reading an archive: `<src uri>` resolves to
     /// its assets (docling's `media_root`); a bare `.dclg` keeps no image.
     pkg: Option<&'p mut Package>,
+    /// `_thread_registry` (#1207): the item each `(thread_id, element name)`
+    /// started, which the thread's later fragments continue.
+    threads: std::collections::HashMap<(String, String), usize>,
+    /// The `<track>`s read so far: the `N` of the archive's `audio/N.*` /
+    /// `video/N.*` parts.
+    tracks: usize,
 }
 
 /// Build the tree for `root` (the `<doclang>` element). Returns the tree and
@@ -409,6 +759,8 @@ pub(super) fn build(root: XmlNode, pkg: Option<&mut Package>) -> (ItemTree, usiz
         page_no: 1,
         pages: 1,
         pkg,
+        threads: Default::default(),
+        tracks: 0,
     };
     for el in root.children().filter(|n| n.is_element()) {
         b.dispatch(el, None);
@@ -454,6 +806,47 @@ impl Builder<'_> {
         self.provs_from_nodes(&split_head_body(el).0)
     }
 
+    /// `_get_thread_item`: the item an earlier fragment of `el`'s thread
+    /// started, when `el` carries a `<thread>` head.
+    fn thread_item(&self, el: XmlNode) -> Option<usize> {
+        let id = thread_id(el)?;
+        self.threads
+            .get(&(id, el.tag_name().name().to_string()))
+            .copied()
+    }
+
+    /// `_register_thread`: `item` is the one `el`'s thread continues.
+    fn register_thread(&mut self, el: XmlNode, item: usize) {
+        if let Some(id) = thread_id(el) {
+            self.threads
+                .insert((id, el.tag_name().name().to_string()), item);
+        }
+    }
+
+    /// `_merge_threaded_text_item` (`_append_textual_fragment`): a later
+    /// fragment of a thread appends its text to the item the thread started,
+    /// and each of its boxes is one more `prov` entry spanning that text.
+    fn merge_fragment(&mut self, item: usize, text: &str, provs: Vec<TreeProv>) {
+        let it = &mut self.tree.items[item];
+        let offset = match &mut it.kind {
+            TreeKind::Text { text: t, .. } | TreeKind::Code { text: t, .. } => {
+                let offset = t.chars().count();
+                t.push_str(text);
+                offset
+            }
+            _ => return,
+        };
+        let span = [offset, offset + text.chars().count()];
+        for mut p in provs {
+            p.charspan = span;
+            if it.prov.is_none() {
+                it.prov = Some(p);
+            } else {
+                it.more_prov.push(p);
+            }
+        }
+    }
+
     /// `add_text` with `_apply_initial_text_provenance`: the first box gets
     /// `charspan = (0, len(text))` (a Python `len`, in code points).
     fn add_text_item(
@@ -476,12 +869,21 @@ impl Builder<'_> {
     }
 
     fn text_kind(label: &str, text: &str, formatting: Option<Formatting>) -> TreeKind {
+        Self::linked_text_kind(label, text, formatting, None)
+    }
+
+    fn linked_text_kind(
+        label: &str,
+        text: &str,
+        formatting: Option<Formatting>,
+        hyperlink: Option<String>,
+    ) -> TreeKind {
         TreeKind::Text {
             label: label.into(),
             text: text.into(),
             orig: None,
             formatting,
-            hyperlink: None,
+            hyperlink,
             level: None,
             list: None,
         }
@@ -492,6 +894,7 @@ impl Builder<'_> {
     /// `_dispatch_element`.
     fn dispatch(&mut self, el: XmlNode, parent: Option<usize>) {
         match el.tag_name().name() {
+            "track" => self.track(el, parent),
             "text" | "caption" | "footnote" | "page_header" | "page_footer" | "code"
             | "formula" | "ldiv" | "bold" | "italic" | "underline" | "strikethrough"
             | "subscript" | "superscript" | "content" => self.text_like(el, parent),
@@ -502,13 +905,8 @@ impl Builder<'_> {
             "heading" => self.heading(el, parent),
             "field_region" => self.field_region(el, parent),
             "checkbox" => {
-                let label = if el.attribute("class") == Some("selected") {
-                    "checkbox_selected"
-                } else {
-                    "checkbox_unselected"
-                };
                 self.tree
-                    .add(parent, None, Self::text_kind(label, "", None));
+                    .add(parent, None, Self::text_kind(checkbox_label(el), "", None));
             }
             "list" => self.list(el, parent),
             "group" => {
@@ -516,10 +914,12 @@ impl Builder<'_> {
                 // wrapper parses as one unit; anything else is transparent.
                 if let Some(name) = el.attribute("name").filter(|n| !n.is_empty()) {
                     self.named_group(el, parent, name);
-                } else if first_child(el, "table").is_some() || first_child(el, "index").is_some() {
-                    self.table(el, parent);
-                } else if first_child(el, "picture").is_some() {
-                    self.picture(el, parent);
+                } else if let Some(host) = float_group_host(el) {
+                    match host.tag_name().name() {
+                        "picture" => self.picture(el, parent),
+                        "code" => self.code_group(el, host, parent),
+                        _ => self.table(el, parent),
+                    }
                 } else {
                     self.walk_children(el, parent);
                 }
@@ -591,10 +991,20 @@ impl Builder<'_> {
             .filter(|c| c.is_element() && !is_head_tag(c.tag_name().name()))
             .collect();
         let simple = simple_text_block(el);
+        let threaded = thread_id(el).is_some();
         // An element without any content is an empty item, not a childless
-        // inline group (docling-core 2.102's `_is_empty_text_block`).
-        let is_empty = simple.is_none() && is_empty_text_block(el);
-        if !is_empty && (element_children.len() > 1 || simple.is_none()) {
+        // inline group (docling-core 2.102's `_is_empty_text_block`) — unless
+        // it is a fragment of a thread, whose boxes still count (#1207).
+        let is_empty = simple.is_none() && !threaded && is_empty_text_block(el);
+        let checkbox = if name == "text" {
+            checkbox_text_block(el)
+        } else {
+            None
+        };
+        if checkbox.is_none()
+            && !is_empty
+            && (element_children.len() > 1 || (simple.is_none() && !threaded))
+        {
             // `_parse_mixed_text_like` (docling-core#865): a mixed caption,
             // footnote or page header/footer — or a `<text>` with a location
             // — is a host item of its own label, provenance and layer over
@@ -614,9 +1024,39 @@ impl Builder<'_> {
         }
         let provs = self.provenance(el);
         let layer = layer_of(el);
-        let (text, mut formatting) = text_with_formatting(el);
-        if text.is_empty() && !is_empty {
+        // A run inside an inline group owns its edge whitespace; a block
+        // host does not.
+        let in_group = parent.is_some_and(|p| {
+            matches!(&self.tree.items[p].kind, TreeKind::Group { label, .. } if label == "inline")
+        });
+        let (text, mut formatting) = match &checkbox {
+            Some((_, t)) => (t.clone(), None),
+            None => text_with_formatting(el, !in_group),
+        };
+        if text.is_empty() && !is_empty && checkbox.is_none() {
+            // A thread's fragment without text still adds its boxes.
+            if let Some(item) = self.thread_item(el) {
+                if !provs.is_empty() {
+                    self.merge_fragment(item, "", provs);
+                }
+            }
             return;
+        }
+        // A later fragment of a thread continues the item its first started.
+        if let Some(item) = self.thread_item(el) {
+            let fits = matches!(
+                (&self.tree.items[item].kind, name),
+                (TreeKind::Code { .. }, "code") | (TreeKind::Text { .. }, _)
+            );
+            if fits {
+                let text = if name == "code" {
+                    code_content(el).0
+                } else {
+                    text
+                };
+                self.merge_fragment(item, &text, provs);
+                return;
+            }
         }
         match name {
             "code" => {
@@ -625,7 +1065,7 @@ impl Builder<'_> {
                     return;
                 }
                 let len = code.chars().count();
-                self.add_text_item(
+                let item = self.add_text_item(
                     parent,
                     layer,
                     TreeKind::Code {
@@ -633,22 +1073,29 @@ impl Builder<'_> {
                         orig: None,
                         language: lang,
                         formatting: None,
-                        hyperlink: None,
+                        hyperlink: extract_hyperlink(el),
                         captions: Vec::new(),
                     },
                     provs,
                     Some(len),
                 );
+                self.register_thread(el, item);
+                // The head's captions, created after the code item.
+                let caps = self.extract_captions(el);
+                if let TreeKind::Code { captions, .. } = &mut self.tree.items[item].kind {
+                    *captions = caps;
+                }
             }
             "formula" => {
                 let len = text.chars().count();
-                self.add_text_item(
+                let item = self.add_text_item(
                     parent,
                     None,
-                    Self::text_kind("formula", &text, formatting),
+                    Self::linked_text_kind("formula", &text, formatting, extract_hyperlink(el)),
                     provs,
                     Some(len),
                 );
+                self.register_thread(el, item);
             }
             "ldiv" => {}
             _ => {
@@ -667,31 +1114,24 @@ impl Builder<'_> {
                     apply_style(&mut fmt, name);
                     formatting = Some(fmt);
                 }
-                if name == "text" {
-                    if element_children
+                if let Some((cb, _)) = checkbox {
+                    label = checkbox_label(cb);
+                } else if name == "text"
+                    && element_children
                         .iter()
                         .any(|c| c.tag_name().name() == "handwriting")
-                    {
-                        label = "handwritten_text";
-                    } else if let Some(cb) = element_children
-                        .iter()
-                        .find(|c| c.tag_name().name() == "checkbox")
-                    {
-                        match cb.attribute("class") {
-                            Some("selected") => label = "checkbox_selected",
-                            Some("unselected") => label = "checkbox_unselected",
-                            _ => {}
-                        }
-                    }
+                {
+                    label = "handwritten_text";
                 }
                 let len = text.chars().count();
-                self.add_text_item(
+                let item = self.add_text_item(
                     parent,
                     layer,
-                    Self::text_kind(label, &text, formatting),
+                    Self::linked_text_kind(label, &text, formatting, extract_hyperlink(el)),
                     provs,
                     Some(len),
                 );
+                self.register_thread(el, item);
             }
         }
     }
@@ -706,25 +1146,50 @@ impl Builder<'_> {
             .unwrap_or(1);
         let provs = self.provenance(el);
         let layer = layer_of(el);
-        let text = get_text(el).trim().to_string();
-        if text.is_empty() {
+        let text = get_text(el);
+        // An unthreaded heading without content (only `<location>`s or
+        // whitespace) is kept as an empty title / section header with its
+        // prov (docling-core#1092); an empty fragment of a threaded one is
+        // still nothing.
+        if text.is_empty() && (thread_id(el).is_some() || !is_empty_text_block(el)) {
             return;
         }
+        // Flattening a heading with linked runs would discard each run's
+        // target (docling-core#1019): it is an empty heading over an inline
+        // group of the runs, which carry the links — the heading's own too.
+        let (_, body) = split_head_body(el);
+        let linked_runs = simple_text_block(el).is_none()
+            && body
+                .iter()
+                .any(|n| n.is_element() && n.descendants().skip(1).any(|d| has_tag(d, "href")));
+        if let Some(item) = self.thread_item(el) {
+            self.merge_fragment(item, &text, provs);
+            return;
+        }
+        let (text, hyperlink) = if linked_runs {
+            (String::new(), None)
+        } else {
+            (text, extract_hyperlink(el))
+        };
         let kind = if level <= 1 {
-            Self::text_kind("title", &text, None)
+            Self::linked_text_kind("title", &text, None, hyperlink)
         } else {
             TreeKind::Text {
                 label: "section_header".into(),
                 text: text.clone(),
                 orig: None,
                 formatting: None,
-                hyperlink: None,
+                hyperlink,
                 level: Some((level - 1).min(u8::MAX as i64) as u8),
                 list: None,
             }
         };
         let len = text.chars().count();
-        self.add_text_item(parent, layer, kind, provs, Some(len));
+        let item = self.add_text_item(parent, layer, kind, provs, Some(len));
+        self.register_thread(el, item);
+        if linked_runs {
+            self.inline_group(el, Some(item), Some(body));
+        }
     }
 
     /// `_parse_field_region` + `_parse_field_item` + `_parse_field_kv` for
@@ -737,7 +1202,7 @@ impl Builder<'_> {
         for item in el.children().filter(|c| has_tag(*c, "field_item")) {
             let part = |name: &str| {
                 first_child(item, name).map(|kv| {
-                    let text = text_with_formatting(kv).0;
+                    let text = text_with_formatting(kv, true).0;
                     let kind = (name == "value").then(|| {
                         if kv.attribute("class") == Some("fillable") {
                             "fillable"
@@ -809,7 +1274,8 @@ impl Builder<'_> {
                     } else {
                         let provs = self.provenance(content_el);
                         let text = get_text(content_el).trim().to_string();
-                        self.add_list_item(group, &text, &meta, provs);
+                        let li = self.add_list_item(group, &text, &meta, provs);
+                        self.set_hyperlink(li, extract_hyperlink(content_el));
                     }
                 } else {
                     let li = self.add_list_item(group, "", &meta, Vec::new());
@@ -833,6 +1299,7 @@ impl Builder<'_> {
                     let provs = self.provenance(first);
                     let text = get_text(first).trim().to_string();
                     let li = self.add_list_item(group, &text, &meta, provs);
+                    self.set_hyperlink(li, extract_hyperlink(first));
                     for e in remaining {
                         self.dispatch(*e, Some(li));
                     }
@@ -843,6 +1310,12 @@ impl Builder<'_> {
                     }
                 }
             }
+        }
+    }
+
+    fn set_hyperlink(&mut self, id: usize, uri: Option<String>) {
+        if let TreeKind::Text { hyperlink, .. } = &mut self.tree.items[id].kind {
+            *hyperlink = uri;
         }
     }
 
@@ -906,7 +1379,8 @@ impl Builder<'_> {
                 break;
             }
         }
-        let leading = leading.trim().to_string();
+        // Already read per the reading rules: what edge whitespace is left
+        // came from a literal `<content>`.
         let rest: Vec<XmlNode> = body[rest_start..]
             .iter()
             .copied()
@@ -935,7 +1409,7 @@ impl Builder<'_> {
                     text.push_str(&get_text(*n));
                 }
             }
-            self.add_list_item(group, text.trim(), meta, provs);
+            self.add_list_item(group, &text, meta, provs);
         } else {
             let li = self.add_list_item(group, "", meta, provs);
             self.inline_group(list_el, Some(li), Some(body));
@@ -966,16 +1440,86 @@ impl Builder<'_> {
             Some(v) if !v.is_empty() => v,
             _ => el.children().collect(),
         };
+        // DocLang 0.9's reading rule (docling-core#693): a whitespace
+        // sequence in bare text reads as one space, kept on its run as the
+        // boundary with the next one, none at the block's edges. Metadata
+        // elements (`<location>`, `<layer>`) take no part in the edges.
+        enum Run<'a, 'i> {
+            /// A text run and the element holding it (whose head link it
+            /// inherits).
+            Text(String, Option<XmlNode<'a, 'i>>),
+            El(XmlNode<'a, 'i>),
+        }
+        let mut runs: Vec<Run> = Vec::new();
         for n in nodes {
             if n.is_element() {
-                self.dispatch(n, Some(g));
+                if matches!(n.tag_name().name(), "location" | "layer") {
+                    self.dispatch(n, Some(g));
+                } else {
+                    runs.push(Run::El(n));
+                }
             } else if n.is_text() {
-                for data in pieces(n) {
-                    let t = data.trim();
-                    if !t.is_empty() {
-                        self.tree
-                            .add(Some(g), None, Self::text_kind("text", t, None));
+                let data: String = pieces(n).concat();
+                let mut t = String::with_capacity(data.len());
+                let mut ws = false;
+                for c in data.chars() {
+                    if matches!(c, ' ' | '\t' | '\n' | '\r') {
+                        if !ws {
+                            t.push(' ');
+                        }
+                        ws = true;
+                    } else {
+                        t.push(c);
+                        ws = false;
                     }
+                }
+                if !t.is_empty() {
+                    runs.push(Run::Text(t, n.parent_element()));
+                }
+            }
+        }
+        // The block's edges: blank runs there go, the outer runs are trimmed.
+        while matches!(runs.first(), Some(Run::Text(t, _)) if t.trim().is_empty()) {
+            runs.remove(0);
+        }
+        while matches!(runs.last(), Some(Run::Text(t, _)) if t.trim().is_empty()) {
+            runs.pop();
+        }
+        if let Some(Run::Text(t, _)) = runs.first_mut() {
+            *t = t.trim_start().to_string();
+        }
+        if let Some(Run::Text(t, _)) = runs.last_mut() {
+            *t = t.trim_end().to_string();
+        }
+        // `_parse_inline_runs`: a checkbox takes the plain run right after
+        // it as its text (docling-core#955), verbatim.
+        let mut runs = runs.into_iter().peekable();
+        while let Some(run) = runs.next() {
+            match run {
+                Run::El(n) if has_tag(n, "checkbox") => {
+                    let text = match runs.peek() {
+                        Some(Run::Text(t, _)) => Some(t.clone()),
+                        Some(Run::El(c)) if has_tag(*c, "content") => Some(collect_text(*c)),
+                        _ => None,
+                    };
+                    if text.is_some() {
+                        runs.next();
+                    }
+                    let label = checkbox_label(n);
+                    self.tree.add(
+                        Some(g),
+                        None,
+                        Self::text_kind(label, &text.unwrap_or_default(), None),
+                    );
+                }
+                Run::El(n) => self.dispatch(n, Some(g)),
+                Run::Text(t, holder) => {
+                    let link = holder.and_then(extract_hyperlink);
+                    self.tree.add(
+                        Some(g),
+                        None,
+                        Self::linked_text_kind("text", &t, None, link),
+                    );
                 }
             }
         }
@@ -1018,12 +1562,11 @@ impl Builder<'_> {
 
     // ------------- floating items -------------
 
-    /// `_extract_caption`: the first `<caption>` child becomes a body-level
-    /// `caption` item (docling's `add_text` without a parent), created
-    /// *before* the float that references it.
-    fn extract_caption(&mut self, el: XmlNode) -> Option<usize> {
-        let cap = first_child(el, "caption")?;
-        let text = get_text(cap).trim().to_string();
+    /// `_extract_caption`: a `<caption>` becomes a body-level `caption`
+    /// item (docling's `add_text` without a parent), created *before* the
+    /// float that references it.
+    fn extract_caption(&mut self, cap: XmlNode) -> Option<usize> {
+        let text = get_text(cap);
         if text.is_empty() {
             return None;
         }
@@ -1039,27 +1582,99 @@ impl Builder<'_> {
         Some(self.add_text_item(
             None,
             layer_of(cap),
-            Self::text_kind("caption", &text, None),
+            Self::linked_text_kind("caption", &text, None, extract_hyperlink(cap)),
             provs,
             None,
         ))
     }
 
-    /// `_extract_footnotes`: a float wrapper's `<footnote>` children, as
-    /// body-level `footnote` items.
-    fn extract_footnotes(&mut self, el: XmlNode) {
-        for n in el.children().filter(|c| has_tag(*c, "footnote")) {
-            let text = get_text(n).trim().to_string();
-            if !text.is_empty() {
+    /// `_extract_captions`: every `<caption>` of an element head (or of a
+    /// float group), each a body-level `caption` item — DocLang 0.8 allows
+    /// several (docling-core#880).
+    fn extract_captions(&mut self, el: XmlNode) -> Vec<usize> {
+        el.children()
+            .filter(|c| has_tag(*c, "caption"))
+            .filter_map(|c| self.extract_caption(c))
+            .collect()
+    }
+
+    /// `_extract_satellites`: a float group's `<text>` siblings as extra
+    /// captions (how they were written before DocLang 0.8), its
+    /// `<footnote>`s as the float's footnotes — body-level items, created
+    /// before the float. One holding block content is a host item over it.
+    fn extract_satellites(&mut self, el: XmlNode) -> (Vec<usize>, Vec<usize>) {
+        let mut captions = Vec::new();
+        let mut footnotes = Vec::new();
+        for n in el.children().filter(|c| c.is_element()) {
+            let label = match n.tag_name().name() {
+                "text" => "caption",
+                "footnote" => "footnote",
+                _ => continue,
+            };
+            let nested: Vec<XmlNode> = n
+                .children()
+                .filter(|c| {
+                    c.is_element()
+                        && !is_head_tag(c.tag_name().name())
+                        && !matches!(
+                            c.tag_name().name(),
+                            "bold"
+                                | "italic"
+                                | "underline"
+                                | "strikethrough"
+                                | "subscript"
+                                | "superscript"
+                                | "br"
+                                | "content"
+                        )
+                })
+                .collect();
+            let item = if !nested.is_empty() {
+                // `_parse_container_host`: an empty item of the label over
+                // the element's body, parsed like any container's.
                 let provs = self.provenance(n);
-                self.add_text_item(
+                let host = self.add_text_item(
                     None,
-                    None,
-                    Self::text_kind("footnote", &text, None),
+                    layer_of(n),
+                    Self::text_kind(label, "", None),
                     provs,
-                    None,
+                    Some(0),
                 );
+                for c in split_head_body(n).1.into_iter().filter(|c| c.is_element()) {
+                    self.dispatch(c, Some(host));
+                }
+                Some(host)
+            } else {
+                let text = get_text(n);
+                (!text.is_empty()).then(|| {
+                    let provs = self.provenance(n);
+                    self.add_text_item(None, None, Self::text_kind(label, &text, None), provs, None)
+                })
+            };
+            if let Some(id) = item {
+                if label == "caption" {
+                    captions.push(id);
+                } else {
+                    footnotes.push(id);
+                }
             }
+        }
+        (captions, footnotes)
+    }
+
+    /// `_parse_code_group`: a `<group>` wrapping a `<code>` with its
+    /// satellites — the code item parsed as usual, then given them.
+    fn code_group(&mut self, el: XmlNode, code_el: XmlNode, parent: Option<usize>) {
+        let (extra, footnotes) = self.extract_satellites(el);
+        let first = self.tree.items.len();
+        self.text_like(code_el, parent);
+        let code = (first..self.tree.items.len())
+            .find(|&i| matches!(self.tree.items[i].kind, TreeKind::Code { .. }));
+        if let Some(code) = code {
+            if let TreeKind::Code { captions, .. } = &mut self.tree.items[code].kind {
+                captions.extend(extra);
+            }
+            self.tree.items[code].footnotes.extend(footnotes);
         }
     }
 
@@ -1067,22 +1682,26 @@ impl Builder<'_> {
     /// its footnotes. The item is created before its rich cells' groups.
     fn table(&mut self, el: XmlNode, parent: Option<usize>) {
         let name = el.tag_name().name();
-        let (otsl, caption) = if matches!(name, "table" | "index") {
-            (Some(el), self.extract_caption(el))
+        let (otsl, captions, footnotes) = if matches!(name, "table" | "index") {
+            (Some(el), self.extract_captions(el), Vec::new())
         } else {
-            self.extract_footnotes(el);
+            let (extra, footnotes) = self.extract_satellites(el);
             let otsl = first_child(el, "table").or_else(|| first_child(el, "index"));
-            let caption = self
-                .extract_caption(el)
-                .or_else(|| otsl.and_then(|o| self.extract_caption(o)));
-            (otsl, caption)
+            let mut captions = self.extract_captions(el);
+            if captions.is_empty() {
+                if let Some(o) = otsl {
+                    captions = self.extract_captions(o);
+                }
+            }
+            captions.extend(extra);
+            (otsl, captions, footnotes)
         };
-        let captions: Vec<usize> = caption.into_iter().collect();
         let Some(otsl) = otsl else {
             self.tree.add(
                 parent,
                 None,
                 TreeKind::Table {
+                    footnotes,
                     table: empty_table(),
                     rich_cells: Vec::new(),
                     captions,
@@ -1097,6 +1716,7 @@ impl Builder<'_> {
             parent,
             layer,
             TreeKind::Table {
+                footnotes: Vec::new(),
                 table: empty_table(),
                 rich_cells: Vec::new(),
                 captions: captions.clone(),
@@ -1109,25 +1729,32 @@ impl Builder<'_> {
         let mut table_cells = Vec::with_capacity(cells.len());
         for OtslCell { cell, rich } in cells {
             if !rich.is_empty() {
-                // `doc.add_group(parent=tbl, label=UNSPECIFIED)`: the cell's
-                // content items hang off a group under the table.
-                let g = self.tree.add(
-                    Some(tbl),
-                    None,
-                    TreeKind::Group {
-                        label: "unspecified".into(),
-                        name: "group".into(),
-                    },
-                );
-                for part in &rich {
-                    self.dispatch(*part, Some(g));
-                }
+                let g = if is_virtual_text(&rich) {
+                    // Virtual text: an inline group of the runs.
+                    self.inline_group(otsl, Some(tbl), Some(rich))
+                } else {
+                    // `doc.add_group(parent=tbl, label=UNSPECIFIED)`: the
+                    // cell's blocks hang off a group under the table.
+                    let g = self.tree.add(
+                        Some(tbl),
+                        None,
+                        TreeKind::Group {
+                            label: "unspecified".into(),
+                            name: "group".into(),
+                        },
+                    );
+                    for part in rich.iter().filter(|n| n.is_element()) {
+                        self.dispatch(*part, Some(g));
+                    }
+                    g
+                };
                 rich_cells.push((cell.start_row, cell.start_col, g));
             }
             table_cells.push(cell);
         }
         let table = table_from_cells(table_cells, num_rows, num_cols);
         self.tree.items[tbl].kind = TreeKind::Table {
+            footnotes,
             table,
             rich_cells,
             captions,
@@ -1195,10 +1822,8 @@ impl Builder<'_> {
                     while content_idx < parts.len() && token_of(&parts[content_idx]).is_none() {
                         let p = &parts[content_idx];
                         match p {
-                            Part::Text(s) => cell_text.push_str(s),
-                            // `toxml()` of the element — the cell's text when
-                            // its content has no character data (a picture).
-                            Part::El(n) => cell_text.push_str(&source_xml(*n)),
+                            Part::Text(n) => cell_text.push_str(n.text().unwrap_or("")),
+                            Part::El(n) => cell_text.push_str(&collect_text(*n)),
                         }
                         cell_parts.push(p);
                         content_idx += 1;
@@ -1229,25 +1854,20 @@ impl Builder<'_> {
                             })
                             .count();
                     }
-                    let rich: Vec<XmlNode> = cell_parts
-                        .iter()
-                        .filter_map(|p| match p {
-                            Part::El(n) => Some(*n),
-                            Part::Text(_) => None,
-                        })
-                        .collect();
-                    let text = if rich.is_empty() {
-                        cell_text.trim().to_string()
+                    // A rich cell holds an element; its text is the
+                    // concatenated reading of its parts (docling-core 2.106).
+                    let has_element = cell_parts.iter().any(|p| matches!(p, Part::El(_)));
+                    let rich: Vec<XmlNode> = if has_element {
+                        cell_parts
+                            .iter()
+                            .map(|p| match p {
+                                Part::El(n) | Part::Text(n) => *n,
+                            })
+                            .collect()
                     } else {
-                        let joined: String = rich.iter().map(|n| get_text(*n)).collect();
-                        let joined = joined.trim().to_string();
-                        if joined.is_empty() {
-                            cell_text.trim().to_string()
-                        } else {
-                            joined
-                        }
+                        Vec::new()
                     };
-                    let plain = rich.is_empty();
+                    let text = cell_text;
                     cells.push(OtslCell {
                         cell: TableCell {
                             text,
@@ -1256,9 +1876,11 @@ impl Builder<'_> {
                             start_col: c_idx,
                             row_span,
                             col_span,
-                            column_header: plain && matches!(t, "ched" | "corn"),
-                            row_header: plain && matches!(t, "rhed" | "corn"),
-                            row_section: plain && t == "srow",
+                            // A rich cell keeps its header flags too
+                            // (docling-core#1116).
+                            column_header: matches!(t, "ched" | "corn"),
+                            row_header: matches!(t, "rhed" | "corn"),
+                            row_section: t == "srow",
                         },
                         rich,
                     });
@@ -1278,17 +1900,20 @@ impl Builder<'_> {
     /// a `<tabular>` its chart data, `<src>` its image (archives only), and
     /// any further content its children.
     fn picture(&mut self, el: XmlNode, parent: Option<usize>) {
-        let (pic_el, caption) = if el.tag_name().name() == "picture" {
-            (Some(el), self.extract_caption(el))
+        let (pic_el, captions, footnotes) = if el.tag_name().name() == "picture" {
+            (Some(el), self.extract_captions(el), Vec::new())
         } else {
-            self.extract_footnotes(el);
+            let (extra, footnotes) = self.extract_satellites(el);
             let pic_el = first_child(el, "picture");
-            let caption = self
-                .extract_caption(el)
-                .or_else(|| pic_el.and_then(|p| self.extract_caption(p)));
-            (pic_el, caption)
+            let mut captions = self.extract_captions(el);
+            if captions.is_empty() {
+                if let Some(p) = pic_el {
+                    captions = self.extract_captions(p);
+                }
+            }
+            captions.extend(extra);
+            (pic_el, captions, footnotes)
         };
-        let captions: Vec<usize> = caption.into_iter().collect();
         let (provs, layer) = match pic_el {
             Some(p) => (self.provenance(p), layer_of(p)),
             None => (Vec::new(), None),
@@ -1351,9 +1976,112 @@ impl Builder<'_> {
             provs,
             None,
         );
+        self.tree.items[pic].footnotes = footnotes;
         for n in content {
             self.dispatch(n, Some(pic));
         }
+    }
+
+    /// `_parse_track` (docling-core#940): a `TrackItem` — its captions,
+    /// location and layer, its `<cover>` as the image — with an item per
+    /// cue: a turn a text item with the block's `TrackSource` and voice, a
+    /// `<frame>` a picture with an instant at the block's start (its own
+    /// captions, location and layer, else the track's). The cues take the
+    /// track's content layer.
+    fn track(&mut self, el: XmlNode, parent: Option<usize>) {
+        let captions = self.extract_captions(el);
+        let provs = self.provenance(el);
+        let layer = layer_of(el);
+        let (cover, blocks) = parse_track(el);
+        let image = cover.and_then(|c| self.track_media_image(c));
+        self.tracks += 1;
+        let [audio, video] = ["audio", "video"].map(|kind| self.archive_media(kind, self.tracks));
+        let track = self.add_text_item(
+            parent,
+            layer,
+            TreeKind::Track {
+                captions,
+                image,
+                dpi: None,
+                audio,
+                video,
+            },
+            provs,
+            None,
+        );
+        for block in blocks {
+            let source = |instant: bool, voice: Option<String>| docling_core::tree::TreeTrack {
+                start_time: block.start as f64 / 1000.0,
+                end_time: if instant { block.start } else { block.end } as f64 / 1000.0,
+                identifier: None,
+                voice,
+            };
+            for cue in block.cues {
+                match cue {
+                    TrackCue::Turn { text, voice } => {
+                        let id =
+                            self.tree
+                                .add(Some(track), layer, Self::text_kind("text", &text, None));
+                        self.tree.items[id].source = Some(source(false, voice));
+                    }
+                    TrackCue::Frame(frame) => {
+                        let captions = self.extract_captions(frame);
+                        let provs = self.provenance(frame);
+                        let image = self.track_media_image(frame);
+                        let id = self.add_text_item(
+                            Some(track),
+                            layer_of(frame).or(layer),
+                            TreeKind::Picture {
+                                captions,
+                                image,
+                                classification: None,
+                                extra_classes: Vec::new(),
+                                description: None,
+                                confidence: None,
+                                chart: None,
+                                dpi: None,
+                            },
+                            provs,
+                            None,
+                        );
+                        self.tree.items[id].source = Some(source(true, None));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `_restore_doclang_archive_track_media`: the `N`-th track's recording,
+    /// the archive's `audio/N.*` or `video/N.*` part, of a media type of
+    /// that kind — held, so an archive written from the document stores it
+    /// again. Its `uri` is the part's path in the archive, where docling
+    /// gives the path it extracted it to (a temporary directory's).
+    fn archive_media(&mut self, kind: &str, n: usize) -> Option<docling_core::MediaRef> {
+        let pkg = self.pkg.as_mut()?;
+        let prefix = format!("{kind}/{n}.");
+        let name = pkg
+            .names()
+            .find(|p| p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))?
+            .to_string();
+        let mimetype = docling_core::media_type_of(&name)?;
+        if !mimetype.starts_with(&format!("{kind}/")) {
+            eprintln!("warning: doclang: ignoring {name}: unsupported media type");
+            return None;
+        }
+        let data = pkg.read_bytes(&name)?;
+        Some(docling_core::MediaRef {
+            mimetype: mimetype.to_string(),
+            uri: name,
+            data: Some(std::sync::Arc::new(data)),
+        })
+    }
+
+    /// `_track_media_image`: a `<cover>`'s or `<frame>`'s `<src>`, restored
+    /// like a picture's — only from an archive.
+    fn track_media_image(&mut self, el: XmlNode) -> Option<PictureImage> {
+        self.pkg.as_ref()?;
+        let uri = first_child(el, "src")?.attribute("uri")?.trim().to_string();
+        self.load_image(&uri)
     }
 
     /// `_image_ref_from_archive_uri`: a `data:` URI is decoded (and, as
@@ -1406,23 +2134,65 @@ fn code_content(el: XmlNode) -> (String, Option<String>) {
         .and_then(|l| l.attribute("value"))
         .filter(|v| !v.is_empty())
         .and_then(code_language);
+    // `_extract_code_content_and_language`: the text nodes verbatim (the
+    // reading rules have run), the element heads skipped.
     let mut out = String::new();
     for n in el.children() {
         if n.is_text() {
-            for data in pieces(n) {
-                if !data.trim().is_empty() {
-                    out.push_str(&data);
-                }
-            }
+            out.push_str(n.text().unwrap_or(""));
         } else if n.is_element() {
             match n.tag_name().name() {
-                "location" | "layer" | "label" => {}
+                t if is_head_tag(t) => {}
                 "br" => out.push('\n'),
-                _ => out.push_str(&get_text(n)),
+                _ => out.push_str(&collect_text(n)),
             }
         }
     }
     (out, lang)
+}
+
+/// `_is_virtual_text`: the nodes hold raw text or text-level elements of
+/// their own (a cell given as unwrapped text, its runs inline).
+fn is_virtual_text(nodes: &[XmlNode]) -> bool {
+    nodes.iter().any(|n| {
+        if n.is_text() {
+            !n.text().unwrap_or("").trim_matches(XML_WS).is_empty()
+        } else {
+            matches!(
+                n.tag_name().name(),
+                "bold"
+                    | "italic"
+                    | "underline"
+                    | "strikethrough"
+                    | "subscript"
+                    | "superscript"
+                    | "handwriting"
+                    | "rtl"
+                    | "content"
+                    | "br"
+                    | "checkbox"
+            )
+        }
+    })
+}
+
+/// `_float_group_host`: the one `<picture>`, `<table>`, `<index>` or
+/// `<code>` a nameless `<group>` wraps with nothing but satellites
+/// (`<text>`, `<footnote>`, `<caption>`) beside it — DocLang's convention for
+/// a float's footnotes — else `None`.
+fn float_group_host<'a, 'i>(el: XmlNode<'a, 'i>) -> Option<XmlNode<'a, 'i>> {
+    let mut hosts = Vec::new();
+    for n in el.children().filter(|c| c.is_element()) {
+        match n.tag_name().name() {
+            "picture" | "table" | "index" | "code" => hosts.push(n),
+            "text" | "footnote" | "caption" => {}
+            _ => return None,
+        }
+    }
+    match hosts[..] {
+        [host] => Some(host),
+        _ => None,
+    }
 }
 
 /// The list-parser's "complex `<text>` wrap" test: more than one element
@@ -1439,6 +2209,11 @@ fn text_wrap_is_complex(text_el: XmlNode) -> bool {
 /// delimiter is — raw text, a head token or inline markup mean the item body
 /// is virtual text; a semantic or grouping element means it is not.
 fn is_list_item_virtual_text(nodes: &[XmlNode]) -> bool {
+    // Raw text or a text-level element anywhere makes it virtual text, so a
+    // leading `<code>` — or a linked run's `<text>` — stays inline.
+    if is_virtual_text(nodes) {
+        return true;
+    }
     let Some(first) = nodes.iter().find(|n| !is_ws_text(**n)) else {
         return false;
     };
@@ -1490,6 +2265,8 @@ fn is_simple_virtual_text(nodes: &[XmlNode]) -> bool {
 
 fn empty_table() -> Table {
     Table {
+        footnotes: Vec::new(),
+        footnotes_as_runs: false,
         rows: Vec::new(),
         location: None,
         structure: None,
@@ -1498,6 +2275,7 @@ fn empty_table() -> Table {
         caption: None,
         caption_parent: Default::default(),
         caption_location: None,
+        document_index: false,
     }
 }
 
@@ -1516,6 +2294,8 @@ pub(super) fn table_from_cells(cells: Vec<TableCell>, num_rows: usize, num_cols:
         }
     }
     Table {
+        footnotes: Vec::new(),
+        footnotes_as_runs: false,
         rows,
         location: None,
         structure: None,
@@ -1524,5 +2304,6 @@ pub(super) fn table_from_cells(cells: Vec<TableCell>, num_rows: usize, num_cols:
         caption: None,
         caption_parent: Default::default(),
         caption_location: None,
+        document_index: false,
     }
 }

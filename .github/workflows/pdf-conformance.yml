@@ -1,4 +1,4 @@
-name: PDF conformance
+name: "CI: PDF conformance"
 
 # The PDF baselines — `tests/snapshots/` (every fixture's Markdown through the
 # full ML pipeline) and the docling groundtruth table in
@@ -99,11 +99,38 @@ jobs:
           path: |
             .models
             .docling-parse
-          key: pdf-conformance-models-${{ hashFiles('scripts/install/download_dependencies.sh') }}
+          # v2: a fresh entry, the v1 one may hold no renderer plugin.
+          key: pdf-conformance-models-v2-${{ hashFiles('scripts/install/download_dependencies.sh') }}
 
+      # Runs on a cache hit too: the downloader skips every asset already
+      # present, so a warm cache costs seconds — and a cache entry saved
+      # without the renderer plugin (a download that failed once, under the
+      # same script hash) no longer leaves every later run without it, the
+      # snapshot and groundtruth scripts failing on `MISSING: …/libdparse_render.so`.
       - name: Fetch the models and the docling-parse renderer
-        if: steps.models.outputs.cache-hit != 'true'
         run: scripts/install/download_dependencies.sh --no-asr --no-chunk --with-docling-parse
+
+      # Fail here, with the reason, rather than after the 25-minute build.
+      - name: Check the docling-parse renderer plugin
+        shell: bash
+        run: |
+          ls .docling-parse/lib/libdparse_render.* >/dev/null 2>&1 || {
+            echo "::error::.docling-parse/lib/libdparse_render.so is missing after the download (models-v1 asset docling-parse-render-linux-x64.tar.gz)"
+            exit 1
+          }
+          # The baselines are this plugin's renders: the docling-parse it was
+          # built from must be the one the repository pins (the build
+          # script's default), or every drift below is the plugin's, not the
+          # PR's. A PR moving the pin fails here until the plugin is
+          # republished (`gh workflow run docling-parse-render.yml`).
+          want=$(sed -nE 's/^DOCLING_PARSE_TAG="\$\{DOCLING_PARSE_TAG:-(v[0-9.]+)\}"$/\1/p' scripts/install/build_docling_parse_render.sh)
+          got=$(grep -aoE 'v[0-9]+\.[0-9]+\.[0-9]+' .docling-parse/lib/libdparse_render.so | sort -u | tr '\n' ' ')
+          echo "docling-parse renderer plugin: $got(pinned: $want)"
+          case " $got" in
+            *" $want "*) ;;
+            *) echo "::error::the docling-parse renderer plugin is $got, the repository pins $want — publish it: gh workflow run docling-parse-render.yml -f docling_parse_tag=$want"
+               exit 1 ;;
+          esac
 
       - name: Build
         shell: bash
@@ -127,19 +154,29 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      # Informational: the numbers the doc's "Current state" table quotes. A
-      # strict count that no longer matches the doc's headline is a warning,
-      # not a failure — the table is refreshed by hand, with the reasons.
+      # A ratchet on the upstream groundtruth: every file's diff-line count
+      # must equal tests/snapshots/pdf_groundtruth.tsv. A file that got worse
+      # fails the PR; one that got better fails too until the PR records it
+      # (`scripts/conformance/pdf_groundtruth.sh --write`), so the bar never
+      # slides back unnoticed. The doc's "Current state" headline is still
+      # only checked for drift — a warning, refreshed by hand with the reasons.
       - name: Groundtruth
         if: always()
         shell: bash
         run: |
-          scripts/conformance/pdf_groundtruth.sh | tee groundtruth.txt
+          status=0
+          scripts/conformance/pdf_groundtruth.sh --check | tee groundtruth.txt || status=$?
+          # `|| true`: no such line is the passing case, and grep's exit 1
+          # would fail the step under the runner's `-eo pipefail`.
+          { grep -E '^(WORSE|BETTER|NEW|MISSING) ' groundtruth.txt || true; } | while read -r kind stem rest; do
+            echo "::error file=tests/snapshots/pdf_groundtruth.tsv::groundtruth $kind: $stem $rest"
+          done
           got=$(sed -nE 's/^Fully conformant \(strict\): +([0-9]+) \/ ([0-9]+)$/\1 \/ \2/p' groundtruth.txt)
           doc=$(grep -oE '^\*\*[0-9]+ / [0-9]+ strict\*\*' docs/PDF_CONFORMANCE.md | head -1 | tr -d '*' | sed 's/ strict//')
           if [ -n "$got" ] && [ "$got" != "$doc" ]; then
             echo "::warning file=docs/PDF_CONFORMANCE.md::groundtruth reads $got strict, the doc's headline says $doc — refresh the Current state table"
           fi
+          exit "$status"
 
       # actions/cache saves target/ in its post-step, i.e. after this runs:
       # drop what is cheap to recreate so the cache stays under the runner's

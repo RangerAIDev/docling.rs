@@ -4,12 +4,13 @@
 
 - Item  
 line
-- **Bold** *italic*
+- **Bold**  
+*italic*
 
 - **Term  
 line**
     - Definition  
-line
+    line
 
 Caption
 line
@@ -27,6 +28,7 @@ Code
 line
 ```
 
-**`bold`** *`code`*
+**`bold`**  
+*`code`*
 
 - [x] Task line

@@ -1,0 +1,214 @@
+{
+  "version": "1.10.0",
+  "has_tracks": false,
+  "pictures": [
+    {
+      "self_ref": "#/pictures/0",
+      "parent": {
+        "$ref": "#/groups/0"
+      },
+      "children": [],
+      "captions": [],
+      "prov": [
+        {
+          "page_no": 1,
+          "bbox": {
+            "l": 914400.0,
+            "t": 1828800.0,
+            "r": 4572000.0,
+            "b": 3886200.0,
+            "coord_origin": "TOPLEFT"
+          },
+          "charspan": [
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "self_ref": "#/pictures/1",
+      "parent": {
+        "$ref": "#/groups/1"
+      },
+      "children": [],
+      "captions": [],
+      "prov": [
+        {
+          "page_no": 2,
+          "bbox": {
+            "l": 914400.0,
+            "t": 1828800.0,
+            "r": 4572000.0,
+            "b": 3886200.0,
+            "coord_origin": "TOPLEFT"
+          },
+          "charspan": [
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "self_ref": "#/pictures/2",
+      "parent": {
+        "$ref": "#/groups/2"
+      },
+      "children": [],
+      "captions": [],
+      "prov": [
+        {
+          "page_no": 3,
+          "bbox": {
+            "l": 914400.0,
+            "t": 1828800.0,
+            "r": 4572000.0,
+            "b": 3886200.0,
+            "coord_origin": "TOPLEFT"
+          },
+          "charspan": [
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "self_ref": "#/pictures/3",
+      "parent": {
+        "$ref": "#/groups/3"
+      },
+      "children": [],
+      "captions": [],
+      "prov": [
+        {
+          "page_no": 4,
+          "bbox": {
+            "l": 914400.0,
+            "t": 1828800.0,
+            "r": 4572000.0,
+            "b": 3886200.0,
+            "coord_origin": "TOPLEFT"
+          },
+          "charspan": [
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "self_ref": "#/pictures/4",
+      "parent": {
+        "$ref": "#/groups/4"
+      },
+      "children": [],
+      "captions": [],
+      "prov": [
+        {
+          "page_no": 5,
+          "bbox": {
+            "l": 914400.0,
+            "t": 1828800.0,
+            "r": 4572000.0,
+            "b": 3886200.0,
+            "coord_origin": "TOPLEFT"
+          },
+          "charspan": [
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  ],
+  "children": {
+    "#/furniture": [],
+    "#/body": [
+      {
+        "$ref": "#/groups/0"
+      },
+      {
+        "$ref": "#/groups/1"
+      },
+      {
+        "$ref": "#/groups/2"
+      },
+      {
+        "$ref": "#/groups/3"
+      },
+      {
+        "$ref": "#/groups/4"
+      }
+    ],
+    "#/groups/0": [
+      {
+        "$ref": "#/texts/0"
+      },
+      {
+        "$ref": "#/pictures/0"
+      }
+    ],
+    "#/groups/1": [
+      {
+        "$ref": "#/texts/1"
+      },
+      {
+        "$ref": "#/pictures/1"
+      }
+    ],
+    "#/groups/2": [
+      {
+        "$ref": "#/texts/2"
+      },
+      {
+        "$ref": "#/pictures/2"
+      }
+    ],
+    "#/groups/3": [
+      {
+        "$ref": "#/texts/3"
+      },
+      {
+        "$ref": "#/pictures/3"
+      }
+    ],
+    "#/groups/4": [
+      {
+        "$ref": "#/texts/4"
+      },
+      {
+        "$ref": "#/pictures/4"
+      }
+    ],
+    "#/texts/0": [],
+    "#/texts/1": [],
+    "#/texts/2": [],
+    "#/texts/3": [],
+    "#/texts/4": [],
+    "#/pictures/0": [],
+    "#/pictures/1": [],
+    "#/pictures/2": [],
+    "#/pictures/3": [],
+    "#/pictures/4": []
+  },
+  "refs": [
+    "#/body",
+    "#/groups/0",
+    "#/groups/1",
+    "#/groups/2",
+    "#/groups/3",
+    "#/groups/4",
+    "#/pictures/0",
+    "#/pictures/1",
+    "#/pictures/2",
+    "#/pictures/3",
+    "#/pictures/4",
+    "#/texts/0",
+    "#/texts/1",
+    "#/texts/2",
+    "#/texts/3",
+    "#/texts/4"
+  ]
+}

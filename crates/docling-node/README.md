@@ -113,6 +113,8 @@ console.log(content) // Markdown
 
 // Convert in-memory bytes (e.g. an upload) — pass the format explicitly.
 const md = convert({ name: 'notes', data: Buffer.from('# Hi\n'), format: 'md' })
+// `sourceUri` (a path or `file:` URI, docling#5017) names where the bytes live,
+// so local figures/images resolve under `imageSources: 'local'`.
 
 // docling-core JSON instead of Markdown.
 const json = convertFile('report.docx', { to: 'json' })
@@ -341,7 +343,7 @@ const res = await convertFileAsync('paper.pdf', {
   to: 'markdown',
   pipeline: 'vlm',
   vlmEndpoint: 'http://localhost:11434/v1', // or the full …/chat/completions URL
-  vlmModel: 'granite-docling',
+  vlmModel: 'ibm-granite/granite-docling-v2-500m',
   vlmApiKey: process.env.VLM_API_KEY,       // local servers need none
 })
 ```
@@ -485,7 +487,8 @@ constructor; output options (`to`, `imageMode`, `artifactsDir`) are per call.
 ### Options
 
 - `to`: `"markdown"` (default), `"json"`, `"html"`, `"text"`, `"latex"`, `"vtt"`
-  (WebVTT subtitles from an audio/video transcript or a `.vtt`, #614) or `"pandoc"`
+  (WebVTT subtitles from an audio/video transcript or a `.vtt`, #614), `"typst"`
+  (Typst body markup, #1226; pictures as placeholders unless `imageMode: "referenced"`) or `"pandoc"`
   (Pandoc's JSON AST — pipe it to `pandoc -f json -t docx`; pictures follow
   `imageMode`).
 - `imageMode`: `"placeholder"` (default), `"embedded"`, or `"referenced"`.
@@ -501,6 +504,10 @@ constructor; output options (`to`, `imageMode`, `artifactsDir`) are per call.
   sheets and DjVu pages; a break lands only between two rendered blocks on
   different pages (never first or last). Unset: no page breaks, docling's
   default. Markdown only.
+- `formattingFallbackMode`: `"html"` writes underline and sub/superscript as
+  `<u>`, `<sub>`, `<sup>` in the Markdown (docling-core's
+  `formatting_fallback_mode`, #1205); `"none"` (default) drops them. Markdown
+  only; a converter option (`ConverterOptions` / `ConvertOptions`).
 - `strict`: cleaner, more conformant Markdown instead of docling's byte-for-byte
   legacy output (Markdown only).
 - `fetchImages`: for HTML/EPUB, resolve and embed external `<img src>`. Off by
@@ -525,12 +532,17 @@ constructor; output options (`to`, `imageMode`, `artifactsDir`) are per call.
   `iso:` prefix accepted). Other languages are rejected.
 - `forceFullPageOcr`: OCR every PDF page even when it carries a text layer
   (docling's `force_full_page_ocr`).
+- `replaceBrokenTextLayer`: OCR only the PDF pages whose text layer a broken
+  font mapping produced (docling's `replace_broken_text_layer`, #1006).
 - `noTextPanels`: keep every detected picture as a picture — disable the
   demotion of uncaptioned dense-text "picture" regions into paragraphs (#173).
 - `headingHierarchy`: infer PDF/image section-header levels after assembly
   (docling's `HeadingHierarchyModel`, #302): PDF bookmarks are authoritative,
   then legal/outline numbering, then font style. Off by default — headings
   then keep the flat detected level.
+- `scriptPositions`: mark PDF superscripts and subscripts (footnote markers,
+  `1st`, `mc²`, `H₂O`) as `formatting.script` runs — docling's
+  `script_position_options.enabled` (#1005). Off by default.
 - `doPictureClassification` / `doCodeEnrichment` / `doFormulaEnrichment`: the
   opt-in enrichment models (docling's `PdfPipelineOptions` flags of the same
   names, #423) — classify pictures with DocumentFigureClassifier (26 classes

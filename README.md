@@ -1,5 +1,3 @@
-> **Ranger fork.** This is RangerAIDev's fork of docling.rs, on branch `ranger/patches` (upstream v2.66.0 plus our fixes). See [RANGER_FORK.md](RANGER_FORK.md) for what we changed and why. Upstream: [docling-project/docling.rs](https://github.com/docling-project/docling.rs).
-
 # docling.rs
 
 <p align="center">
@@ -32,7 +30,7 @@ match. docling.rs runs the same models from a single binary: PDF 4.3× faster
 than Python docling at under half the RAM, Office and HTML 20–60× faster, and
 tables that survive — cell recall 0.94 where MarkItDown gets 0.31
 ([numbers](#conformance-with-microsoft-markitdown),
-[method](./docs/PDF_CONFORMANCE.md#performance--review--profiling-notes)).
+[method](./docs/PERFORMANCE.md#review--profiling-notes)).
 
 **Coming from [MarkItDown](https://github.com/microsoft/markitdown)?**
 `pip install docling-rs`, swap one import —
@@ -66,7 +64,7 @@ curl -fsSL https://raw.githubusercontent.com/docling-project/docling.rs/master/s
 docling-rs example.pdf          # Markdown on stdout
 
 # or from crates.io; --cli puts the models where the installed binary looks
-cargo install docling-cli
+cargo install --locked docling-cli
 curl -fsSL https://raw.githubusercontent.com/docling-project/docling.rs/master/scripts/install/download_dependencies.sh | sh -s -- --cli
 
 pip install docling-rs          # Python — drop-in for docling's, MarkItDown's, Marker's and MinerU's APIs
@@ -84,6 +82,17 @@ the ONNX models (layout, OCR, TableFormer, Whisper; under 1 GB): `install.sh`,
 `python -c "import docling_rs; docling_rs.download_models()"` once; with `npm`
 or a checkout, run `download_dependencies.sh` where you convert
 ([details](#getting-the-ml-models)). Windows: [`docs/WINDOWS.md`](./docs/WINDOWS.md).
+
+**Depending on several docling.rs crates.** The crates are released together,
+and each one requires its siblings at the exact same version (`=X.Y.Z`). If
+your `Cargo.toml` lists `docling` and `docling-core` (or `docling-pdf`,
+`docling-asr`, `docling-onnx`), give them all the same version and upgrade them
+together (`cargo update -p docling -p docling-core`): a newer `docling-core`
+alone (`cargo update -p docling-core --precise …`, or a newer version in your
+manifest) fails to resolve. Older releases required their siblings with a
+caret, so an older `docling` can pick up a newer, incompatible `docling-core`
+and stop compiling: install the binaries with `cargo install --locked`, and
+pin `docling-core` to `docling`'s exact version in your own manifest.
 
 **▶ [Try it in your browser](https://docling-project.github.io/docling.rs/)**
 first — the converter as wasm, OCR included; nothing leaves your device.
@@ -191,9 +200,9 @@ warning.
 | Presentations | PPTX, PowerPoint 97–2003, ODP, OpenOffice / StarImpress |
 | Spreadsheets | XLSX, XLSB, Excel 97–2004, ODS, CSV / TSV, dBase, DIF, SYLK, Lotus 1-2-3, Quattro Pro, MS Works, Kingsoft `.et` |
 | Diagrams · Apple iWork | Visio, SVG, CGM (its text) · Pages, Numbers, Keynote |
-| PDF & images | PDF (layout, TableFormer, OCR), PNG, JPEG, TIFF, BMP, WebP, GIF, HEIC (opt-in), METS/GBS scans, DjVu |
-| XML · docling native | JATS, USPTO, XBRL, RIS (Austrian legal XML), DocLang · docling JSON, DocTags, DCLX |
-| Email · subtitles · mainframe | `.eml`, Outlook `.msg` · WebVTT · EBCDIC records through a COBOL copybook |
+| PDF & images | PDF (layout, TableFormer, OCR), PNG, JPEG, TIFF, BMP, WebP, GIF, HEIC, METS/GBS scans, DjVu |
+| XML · docling native | JATS, USPTO, XBRL, RIS (Austrian legal XML), DocLang, MediaWiki exports and wikitext (`.wiki`, gzip too) · docling JSON, DocTags, DCLX |
+| Email · notes · calendars · subtitles · mainframe | `.eml`, Outlook `.msg` · Box Notes (`.boxnote`) · iCalendar `.ics` (events, tasks, journal entries, free/busy) · WebVTT · EBCDIC records through a COBOL copybook, AFP / MO:DCA print streams |
 | Audio · video | WAV, MP3, M4A, AAC, OGG, FLAC; MP4, AVI, MOV, MKV, WebM, MPEG — local Whisper or Parakeet, plus scene frames from video; a YouTube watch URL — the video's title, description and caption transcript as timed items (`--asr-lang` picks the language) |
 
 Every extension, with what each backend does:
@@ -236,22 +245,26 @@ transcript only; `DOCLING_RS_DEBUG=1` shows the message.
 ## Conformance with Microsoft MarkItDown
 
 [MarkItDown](https://github.com/microsoft/markitdown) converts the same kinds
-of documents to Markdown for LLMs. Measured side by side — MarkItDown 0.1.9
-(`markitdown[all]`) and docling.rs master after 2.51.3 (release build), 4 vCPU,
-no GPU, 2026-10-25 — on this repository's test corpus and on MarkItDown's own
-OCR test set
+of documents to Markdown for LLMs. Measured side by side — MarkItDown 0.1.10
+(`markitdown[all]`) and docling.rs 2.100.1 (release build), 4 vCPU,
+no GPU, 2026-12-06 — on this repository's test corpus and (the 2026-10-25
+run, MarkItDown 0.1.9) on MarkItDown's own OCR test set
 ([`scripts/conformance/markitdown_compare.py`](./scripts/conformance/markitdown_compare.py)):
 
 | Corpus (files) | MarkItDown, warm | docling.rs, warm | Cold CLI call, MarkItDown / docling.rs | Word F1 | Table-cell recall | Heading recall |
 |---|---|---|---|---|---|---|
-| DOCX (38) | 9.32 s | **0.57 s** | 1360 / **31** ms | 0.93 / **1.00** | 0.81 / **1.00** | 0.78 / **1.00** |
-| PPTX (8) | 0.28 s | **0.04 s** | 1277 / **11** ms | 0.81 / **0.97** | 0.62 / **1.00** | 0.86 / **1.00** |
-| XLSX (14) | 2.44 s | **0.30 s** | 1472 / **14** ms | 0.60 / **0.95** | 0.78 / **0.98** | — ¹ |
-| HTML (32) | 0.53 s | **0.05 s** | 1248 / **11** ms | 0.98 / **1.00** | 0.88 / **1.00** | 0.96 / **1.00** |
-| CSV (9) | 0.07 s | **0.01 s** | 1250 / **6** ms | 1.00 / 1.00 | 0.78 / **1.00** | — |
-| EPUB (1) | 0.07 s | **0.02 s** | 1473 / **17** ms | 0.99 / **1.00** | — | 1.00 / 1.00 |
-| PDF (18), full layout + tables + OCR | **19.0 s** | 60.3 s | **1442** / 1652 ms | 0.63 / **0.997** | 0.31 / **0.94** | 0.00 / **0.91** |
-| PDF (18), text layer only (`--text-layer-only`) | 19.0 s | **0.8 s** | — | 0.63 / **0.97** | 0.31 / 0.00 | 0.00 / 0.00 |
+| DOCX (40) | 4.40 s (1 failed) | **0.42 s** | 691 / **20** ms | 0.93 / **1.00** | 0.82 / **1.00** | 0.79 / **1.00** |
+| PPTX (8) | 0.12 s (1 failed) | **0.02 s** | 624 / **6** ms | 0.80 / **0.97** | 0.55 / **1.00** | 0.86 / **1.00** |
+| XLSX (17) | 0.67 s | **0.15 s** | 660 / **7** ms | 0.61 / **0.94** | 0.75 / **1.00** | — ¹ |
+| HTML (32) | 0.24 s | **0.05 s** | 617 / **7** ms | 0.98 / **1.00** | 0.89 / **1.00** | 0.96 / **1.00** |
+| CSV (9) | 0.06 s | **0.01 s** | 568 / **4** ms | 1.00 / 1.00 | 0.78 / **1.00** | — |
+| EPUB (1) | 0.03 s | **0.01 s** | 608 / **11** ms | 0.99 / **1.00** | — | 1.00 / 1.00 |
+| PDF (21), full layout + tables + OCR | **11.2 s** | 39.7 s | **698** / 892 ms | 0.64 / **0.993** | 0.28 / **0.96** | 0.00 / **0.92** |
+| PDF (21), text layer only (`--text-layer-only`) | 11.2 s | **0.7 s** | — | 0.64 / **0.97** | 0.28 / 0.00 | 0.00 / 0.00 |
+
+A failed file scores 0. ¹ Not scored: the stored XLSX groundtruth still
+carries the `## <sheet name>` headings of an older docling, which neither
+docling today nor docling.rs writes.
 
 Accuracy is scored against Python docling's groundtruth, which favours
 docling.rs by construction; the timings do not depend on it. Text drawn into
@@ -304,21 +317,22 @@ a GPU. Method, caveats and the API map:
 images and Office files to Markdown and JSON for LLMs in four tiers — `flash`
 (text layer, no models), `basic` (ONNX layout / table / OCR models),
 `standard` and `advanced` (a vision-language model through llama.cpp).
-Measured side by side — MinerU 4.0.12 and docling.rs master after 2.51.3
-(release build), 4 vCPU, no GPU, 2026-10-25 — on this repository's test corpus
+Measured side by side — MinerU 4.3.0 and docling.rs 2.100.1
+(release build), 4 vCPU, no GPU, 2026-12-06 — on this repository's test corpus
 ([`scripts/conformance/mineru_compare.py`](./scripts/conformance/mineru_compare.py)):
 
 | Corpus (files) | MinerU `flash`, warm | MinerU `basic`, warm | docling.rs, warm | Cold CLI call, MinerU `flash` / `basic` / docling.rs | Peak RSS, MinerU `flash` / `basic` / docling.rs | Word F1 (`flash` / `basic` / docling.rs) | Table-cell recall | Heading recall |
 |---|---|---|---|---|---|---|---|---|
-| PDF (18), full layout + tables + OCR | 38.8 s | 190 s (+ 78 s model load) | **62.7 s** | 5.7 s / 11.1 s / **1.7 s** | 1.4 GB / 4.4 GB / 2.9 GB | 0.87 / 0.74 / **0.997** | 0.28 / 0.44 / **0.94** | 0.57 / 0.58 / **0.91** |
-| PDF (18), text layer only (`--text-layer-only`) | 38.8 s | — | **0.82 s** | — / — / — | — / — / 73 MB | 0.87 / — / **0.97** | 0.28 / — / 0.00 | 0.57 / — / 0.00 |
-| DOCX (38) | 4.36 s | flash only | **0.70 s** | 3331 ms / — / **23 ms** | 164 MB / — / **41 MB** | 0.97 / — / **1.00** | 0.82 / — / **1.00** | 0.96 / — / **1.00** |
-| PPTX (8) | 0.26 s (1 failed) | flash only | **0.02 s** | 3340 ms / — / **11 ms** | 110 MB / — / **20 MB** | 0.79 / — / **0.97** | 0.91 / — / **1.00** | 1.00 / — / 1.00 |
-| XLSX (14) | 1.00 s | flash only | **0.20 s** | 1519 ms / — / **13 ms** | 130 MB / — / **55 MB** | 0.83 / — / **0.95** | 0.77 / — / **0.98** | — ¹ |
-| HTML (32) | 1.07 s | flash only | **0.07 s** | 3039 ms / — / **9 ms** | 141 MB / — / **22 MB** | 0.94 / — / **1.00** | 0.80 / — / **1.00** | 0.96 / — / **1.00** |
-| EPUB (1) | 0.12 s | flash only | **0.03 s** | 3144 ms / — / **24 ms** | 89 MB / — / **19 MB** | 1.00 / 1.00 | — | 1.00 / 1.00 |
+| PDF (21), full layout + tables + OCR | 56.2 s | 142 s (+ 41 s model load) | **43.7 s** | 2.3 s / 4.6 s / **0.7 s** | 1.9 GB / 4.8 GB / 2.7 GB | 0.89 / 0.77 / **0.993** | 0.27 / 0.48 / **0.96** | 0.51 / 0.58 / **0.92** |
+| PDF (21), text layer only (`--text-layer-only`) | 56.2 s | — | **0.66 s** | — / — / — | — / — / 114 MB | 0.89 / — / **0.97** | 0.27 / — / 0.00 | 0.51 / — / 0.00 |
+| DOCX (40) | 2.21 s | flash only | **0.37 s** | 1389 ms / — / **24 ms** | 183 MB / — / **44 MB** | 0.96 / — / **1.00** | 0.83 / — / **1.00** | 0.97 / — / **1.00** |
+| PPTX (8) | 0.14 s (1 failed) | flash only | **0.02 s** | 1376 ms / — / **7 ms** | 113 MB / — / **21 MB** | 0.81 / — / **0.97** | 0.91 / — / **1.00** | 1.00 / — / 1.00 |
+| XLSX (17) | 0.66 s | flash only | **0.14 s** | 1217 ms / — / **9 ms** | 133 MB / — / **57 MB** | 0.78 / — / **0.94** | 0.75 / — / **1.00** | — ¹ |
+| HTML (32) | 0.58 s | flash only | **0.07 s** | 1311 ms / — / **9 ms** | 143 MB / — / **27 MB** | 0.94 / — / **1.00** | 0.81 / — / **1.00** | 0.96 / — / **1.00** |
+| EPUB (1) | 0.05 s | flash only | **0.01 s** | 1089 ms / — / **11 ms** | 92 MB / — / **21 MB** | 1.00 / 1.00 | — | 1.00 / 1.00 |
 
-A failed file scores 0. ¹ Only one XLSX groundtruth carries a heading.
+A failed file scores 0. ¹ Not scored: the stored XLSX groundtruth still
+carries the `## <sheet name>` headings of an older docling.
 
 Accuracy is scored against Python docling's groundtruth, which favours
 docling.rs by construction; the timings and memory do not depend on it.
@@ -330,34 +344,38 @@ model tier on CPU; its `standard` tier (a 1.2 B vision-language model through ll
 
 Every declarative format is compared against the live library — Markdown
 byte for byte, JSON structurally (every key and value but `origin`/`version`
-and re-encoded image bytes). Latest sweep, docling **2.142.1** with the
-docling-core 2.103.1 it locks, over its mirrored test corpus
+and re-encoded image bytes). Latest sweep, docling **2.156.0** with
+docling-core 2.109.0 (2026-12-06), over its mirrored test corpus
 (`scripts/conformance/full_conformance.py`; ✅ all = every file matches):
 
 | Format | Files | Markdown | JSON | Format | Files | Markdown | JSON |
 |---|---|---|---|---|---|---|---|
-| DOCX | 38 | ✅ all | ✅ all | iWork Pages | 1 | ✅ all | ✅ all |
-| HTML | 32 | 30 ³ | ✅ all | iWork Keynote | 5 | ✅ all | ✅ all |
-| PPTX | 8 | 7 ⁶ | 7 ⁶ | EBCDIC | 3 | ✅ all | ✅ all |
-| XLSX | 14 | 13 ² | 13 ² | JATS | 7 | 4 ⁴ | ✅ all |
-| ODF | 7 | ✅ all | ✅ all | DocLang | 15 | ✅ all | ✅ all |
+| DOCX | 40 | 38 ² | 38 ² | iWork Pages | 3 | ✅ all | ✅ all |
+| HTML | 32 | 31 ³ | ✅ all | iWork Keynote | 5 | ✅ all | ✅ all ⁷ |
+| PPTX | 8 | ✅ all | ✅ all | EBCDIC | 3 | ✅ all | ✅ all |
+| XLSX | 17 | ✅ all | ✅ all | JATS | 7 | 5 ⁴ | ✅ all |
+| ODF | 7 | ✅ all | ✅ all | DocLang | 15 | 14 ⁶ | 13 ⁶ |
 | CSV | 9 | ✅ all | ✅ all | AsciiDoc | 5 | ✅ all | ✅ all |
-| Markdown | 11 | ✅ all | 10 ⁵ | USPTO | 9 | ✅ all | ✅ all |
+| Markdown | 11 | 10 ⁵ | ✅ all | USPTO | 9 | ✅ all | ✅ all |
 | DeepSeek-OCR Markdown | 3 | ✅ all | n/a | EPUB | 1 | ✅ all | ✅ all |
 | WebVTT | 4 | ✅ all | ✅ all | LaTeX | 8 | ✅ all | 7 ¹ |
-| Email (`.eml`) | 2 | ✅ all | ✅ all |  |  |  |  |
+| Email (`.eml`) | 2 | ✅ all | ✅ all | XBRL | 3 | 1 ⁸ | 0 ⁸ |
 
 ¹ Deliberate: in `1706.03762` a `\multirow` / `\multicolumn` cell's `row_span` / `col_span` agree with its offsets, where upstream leaves them at 1 (docling#4817's LaTeX rewrite is ported in full, PDF figures rendered at 144 dpi like upstream's).
 
-² `xlsx_02_sample_sales_data`: 20 date cells print by docling PR #4628's number-format rules (#634), which the released docling does not apply yet.
+² Deliberate: `equations.docx` leaves out Word's hidden n-ary limits and writes `m:nor` runs as `\text{…}`; `docx_symbol_font_glyphs` maps five Wingdings lines to their Unicode glyphs.
 
-³ Deliberate: a table inside a list item stays a table after the item (upstream prints its grid right under the item line); two Wikipedia links keep docling-core 2.104's `%28`/`%29` escaping.
+³ Deliberate, whitespace only: a table inside a list item stays a table after the item, not at the item's content column.
 
-⁴ Whitespace only: a one-run footnote prints on its bullet, where docling 2.142 leaves the bullet empty and puts the text on the next line.
+⁴ Whitespace only: the blank lines upstream prints for a table's empty note items.
 
-⁵ Deliberate: a code span keeps its literal text (`&amp;`), which upstream decodes when a raw HTML block sends the file through its HTML backend.
+⁵ Deliberate: a code span keeps its literal `& < >`, which upstream's detour through its HTML backend turns into entities.
 
-⁶ Ahead of the release: `pptx_chart`'s 3-D column chart is read as a bar chart with its data, as docling `main` reads it since docling#4811 (after 2.142.1).
+⁶ Markdown, whitespace only: an inline formula in `equations` keeps one space at each side where upstream's has two. JSON, ahead of the release: a rich header cell keeps its `column_header` flag (docling-core#1116, after 2.109.0) in two files.
+
+⁷ Against upstream's committed groundtruth; the live library writes the float32 boxes widened (`708.9999694824219` for `709.0`) in four of the five.
+
+⁸ Open: the inline report's page tables (a space at each `ix:` fact boundary inside a cell) and one table of `grve_10q_htm` in the Markdown; a trailing boundary space in text-block runs in the JSON.
 
 The residuals, with the exact files: [`docs/MIGRATION.md`](./docs/MIGRATION.md).
 The PDF/image pipeline is pinned by a deterministic snapshot baseline and
@@ -390,7 +408,27 @@ Declarative formats hold 17–28 MB against docling's 750–780 MB (it imports
 torch even for them) and finish 200–890× sooner end to end; the PDF peaks at
 0.46 GB against 2.2 GB and converts 19× faster end to end. Where the time
 goes, and what was measured not to help:
-[`docs/PDF_CONFORMANCE.md`](./docs/PDF_CONFORMANCE.md#where-the-time-goes).
+[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#where-the-time-goes).
+
+### Independent benchmark: EvalMatch
+
+[EvalMatch](https://evalmatch.com/tasks/parse) measured docling.rs v2.100.1 on
+its 9-document Parse suite: a warm process, CPU only, with the default layout,
+table and OCR models. Its p50 of 247 ms is the lowest of every engine passing
+8/9 or more.
+
+| Engine (EvalMatch Parse, 9 docs) | Checks passed | p50 | p95 | $/1k |
+|---|---|---|---|---|
+| **docling.rs v2.100.1, CPU** | **8/9** | **247 ms** | **829 ms** | 0.00 |
+| strictparse v1.2 | 9/9 | 2,041 ms | 7,542 ms | 2.00 |
+| PyMuPDF4LLM, CPU | 8/9 | 503 ms | 1,572 ms | 0.00 |
+| Reducto extract | 8/9 | 2,360 ms | 3,993 ms | 15.00 |
+| Datalab Marker (cloud) | 8/9 | 4,549 ms | 8,732 ms | 5.50 |
+| LlamaParse agentic | 8/9 | 4,629 ms | 16,797 ms | 22.50 |
+
+With the page-header layer included the same run passes 9/9. These are
+EvalMatch's numbers on their hardware; the setup and the details are in
+[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#independent-benchmark-evalmatch-parse-dec-2026).
 
 ## Integration — using docling.rs from your language
 
@@ -545,3 +583,27 @@ conformance workflow, and the conventions a change is expected to follow.
 ## License
 
 MIT, matching upstream docling.
+
+The CID → Unicode tables in
+[`crates/docling-pdf/data/mapping-resources-pdf/`](./crates/docling-pdf/data/mapping-resources-pdf/)
+are Adobe's, under the BSD-3-Clause
+[`LICENSE.txt`](./crates/docling-pdf/data/mapping-resources-pdf/LICENSE.txt)
+there. The native builds compile them in (docling-pdf's `cid-collections`
+feature), so the published binaries carry that licence as
+`LICENSE-mapping-resources-pdf.txt`: the CLI and FFI archives and the Node.js
+packages next to the binary, the wheels in their `.dist-info/licenses/`
+(maturin includes `crates/docling-py/LICENSE-*`), the container images in
+`/usr/share/doc/docling.rs/`, and `install.sh` in its prefix. The wasm package
+and demo leave the tables out. A binary you build and redistribute yourself
+with the feature on needs the licence beside it too.
+
+The glyph-name tables are Adobe's as well. The
+[Adobe Glyph List](./crates/docling-pdf/data/adobe-glyph-list/) (BSD-3-Clause)
+is compiled into the native builds by docling-pdf's `glyph-list` feature, and
+the Symbol / ZapfDingbats encodings and standard-14 metrics in
+`symbol_fonts.rs` / `std14.rs` are derived from Adobe's Core 14 AFM files,
+which every build of the PDF text parser contains. One notice,
+[`LICENSE.txt`](./crates/docling-pdf/data/adobe-glyph-list/LICENSE.txt),
+covers both and travels as `LICENSE-adobe-glyph-list.txt` in the same places
+— plus the wasm package and the demo site, which leave the list out but carry
+the AFM-derived tables.

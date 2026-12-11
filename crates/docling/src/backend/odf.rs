@@ -66,6 +66,7 @@ impl Fmt {
             },
             code: false,
             formula: false,
+            hyperlink: None,
         }
     }
 }
@@ -84,6 +85,9 @@ struct StyleInfo {
     /// cancels an inherited one. `list_level` is ODF 1.3's `style:list-level`.
     list_style: Option<String>,
     list_level: Option<i64>,
+    /// `text:display` in the style's text properties (docling#5497):
+    /// `Some(true)` for `none`, Writer's Hidden font effect.
+    hidden: Option<bool>,
 }
 
 /// One list level's rendering: bullet vs numbered, its `start-value`, and the
@@ -248,6 +252,14 @@ pub(crate) fn convert_odf(
         }
         let styles_dom = Document::parse(&styles_xml).ok();
         let mut styles = parse_styles(&content_dom, styles_dom.as_ref());
+        // docling#5497: hidden spans, and hidden paragraphs in list items,
+        // table cells and notes, are cut out before either walk reads the
+        // body; the other hidden paragraphs go to the invisible layer.
+        let stripped = strip_hidden_text(&content_dom, &content, &styles);
+        drop(content_dom);
+        let content = stripped.unwrap_or(content);
+        let content_dom =
+            Document::parse(&content).map_err(|e| ConversionError::with_source("odf", e))?;
         styles.policy = policy.clone();
         if let Some(pkg) = pkg.as_mut() {
             styles.parts = Some(pkg.names().map(str::to_string).collect());
@@ -458,6 +470,90 @@ pub(super) fn slide_is_hidden(page: XmlNode, styles: &Styles) -> bool {
     attr(page, "style-name").is_some_and(|name| styles.hidden_pages.contains(name))
 }
 
+/// Whether `n` is in the text namespace — ODF's, or OpenOffice 1.x's
+/// (#215).
+fn in_text_ns(n: XmlNode) -> bool {
+    matches!(
+        n.tag_name().namespace(),
+        Some("urn:oasis:names:tc:opendocument:xmlns:text:1.0" | "http://openoffice.org/2000/text")
+    )
+}
+
+/// docling#5497's `_odf_hides_text`: whether a `text:p` / `text:h` /
+/// `text:span` / `text:a` is hidden by its style — the first style up the
+/// `style:parent-style-name` chain that sets `text:display` decides (`none`
+/// hides; Writer's Format > Character > Hidden).
+pub(super) fn hides_text(styles: &Styles, el: XmlNode) -> bool {
+    if !matches!(el.tag_name().name(), "p" | "h" | "span" | "a") || !in_text_ns(el) {
+        return false;
+    }
+    let mut name = attr(el, "style-name").map(str::to_string);
+    let mut seen = HashSet::new();
+    while let Some(n) = name {
+        if !seen.insert(n.clone()) {
+            break;
+        }
+        let Some(info) = styles.map.get(&n) else {
+            break;
+        };
+        if let Some(hidden) = info.hidden {
+            return hidden;
+        }
+        name = info.parent.clone();
+    }
+    false
+}
+
+/// docling#5497's `_detach_hidden_text`, as a rewrite of the part's XML:
+/// the byte ranges of the hidden text with no content layer of its own are
+/// cut out — a hidden span or link (unless its paragraph is hidden too: a
+/// hidden paragraph keeps its text, on the invisible layer), and a hidden
+/// paragraph or heading inside a list item, table cell or note (those text
+/// paths read it as shown text). Both walks then read the same text, as
+/// upstream's walk reads its edited DOM. `None` when nothing is hidden.
+fn strip_hidden_text(dom: &Document, xml: &str, styles: &Styles) -> Option<String> {
+    let body = dom
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("body"))?;
+    let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
+    for el in body.descendants().filter(|n| n.is_element()) {
+        if !hides_text(styles, el) {
+            continue;
+        }
+        let cut = match el.tag_name().name() {
+            "p" | "h" => el.ancestors().skip(1).any(|a| {
+                in_text_ns(a) && matches!(a.tag_name().name(), "list-item" | "note")
+                    || a.tag_name().name() == "table-cell"
+            }),
+            _ => !el
+                .ancestors()
+                .skip(1)
+                .find(|a| in_text_ns(*a) && matches!(a.tag_name().name(), "p" | "h"))
+                .is_some_and(|p| hides_text(styles, p)),
+        };
+        if cut {
+            cuts.push(el.range());
+        }
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    // Document order: a cut inside an earlier cut goes with it.
+    cuts.sort_by_key(|r| r.start);
+    let mut out = String::with_capacity(xml.len());
+    let mut at = 0;
+    for r in cuts {
+        if r.start < at {
+            continue;
+        }
+        out.push_str(&xml[at..r.start]);
+        at = r.end;
+    }
+    out.push_str(&xml[at..]);
+    Some(out)
+}
+
 /// Whether a `<text:section>` (or an index, #823) is hidden
 /// (`text:display="none"`, Writer's Format > Sections > Hide): its content
 /// is kept on the invisible layer (#753, docling#4860).
@@ -553,6 +649,7 @@ fn style_info(s: XmlNode) -> StyleInfo {
         info.underline = attr(tp, "text-underline-style")
             .or_else(|| attr(tp, "text-underline"))
             .map(|v| v != "none");
+        info.hidden = attr(tp, "display").map(|v| v == "none");
         info.script = attr(tp, "text-position").map(|v| {
             if v.starts_with("super") {
                 2
@@ -684,8 +781,18 @@ pub(super) fn hyperlink_from_href(href: Option<&str>) -> Option<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
     });
-    let Some(k) = scheme_len else {
-        return Some(href.to_string()); // relative target: kept as a path
+    // A one-letter scheme is a Windows drive (`C:\\docs\\page.html`), a path
+    // (docling#5462's `parse_hyperlink`).
+    let Some(k) = scheme_len.filter(|&k| k > 1) else {
+        // A relative target is kept as a path — unless `urlsplit` would
+        // still read a network location (`//host…`) and reject it.
+        if let Some(authority) = href.strip_prefix("//") {
+            let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+            if !brackets_parse(&authority[..end]) {
+                return None;
+            }
+        }
+        return Some(href.to_string());
     };
     let scheme = href[..k].to_ascii_lowercase();
     let rest = &href[k + 1..];
@@ -697,9 +804,10 @@ pub(super) fn hyperlink_from_href(href: Option<&str>) -> Option<String> {
     };
     let host_end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
     let (host, tail) = authority.split_at(host_end);
-    // An empty host (`http://`) or an unterminated IPv6 literal (`http://[::1`)
-    // is a malformed absolute URL: dropped, never guessed at.
-    if host.is_empty() || (host.starts_with('[') && !host.contains(']')) {
+    // An empty host (`http://`), an unterminated IPv6 literal (`http://[::1`)
+    // or any authority `urlsplit` / `AnyUrl` reject (docling#5384, #1164) is
+    // a malformed absolute URL: dropped, never guessed at.
+    if host.is_empty() || !authority_parses(host) {
         return None;
     }
     // pydantic's `AnyUrl` normalization: lower-cased scheme/host, and a bare
@@ -709,6 +817,132 @@ pub(super) fn hyperlink_from_href(href: Option<&str>) -> Option<String> {
         "{scheme}://{}{slash}{tail}",
         host.to_ascii_lowercase()
     ))
+}
+
+/// Whether `urlsplit` accepts the brackets of a network location: none at
+/// all, or one `[…]` host that is an IPv6 address or an IPvFuture
+/// (`v1.x`), right after any `user@`, followed by nothing or a `:port`.
+/// Python raises "Invalid IPv6 URL" otherwise (unbalanced brackets, text
+/// before the bracket, a bracketed name).
+fn brackets_parse(netloc: &str) -> bool {
+    if netloc.contains('[') != netloc.contains(']') {
+        return false;
+    }
+    let hostport = netloc.rsplit_once('@').map_or(netloc, |(_, h)| h);
+    if !hostport.contains('[') {
+        return true;
+    }
+    let Some(bracketed) = hostport.strip_prefix('[') else {
+        return false;
+    };
+    let Some((host, after)) = bracketed.split_once(']') else {
+        return false;
+    };
+    let ipv_future = host.strip_prefix(['v', 'V']).is_some_and(|rest| {
+        rest.split_once('.').is_some_and(|(hex, tail)| {
+            !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) && !tail.is_empty()
+        })
+    });
+    (host.parse::<std::net::Ipv6Addr>().is_ok() || ipv_future)
+        && (after.is_empty() || after.starts_with(':'))
+}
+
+/// Whether an absolute URL's authority (`user@host:port`) parses for
+/// docling: `urlsplit`'s bracket rules ([`brackets_parse`]), then pydantic's
+/// `AnyUrl` (the WHATWG parser of the `url` crate) — no IPvFuture host, no
+/// forbidden host code point (controls, space, `# / < > ? @ [ \ ] ^ |`),
+/// and a port of digits up to 65535.
+fn authority_parses(authority: &str) -> bool {
+    if !brackets_parse(authority) {
+        return false;
+    }
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(bracketed) => {
+            let (ip, after) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+            if ip.parse::<std::net::Ipv6Addr>().is_err() {
+                return false; // IPvFuture: `urlsplit` takes it, `AnyUrl` does not
+            }
+            (None, after.strip_prefix(':'))
+        }
+        None => match hostport.rsplit_once(':') {
+            Some((h, p)) => (Some(h), Some(p)),
+            None => (Some(hostport), None),
+        },
+    };
+    let port_ok = port.is_none_or(|p| {
+        p.is_empty()
+            || (p.chars().all(|c| c.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| n <= 65_535))
+    });
+    let host_ok = host.is_none_or(|h| {
+        !h.is_empty()
+            && !h
+                .chars()
+                .any(|c| c.is_control() || " #/<>?@[\\]^|".contains(c))
+    });
+    // A host whose last label is a number is an IPv4 address to the WHATWG
+    // parser, and one it rejects (`1.2.3.256`) fails `AnyUrl` (docling#5462).
+    let ipv4_ok = host.is_none_or(|h| !ends_in_number(h) || whatwg_ipv4(h));
+    port_ok && host_ok && ipv4_ok
+}
+
+/// One WHATWG IPv4 part: decimal, `0x` hex or `0`-led octal.
+fn ipv4_part(p: &str) -> Option<u64> {
+    if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+        return if hex.is_empty() {
+            Some(0)
+        } else {
+            u64::from_str_radix(hex, 16).ok()
+        };
+    }
+    if p.len() > 1 && p.starts_with('0') {
+        return u64::from_str_radix(&p[1..], 8).ok();
+    }
+    if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    p.parse().ok()
+}
+
+/// The WHATWG "ends in a number" check: the last label (a trailing dot
+/// dropped) is all digits or a `0x` hex number.
+fn ends_in_number(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or("");
+    (!last.is_empty() && last.chars().all(|c| c.is_ascii_digit()))
+        || last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Whether the WHATWG IPv4 parser accepts `host`: at most four parts, each
+/// a number, all but the last under 256, the last filling the rest.
+fn whatwg_ipv4(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 4 {
+        return false;
+    }
+    let Some(nums) = parts
+        .iter()
+        .map(|p| ipv4_part(p))
+        .collect::<Option<Vec<u64>>>()
+    else {
+        return false;
+    };
+    let (last, init) = nums.split_last().expect("one part at least");
+    init.iter().all(|&n| n <= 255) && *last < 256u64.pow(5 - nums.len() as u32)
+}
+
+/// Whether a link target of a text format is dropped (docling#5462's
+/// `parse_hyperlink`): an empty address, or one with a URL scheme that does
+/// not parse (`https://api.example.com:{port}/v1`, `http://1.2.3.256/x`) —
+/// the link text stays, without a target. A schemeless address is a path
+/// and always kept.
+pub(super) fn malformed_link(dest: &str) -> bool {
+    hyperlink_from_href(Some(dest)).is_none()
 }
 
 /// Collect runs from a paragraph/heading element (recursing spans).
@@ -1156,38 +1390,32 @@ fn wrap_last_commented(doc: &mut DoclingDocument, slots: Vec<usize>) {
     }
 }
 
-/// Merge adjacent same-format runs, serialize each (markers), join with spaces —
-/// docling-core's inline-group serialization (un-stripped, so spaces double up).
+/// Merge adjacent same-format runs, trim the paragraph's two ends
+/// (docling's `_normalize_odf_text_runs`, `trim_run_edges` since
+/// docling#3891), serialize each with its edge whitespace hoisted outside
+/// the markers, and concatenate — docling-core 2.106's inline group (#997).
+/// A hyperlink boundary is not special: its space stays in the run that
+/// owns it (`Watch [the example talk](…) for context.`).
 fn runs_to_text(mut runs: Vec<Run>) -> String {
     // merge adjacent same-fmt (and same-link) runs
     let mut merged: Vec<Run> = Vec::new();
-    for mut r in runs.drain(..) {
+    for r in runs.drain(..) {
         if let Some(last) = merged.last_mut() {
             if last.fmt == r.fmt && last.href == r.href {
                 last.text.push_str(&r.text);
                 continue;
             }
-            // docling's `_normalize_odf_text_runs`: a hyperlink boundary is a
-            // hard edge — the whitespace right at it is stripped so it doesn't
-            // double up with the separator the inline serializer inserts
-            // (`Watch [the example talk](…) for context.`).
-            if last.href != r.href {
-                last.text = last.text.trim_end().to_string();
-                r.text = r.text.trim_start().to_string();
-            }
         }
         merged.push(r);
     }
-    merged
+    docling_core::inline::trim_run_edges(merged, |r| r.text.as_str(), |r, t| r.text = t, |_| true)
         .iter()
-        .map(|r| serialize_run(&r.text, r.fmt, r.href.as_deref()))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        // docling's `_normalize_odf_text_runs` strips the paragraph at both ends
-        // (e.g. a leading `<text:line-break/>`), keeping only internal breaks.
-        .trim()
-        .to_string()
+        .map(|r| {
+            docling_core::inline::hoist(&r.text, |core| {
+                serialize_run(core, r.fmt, r.href.as_deref())
+            })
+        })
+        .collect()
 }
 
 /// The structured [`InlineRun`]s for a paragraph — one per format group, the
@@ -1230,9 +1458,20 @@ fn serialize_run(text: &str, fmt: Fmt, href: Option<&str>) -> String {
     if fmt.italic {
         s = format!("*{s}*");
     }
+    // The Markdown formatting fallback (#1205): `<u>`, then strikethrough,
+    // then `<sub>`/`<sup>`, docling-core's order.
+    s = docling_core::fallback::underline(s, fmt.underline);
     if fmt.strike {
         s = format!("~~{s}~~");
     }
+    s = docling_core::fallback::script(
+        s,
+        match fmt.script {
+            1 => docling_core::Script::Sub,
+            2 => docling_core::Script::Super,
+            _ => docling_core::Script::Baseline,
+        },
+    );
     // docling-core's Markdown `serialize_hyperlink`, applied after formatting.
     if let Some(href) = href {
         s = docling_core::hyperlink::markdown_link(&s, href);
@@ -1309,6 +1548,48 @@ pub(super) fn with_frame_display(
         i.display_size = frame_display(img);
         i
     })
+}
+
+/// docling#4752: a frame's `draw:plugin` video or audio is a track — the
+/// first picture the frame wrote since `from` (its preview) becomes the
+/// track's cover, a frame without one a coverless track (the item tree's
+/// `add_media_track` reads the same frame).
+fn slide_media_track(frame: XmlNode, doc: &mut DoclingDocument, from: usize) {
+    let Some(plugin) = frame.children().find(|c| c.has_tag_name("plugin")) else {
+        return;
+    };
+    let location = attr(plugin, "href").unwrap_or("").trim_start_matches("./");
+    if location.is_empty() {
+        return;
+    }
+    let Some(kind) = crate::backend::media::media_kind(attr(plugin, "mime-type"), location) else {
+        return;
+    };
+    if crate::backend::media::media_ref(kind, location).is_none() {
+        return;
+    }
+    let preview = (from..doc.nodes.len()).find(|&i| matches!(doc.nodes[i], Node::Picture { .. }));
+    match preview {
+        Some(i) => {
+            let Node::Picture { image, .. } = &doc.nodes[i] else {
+                return;
+            };
+            doc.nodes[i] = Node::TrackItem {
+                caption: None,
+                cover: image.clone(),
+                audio: None,
+                video: None,
+                children: Vec::new(),
+            };
+        }
+        None => doc.push(Node::TrackItem {
+            caption: None,
+            cover: None,
+            audio: None,
+            video: None,
+            children: Vec::new(),
+        }),
+    }
 }
 
 /// The picture node for a `<draw:image>`, or `None` when docling emits no
@@ -1461,6 +1742,23 @@ fn add_style_list_paragraph(
 }
 
 fn handle_block(
+    el: XmlNode,
+    styles: &Styles,
+    doc: &mut DoclingDocument,
+    list_level: u8,
+    counters: &mut Vec<u64>,
+) {
+    // docling#5497: a hidden paragraph or heading (its style's
+    // `text:display="none"`) is kept, like a hidden section, on the
+    // invisible layer — its pictures and text boxes with it.
+    let start = doc.nodes.len();
+    handle_shown_block(el, styles, doc, list_level, counters);
+    if hides_text(styles, el) {
+        hide_nodes_from(doc, start);
+    }
+}
+
+fn handle_shown_block(
     el: XmlNode,
     styles: &Styles,
     doc: &mut DoclingDocument,
@@ -2008,6 +2306,7 @@ fn push_odf_list_item(
         level: depth,
         marker,
         location: None,
+        split: None,
         dclx,
         href: None,
         layer: None,
@@ -2032,6 +2331,14 @@ fn is_plain_number_marker(marker: &str) -> bool {
 // ---------------------------------------------------------------- tables
 
 fn parse_table(table: XmlNode, styles: &Styles) -> Option<Table> {
+    parse_table_as(table, styles, true)
+}
+
+/// [`parse_table`], with `styled_rich` choosing whether a styled run alone
+/// makes a cell rich (docling#4809). A table nested in a rich cell is
+/// flattened to its cells' plain text, as upstream prints it, so it is
+/// parsed without that rule.
+fn parse_table_as(table: XmlNode, styles: &Styles, styled_rich: bool) -> Option<Table> {
     // Only rows of *this* table — `descendants()` would also pull in the rows of
     // any nested table (which a rich cell renders on its own).
     let tr_rows: Vec<XmlNode> = table
@@ -2050,13 +2357,18 @@ fn parse_table(table: XmlNode, styles: &Styles) -> Option<Table> {
     // `covered-table-cell` for every spanned-over position, so col/row spans need
     // no extra bookkeeping: the anchor carries the text and the covered cells are
     // blank — exactly docling's grid.
+    // The repetitions this table keeps (#1172): its trailing empty cells
+    // are dropped, the rest fit the repeat budget — a table's own here, since
+    // a text document's tables are not a workbook. A trailing empty cell
+    // repeated 10^9 times sized a 24 GB grid.
+    let (repeats, _) = fit_repeats(table, &mut max_repeated_cells());
     let cells_of = |tr: &XmlNode| -> Vec<(bool, usize)> {
         tr.children()
             .filter(|c| c.has_tag_name("table-cell") || c.has_tag_name("covered-table-cell"))
             .map(|c| {
                 (
                     c.has_tag_name("covered-table-cell"),
-                    repeat(c, "number-columns-repeated"),
+                    repeats.get(c, "number-columns-repeated"),
                 )
             })
             .collect()
@@ -2069,6 +2381,10 @@ fn parse_table(table: XmlNode, styles: &Styles) -> Option<Table> {
     if num_cols == 0 {
         return None;
     }
+    // The grid is dense: one wide row widens every row. It stays within
+    // docling-core's table cell cap (`DOCLING_RS_MAX_TABLE_CELLS`), the
+    // columns past it cut.
+    let num_cols = dense_table_width(num_cols, tr_rows.len());
 
     // The text grid plus the OTSL span overlay. ODF marks a span on its anchor
     // (`number-columns-spanned`/`number-rows-spanned`) and emits an explicit
@@ -2090,15 +2406,15 @@ fn parse_table(table: XmlNode, styles: &Styles) -> Option<Table> {
             .children()
             .filter(|c| c.has_tag_name("table-cell") || c.has_tag_name("covered-table-cell"))
         {
-            let reps = repeat(tc, "number-columns-repeated");
+            let reps = repeats.get(tc, "number-columns-repeated");
             if tc.has_tag_name("covered-table-cell") {
                 // A covered position: its continuation kind is set by the anchor
                 // whose rectangle reaches it; here we only advance the column.
                 ci = (ci + reps).min(num_cols);
                 continue;
             }
-            let text = cell_text(tc, styles);
-            let cell_nodes = cell_blocks_of(tc, styles);
+            let text = cell_text(tc, styles, styled_rich);
+            let cell_nodes = cell_blocks_of(tc, styles, styled_rich);
             any_rich |= !cell_nodes.is_empty();
             let cspan = repeat(tc, "number-columns-spanned");
             let rspan = repeat(tc, "number-rows-spanned");
@@ -2152,6 +2468,8 @@ fn parse_table(table: XmlNode, styles: &Styles) -> Option<Table> {
             .collect()
     });
     Some(Table {
+        footnotes: Vec::new(),
+        footnotes_as_runs: false,
         rows,
         location: None,
         structure: Some(TableStructure {
@@ -2166,6 +2484,7 @@ fn parse_table(table: XmlNode, styles: &Styles) -> Option<Table> {
         cells: None,
         caption_parent: Default::default(),
         caption_location: None,
+        document_index: false,
     })
 }
 
@@ -2188,8 +2507,8 @@ fn data_bounds(grid: &[Vec<String>]) -> Option<(usize, usize, usize, usize)> {
 /// tables or images) renders its full block content — formatting kept — flattened
 /// to a single line; a *plain* cell renders its unformatted text. Mirrors
 /// docling's `_odf_cell_is_rich` / `_odf_cell_text` split.
-fn cell_text(tc: XmlNode, styles: &Styles) -> String {
-    if is_rich_cell(tc, styles) {
+fn cell_text(tc: XmlNode, styles: &Styles, styled_rich: bool) -> String {
+    if is_rich_cell_as(tc, styles, styled_rich) {
         rich_cell_markdown(tc, styles)
     } else {
         plain_cell_text(tc)
@@ -2201,8 +2520,8 @@ fn cell_text(tc: XmlNode, styles: &Styles) -> String {
 /// document body (so lists, headings, paragraphs with inline runs and nested
 /// tables all render through the same code). Empty for a plain cell, whose flat
 /// [`cell_text`] the serializer uses instead. Markdown/JSON never consult this.
-fn cell_blocks_of(tc: XmlNode, styles: &Styles) -> Vec<Node> {
-    if !is_rich_cell(tc, styles) {
+fn cell_blocks_of(tc: XmlNode, styles: &Styles, styled_rich: bool) -> Vec<Node> {
+    if !is_rich_cell_as(tc, styles, styled_rich) {
         return Vec::new();
     }
     let mut sub = DoclingDocument::new("");
@@ -2217,6 +2536,10 @@ fn cell_blocks_of(tc: XmlNode, styles: &Styles) -> Vec<Node> {
 /// value (`office:value-type`) — presentation tables never type their cells, so
 /// their text cells are all rich (docling's `cell.value is None` clause).
 pub(super) fn is_rich_cell(tc: XmlNode, styles: &Styles) -> bool {
+    is_rich_cell_as(tc, styles, true)
+}
+
+fn is_rich_cell_as(tc: XmlNode, styles: &Styles, styled_rich: bool) -> bool {
     if cell_has_image(tc) {
         return true;
     }
@@ -2237,7 +2560,23 @@ pub(super) fn is_rich_cell(tc: XmlNode, styles: &Styles) -> bool {
             _ => {}
         }
     }
-    non_empty_paragraphs > 1 || (attr(tc, "value-type").is_none() && non_empty_paragraphs > 0)
+    non_empty_paragraphs > 1
+        || (attr(tc, "value-type").is_none() && non_empty_paragraphs > 0)
+        || (styled_rich && has_styled_run(tc, styles))
+}
+
+/// docling's `_odf_cell_has_styled_run` (docling#4809): a paragraph of the
+/// cell holds a run with formatting (bold, italic, strike, underline, a
+/// script) or a hyperlink — so a one-paragraph typed cell such as
+/// `H<sub>2</sub>O` keeps its runs as a rich cell instead of flattening to
+/// plain text. A span whose style sets no formatting stays plain.
+fn has_styled_run(tc: XmlNode, styles: &Styles) -> bool {
+    tc.children().filter(|c| c.has_tag_name("p")).any(|p| {
+        let mut runs = Vec::new();
+        collect_runs(p, styles, Fmt::default(), &mut runs);
+        runs.iter()
+            .any(|r| r.fmt != Fmt::default() || r.href.is_some())
+    })
 }
 
 /// A cell/paragraph holding a bitmap image (`<draw:image>`).
@@ -2254,14 +2593,32 @@ pub(super) fn table_has_content(table: XmlNode) -> bool {
 }
 
 /// A plain cell's text: its paragraphs' unformatted text, blank-line-joined
-/// (docling's `str(cell.value)` — subscripts inline, no Markdown markers).
+/// (docling's `str(cell.value)` — subscripts inline, no Markdown markers),
+/// each paragraph's lines stripped as docling's cleaned lines are and the
+/// item tree's cell text is (#1171, docling#5232: a string cell's
+/// ` Column A` reads `Column A` — the flat walk kept the space).
 pub(super) fn plain_cell_text(tc: XmlNode) -> String {
-    tc.children()
+    let text = tc
+        .children()
         .filter(|c| c.has_tag_name("p") || c.has_tag_name("h"))
-        .map(para_plain_text)
+        .map(|p| {
+            para_plain_text(p)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    if text.trim().is_empty() {
+        // docling#5232 (#1171): the typed value only without text.
+        if let Some(value) = typed_value_text(tc).filter(|v| !v.is_empty()) {
+            return value;
+        }
+    }
+    text
 }
 
 /// A paragraph's unformatted text, expanding `<text:s>`/`<text:tab>`/
@@ -2318,7 +2675,7 @@ fn rich_cell_markdown(tc: XmlNode, styles: &Styles) -> String {
             }
             "table" => {
                 prev_state = None;
-                if let Some(table) = parse_table(child, styles) {
+                if let Some(table) = parse_table_as(child, styles, false) {
                     let text = table
                         .rows
                         .iter()
@@ -2351,9 +2708,12 @@ fn rich_cell_markdown(tc: XmlNode, styles: &Styles) -> String {
 // ---------------------------------------------------------------- spreadsheet
 
 fn walk_spreadsheet(sheet: XmlNode, styles: &Styles, doc: &mut DoclingDocument) {
+    // One repeat budget for the workbook's sheets, in order (#1172).
+    let mut remaining = max_repeated_cells();
     for table in sheet.children().filter(|c| c.has_tag_name("table")) {
         let start = doc.nodes.len();
-        add_ods_sheet(table, styles, doc);
+        let repeats = fit_sheet_repeats(table, &mut remaining);
+        add_ods_sheet(table, styles, doc, &repeats);
         // A hidden sheet (`table:display="false"`) is kept on the invisible
         // layer, as the JSON tree has it (#753).
         if attr(table, "display") == Some("false") {
@@ -2392,10 +2752,10 @@ fn hide_nodes_from(doc: &mut DoclingDocument, start: usize) {
 /// `_find_data_tables_in_sheet` (strict `gap_tolerance = 0` flood fill, singleton
 /// cells kept as 1×1 tables). Numeric columns right-align via the shared table
 /// serializer.
-fn add_ods_sheet(table: XmlNode, styles: &Styles, doc: &mut DoclingDocument) {
+fn add_ods_sheet(table: XmlNode, styles: &Styles, doc: &mut DoclingDocument, repeats: &Repeats) {
     // Build a sparse content grid: (row, col) → cell text, expanding
-    // `number-{rows,columns}-repeated` (empty repeats only advance the index, so a
-    // sheet padded to millions of empty cells stays cheap).
+    // `number-{rows,columns}-repeated` by the copies the workbook's repeat
+    // budget keeps (`repeats`, #1172); empty repeats only advance the index.
     let mut cells: HashMap<(usize, usize), String> = HashMap::new();
     // docling#4992: the rows holding a value, and the blank merged ranges
     // (inclusive row/column bounds) — see below.
@@ -2403,7 +2763,7 @@ fn add_ods_sheet(table: XmlNode, styles: &Styles, doc: &mut DoclingDocument) {
     let mut blank_spans: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut row_idx = 0usize;
     for row in table.children().filter(|c| c.has_tag_name("table-row")) {
-        let rrep = repeat(row, "number-rows-repeated");
+        let rrep = repeats.get(row, "number-rows-repeated");
         let mut row_cells: Vec<(usize, String)> = Vec::new();
         let mut col_idx = 0usize;
         let mut row_has_content = false;
@@ -2412,11 +2772,12 @@ fn add_ods_sheet(table: XmlNode, styles: &Styles, doc: &mut DoclingDocument) {
             .children()
             .filter(|c| c.has_tag_name("table-cell") || c.has_tag_name("covered-table-cell"))
         {
-            let crep = repeat(cell, "number-columns-repeated");
+            let crep = repeats.get(cell, "number-columns-repeated");
             let covered = cell.has_tag_name("covered-table-cell");
             // A cell holding a picture is a rich cell: its blocks, picture
-            // included, as in the JSON tree (#758).
-            let text = if cell_has_image(cell) {
+            // included, as in the JSON tree (#758); so is one with a styled
+            // or linked run (docling#4809), which keeps its Markdown markers.
+            let text = if cell_has_image(cell) || has_styled_run(cell, styles) {
                 rich_cell_markdown(cell, styles)
             } else {
                 ods_cell_text(cell)
@@ -2427,8 +2788,8 @@ fn add_ods_sheet(table: XmlNode, styles: &Styles, doc: &mut DoclingDocument) {
                 let rows = repeat(cell, "number-rows-spanned");
                 let cols = repeat(cell, "number-columns-spanned");
                 if rows > 1 || cols > 1 {
-                    for r in 0..rrep.min(1024) {
-                        for c in 0..crep.min(1024) {
+                    for r in 0..rrep {
+                        for c in 0..crep {
                             let (top, left) = (row_idx + r, col_idx + c * cols);
                             blank_spans.push((top, top + rows - 1, left, left + cols - 1));
                         }
@@ -2437,21 +2798,21 @@ fn add_ods_sheet(table: XmlNode, styles: &Styles, doc: &mut DoclingDocument) {
             }
             if !text.is_empty() || covered {
                 row_has_content = true;
-                for c in 0..crep.min(1024) {
+                for c in 0..crep {
                     row_cells.push((col_idx + c, text.clone()));
                 }
             }
             col_idx += crep;
         }
         if row_has_content {
-            for r in 0..rrep.min(1024) {
+            for r in 0..rrep {
                 for (c, text) in &row_cells {
                     cells.insert((row_idx + r, *c), text.clone());
                 }
             }
         }
         if row_has_value {
-            rows_with_values.extend(row_idx..row_idx + rrep.min(1024));
+            rows_with_values.extend(row_idx..row_idx + rrep);
         }
         row_idx += rrep;
     }
@@ -2543,6 +2904,8 @@ pub(crate) fn emit_sheet_regions(
                 })
                 .collect();
             doc.push(Node::Table(Table {
+                footnotes: Vec::new(),
+                footnotes_as_runs: false,
                 rows,
                 location: None,
                 structure: None,
@@ -2551,12 +2914,160 @@ pub(crate) fn emit_sheet_regions(
                 caption: None,
                 caption_parent: Default::default(),
                 caption_location: None,
+                document_index: false,
             }));
         }
     }
 }
 
 /// A `number-*-repeated` attribute, at least 1.
+/// docling's `OdsBackendOptions.max_repeated_cells` (docling#5485, #1172):
+/// the cells `table:number-rows-repeated` / `number-columns-repeated` may add
+/// to a workbook beyond those written in the file — `DOCLING_RS_ODS_MAX_REPEATED_CELLS`,
+/// 100 000 by default. An 833-byte ODS of 16 rows × 1024 repeats aborted on a
+/// 1.4 GB allocation.
+pub(super) fn max_repeated_cells() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        docling_core::env::parse("DOCLING_RS_ODS_MAX_REPEATED_CELLS").unwrap_or(100_000)
+    })
+}
+
+/// The copies each repeated row and cell of a table keeps — docling's
+/// `_OdfRepeatBudget.fit`, after odfdo's `rstrip(aggressive=True)`. A
+/// row or cell absent from the plan keeps its declared count.
+#[derive(Default)]
+pub(super) struct Repeats(HashMap<roxmltree::NodeId, usize>);
+
+impl Repeats {
+    /// `node`'s kept count of its `name` repetition.
+    pub(super) fn get(&self, node: XmlNode, name: &str) -> usize {
+        self.0
+            .get(&node.id())
+            .copied()
+            .unwrap_or_else(|| repeat(node, name))
+    }
+}
+
+/// A dense table grid's width within docling-core's cell cap
+/// (`DOCLING_RS_MAX_TABLE_CELLS`), warning when columns are cut.
+pub(super) fn dense_table_width(width: usize, height: usize) -> usize {
+    let cap = (docling_core::limits::max_table_cells() / height.max(1)).max(1);
+    if width > cap {
+        eprintln!(
+            "docling: a {height} × {width} table exceeds DOCLING_RS_MAX_TABLE_CELLS ({}); \
+             columns past {cap} dropped",
+            docling_core::limits::max_table_cells()
+        );
+        return cap;
+    }
+    width
+}
+
+/// Whether a spreadsheet cell holds anything the readers keep: a covered
+/// position, a value, a span, any child element. odfdo's aggressive
+/// `rstrip` removes the others when they trail.
+fn repeat_cell_has_content(cell: XmlNode) -> bool {
+    cell.has_tag_name("covered-table-cell")
+        || cell.children().any(|c| c.is_element())
+        || cell.attributes().any(|a| {
+            a.name().ends_with("value")
+                || a.name() == "number-columns-spanned"
+                || a.name() == "number-rows-spanned"
+        })
+}
+
+/// Fit one table's repetitions into `remaining` (docling#5485, #1172), the
+/// budget a workbook's sheets share in order. Trailing empty rows, and each
+/// row's trailing empty cells, are dropped first and cost nothing — what
+/// LibreOffice pads a sheet towards its full grid with. Every other
+/// repetition keeps `1 + min(n - 1, remaining / cost)` copies: a cell's
+/// copies cost one cell each, a row's its width. Over budget a repetition
+/// keeps the copies that fit, then one; the cells written in the file are
+/// always kept, and the index advances only by the kept copies, so what
+/// follows a cut repetition stays beside it. Returns the plan and the
+/// declared cells it removed.
+pub(super) fn fit_repeats(table: XmlNode, remaining: &mut usize) -> (Repeats, u64) {
+    let mut plan = HashMap::new();
+    let mut removed = 0u64;
+    let rows: Vec<XmlNode> = table
+        .descendants()
+        .filter(|n| {
+            n.has_tag_name("table-row")
+                && n.ancestors().find(|a| a.has_tag_name("table")) == Some(table)
+        })
+        .collect();
+    fn cells_of<'a, 'i>(row: XmlNode<'a, 'i>) -> Vec<XmlNode<'a, 'i>> {
+        row.children()
+            .filter(|c| c.has_tag_name("table-cell") || c.has_tag_name("covered-table-cell"))
+            .collect()
+    }
+    let last_row = rows
+        .iter()
+        .rposition(|&r| cells_of(r).into_iter().any(repeat_cell_has_content));
+    fn fit(
+        plan: &mut HashMap<roxmltree::NodeId, usize>,
+        node: XmlNode,
+        name: &str,
+        cost: usize,
+        remaining: &mut usize,
+    ) -> usize {
+        let declared = repeat(node, name);
+        if declared <= 1 {
+            return declared;
+        }
+        let cost = cost.max(1);
+        let kept = 1 + (declared - 1).min(*remaining / cost);
+        *remaining -= (kept - 1) * cost;
+        if kept < declared {
+            plan.insert(node.id(), kept);
+        }
+        kept
+    }
+    for (i, &row) in rows.iter().enumerate() {
+        let cells = cells_of(row);
+        if last_row.is_none_or(|l| i > l) {
+            // Trailing: stripped, free.
+            plan.insert(row.id(), 1);
+            for c in cells {
+                plan.insert(c.id(), 1);
+            }
+            continue;
+        }
+        let last_cell = cells.iter().rposition(|&c| repeat_cell_has_content(c));
+        let mut width = 0usize;
+        for (j, &cell) in cells.iter().enumerate() {
+            if last_cell.is_none_or(|l| j > l) {
+                plan.insert(cell.id(), 1);
+                continue;
+            }
+            let declared = repeat(cell, "number-columns-repeated");
+            let kept = fit(&mut plan, cell, "number-columns-repeated", 1, remaining);
+            removed += (declared - kept) as u64;
+            width += kept;
+        }
+        let declared = repeat(row, "number-rows-repeated");
+        let kept = fit(&mut plan, row, "number-rows-repeated", width, remaining);
+        removed += ((declared - kept) as u64).saturating_mul(width as u64);
+    }
+    (Repeats(plan), removed)
+}
+
+/// [`fit_repeats`] for one sheet, warning as docling does when it removed
+/// cells.
+pub(super) fn fit_sheet_repeats(table: XmlNode, remaining: &mut usize) -> Repeats {
+    let (plan, removed) = fit_repeats(table, remaining);
+    if removed > 0 {
+        eprintln!(
+            "docling: sheet {:?} repeats more cells than the limit of {} repeated cells \
+             (DOCLING_RS_ODS_MAX_REPEATED_CELLS); {removed} repeated cells were not converted",
+            attr(table, "name").unwrap_or(""),
+            max_repeated_cells()
+        );
+    }
+    plan
+}
+
 pub(super) fn repeat(node: XmlNode, name: &str) -> usize {
     attr(node, name)
         .and_then(|v| v.parse().ok())
@@ -2567,6 +3078,111 @@ pub(super) fn repeat(node: XmlNode, name: &str) -> usize {
 /// An ODS cell's plain text — its paragraphs' text, newline-joined (github tables
 /// are unescaped, matching docling's `_odf_cell_text` display).
 pub(super) fn ods_cell_text(cell: XmlNode) -> String {
+    let text = ods_cell_display_text(cell);
+    if text.is_empty() {
+        // docling#5232 (#1171): the typed value only for a cell that stores
+        // no text.
+        return typed_value_text(cell).unwrap_or_default();
+    }
+    text
+}
+
+/// A typed ODF cell's value as odfdo's `str(cell.value)` spells it — the
+/// text docling shows for a cell that stores no `text:p` (docling#5232,
+/// #1171): a number, percentage or currency as written, a whole number as
+/// an integer (`7`, `1e3` → `1000`, `1.50` stays); a date as Python's
+/// `date` / `datetime` (`2024-03-05`, `2024-03-05 10:30:00`); a time as a
+/// `timedelta` (`PT10H30M00S` → `10:30:00`); a boolean `True` / `False`; a
+/// string's `office:string-value`. `None` for an untyped cell or a value
+/// missing its attribute.
+pub(super) fn typed_value_text(cell: XmlNode) -> Option<String> {
+    match attr(cell, "value-type")? {
+        "float" | "percentage" | "currency" => {
+            let v = attr(cell, "value")?.trim();
+            let whole = v
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15);
+            Some(match whole {
+                Some(f) if v.contains(['.', 'e', 'E']) => format!("{}", f as i64),
+                _ => v.trim_start_matches('+').to_string(),
+            })
+        }
+        "date" => {
+            let v = attr(cell, "date-value")?.trim();
+            Some(match v.split_once('T') {
+                None => v.to_string(),
+                Some((date, time)) => {
+                    let time = if time.matches(':').count() == 1 {
+                        format!("{time}:00")
+                    } else {
+                        time.to_string()
+                    };
+                    format!("{date} {time}")
+                }
+            })
+        }
+        "time" => iso_duration_as_timedelta(attr(cell, "time-value")?.trim()),
+        "boolean" => Some(
+            if attr(cell, "boolean-value") == Some("true") {
+                "True"
+            } else {
+                "False"
+            }
+            .to_string(),
+        ),
+        "string" => Some(attr(cell, "string-value").unwrap_or("").to_string()),
+        _ => None,
+    }
+}
+
+/// An ISO-8601 duration (`PT10H30M00S`, `P1DT2H`) as Python's `timedelta`
+/// prints it: `10:30:00`, `1 day, 2:00:00`, fractions as microseconds.
+pub(super) fn iso_duration_as_timedelta(v: &str) -> Option<String> {
+    let negative = v.starts_with('-');
+    let body = v.trim_start_matches(['-', '+']).strip_prefix('P')?;
+    let (date, time) = body.split_once('T').unwrap_or((body, ""));
+    let mut secs = 0f64;
+    let mut num = String::new();
+    for (part, units) in [
+        (date, [('D', 86_400f64), ('\0', 0.0), ('\0', 0.0)]),
+        (time, [('H', 3_600.0), ('M', 60.0), ('S', 1.0)]),
+    ] {
+        for c in part.chars() {
+            if c.is_ascii_digit() || c == '.' || c == ',' {
+                num.push(if c == ',' { '.' } else { c });
+                continue;
+            }
+            let unit = units.iter().find(|(u, _)| *u == c)?.1;
+            secs += num.parse::<f64>().ok()? * unit;
+            num.clear();
+        }
+        if !num.is_empty() {
+            return None;
+        }
+    }
+    let micros = (secs * 1e6).round() as i64 * if negative { -1 } else { 1 };
+    let days = micros.div_euclid(86_400_000_000);
+    let rest = micros.rem_euclid(86_400_000_000);
+    let (h, m, s, us) = (
+        rest / 3_600_000_000,
+        rest / 60_000_000 % 60,
+        rest / 1_000_000 % 60,
+        rest % 1_000_000,
+    );
+    let mut out = String::new();
+    if days != 0 {
+        out = format!("{days} day{}, ", if days.abs() == 1 { "" } else { "s" });
+    }
+    out.push_str(&format!("{h}:{m:02}:{s:02}"));
+    if us != 0 {
+        out.push_str(&format!(".{us:06}"));
+    }
+    Some(out)
+}
+
+/// The text a spreadsheet cell displays: its non-blank `text:p` / `text:h`.
+fn ods_cell_display_text(cell: XmlNode) -> String {
     cell.children()
         .filter(|c| c.has_tag_name("p") || c.has_tag_name("h"))
         .map(|p| {
@@ -2719,16 +3335,28 @@ fn walk_slide(page: XmlNode, styles: &Styles, doc: &mut DoclingDocument) {
         if has_text {
             seen_text = true;
         }
-        if tag == "frame" {
-            walk_slide_frame(el, styles, doc, is_title);
-        } else {
-            walk_textbox_children(
-                el.children().filter(XmlNode::is_element),
-                styles,
-                doc,
-                is_title,
-            );
+        walk_slide_element(el, styles, doc, is_title);
+    }
+}
+
+/// `_walk_slide_element`: a frame, a text box — or a `draw:g` group, whose
+/// shapes, frames and nested groups are walked like the slide's own
+/// children, never as a title (docling#4747, #1170; a group used to be read
+/// as a text box, its shapes lost).
+fn walk_slide_element(el: XmlNode, styles: &Styles, doc: &mut DoclingDocument, is_title: bool) {
+    match el.tag_name().name() {
+        "g" => {
+            for child in el.children().filter(XmlNode::is_element) {
+                walk_slide_element(child, styles, doc, false);
+            }
         }
+        "frame" => walk_slide_frame(el, styles, doc, is_title),
+        _ => walk_textbox_children(
+            el.children().filter(XmlNode::is_element),
+            styles,
+            doc,
+            is_title,
+        ),
     }
 }
 
@@ -2772,6 +3400,7 @@ fn walk_slide_notes(notes: XmlNode, styles: &Styles, doc: &mut DoclingDocument) 
 /// chart's `ObjectReplacements/` preview is skipped once the chart itself is
 /// emitted), then text boxes.
 fn walk_slide_frame(frame: XmlNode, styles: &Styles, doc: &mut DoclingDocument, is_title: bool) {
+    let pictures_from = doc.nodes.len();
     let mut chart_count = 0usize;
     if let Some(obj) = frame.children().find(|c| c.has_tag_name("object")) {
         let name = attr(obj, "href").unwrap_or("").trim_start_matches("./");
@@ -2817,6 +3446,7 @@ fn walk_slide_frame(frame: XmlNode, styles: &Styles, doc: &mut DoclingDocument, 
             doc.push(node);
         }
     }
+    slide_media_track(frame, doc, pictures_from);
     for tb in frame.descendants().filter(|n| n.has_tag_name("text-box")) {
         walk_textbox_children(
             tb.children().filter(XmlNode::is_element),
@@ -2874,6 +3504,35 @@ pub(super) fn attr<'a>(node: XmlNode<'a, '_>, name: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    /// docling#5462 (#1300): `parse_hyperlink`'s cases — a bad port and a
+    /// host the WHATWG IPv4 parser rejects drop the link; a one-letter
+    /// scheme is a Windows drive path; numeric hosts it accepts stay.
+    #[test]
+    fn parse_hyperlink_rejects_bad_ports_and_ipv4_hosts() {
+        use super::{hyperlink_from_href as h, malformed_link};
+        assert_eq!(h(Some("https://api.example.com:{port}/v1")), None);
+        assert_eq!(h(Some("http://example.com:65536/")), None);
+        assert_eq!(h(Some("http://1.2.3.256/x")), None);
+        assert_eq!(h(Some("http://1.2.3.4.5/")), None);
+        assert_eq!(
+            h(Some("http://1.2.3.4/x")).as_deref(),
+            Some("http://1.2.3.4/x")
+        );
+        assert!(h(Some("http://0x7f.1/")).is_some());
+        assert!(h(Some("http://1.2.65535/")).is_some());
+        assert_eq!(
+            h(Some("http://v1.example.com/")).as_deref(),
+            Some("http://v1.example.com/")
+        );
+        assert_eq!(
+            h(Some("C:\\docs\\page.html")).as_deref(),
+            Some("C:\\docs\\page.html")
+        );
+        assert!(malformed_link(""));
+        assert!(malformed_link("  "));
+        assert!(!malformed_link("sub/page.html"));
+    }
+
     use super::*;
 
     /// Two cells a million rows and 16 000 columns apart: the region scan
@@ -3018,6 +3677,22 @@ mod tests {
             ("guide.odt#part", "[linked text](guide.odt#part)"),
             ("#part", "[linked text](#part)"),
             ("https://example.com", "[linked text](https://example.com/)"),
+            // docling#5384 (#1164): what `urlsplit` / `AnyUrl` reject.
+            ("https://[broken", "linked text"),
+            ("https://broken]", "linked text"),
+            ("https://[not-ipv6]/", "linked text"),
+            ("https://[v1.x]/", "linked text"),
+            ("https://exa mple.com/", "linked text"),
+            ("https://a b", "linked text"),
+            ("https://example.com:99999/", "linked text"),
+            ("https://example.com:8x/", "linked text"),
+            ("//[broken/x", "linked text"),
+            ("https://[::1]/", "[linked text](https://[::1]/)"),
+            (
+                "https://user@example.com:8080/p",
+                "[linked text](https://user@example.com:8080/p)",
+            ),
+            ("notes.odt", "[linked text](notes.odt)"),
         ] {
             assert_eq!(
                 odt_markdown(&format!(
@@ -3431,7 +4106,12 @@ mod tests {
         let dom = Document::parse(xml).unwrap();
         let table = dom.descendants().find(|n| n.has_tag_name("table")).unwrap();
         let mut doc = DoclingDocument::new("t");
-        add_ods_sheet(table, &parse_styles(&dom, None), &mut doc);
+        add_ods_sheet(
+            table,
+            &parse_styles(&dom, None),
+            &mut doc,
+            &Repeats::default(),
+        );
         let tables: Vec<&Table> = doc
             .nodes
             .iter()
@@ -3444,6 +4124,68 @@ mod tests {
         assert_eq!(tables[0].rows, vec![vec!["Title".to_string()]]);
         assert_eq!(tables[1].rows.len(), 2, "header + one data row");
         assert_eq!(tables[1].rows[0], vec!["H1".to_string(), "H2".to_string()]);
+    }
+
+    /// docling#5485 (#1172, `test_ods_repeated_content_is_limited`): a cell
+    /// `A` repeated 10,000,000 times — along a row or down a column — then
+    /// `end`, with a repeat budget of 100: one table of 101 `A`s and `end`
+    /// beside them. Each repeat was capped at 1024 copies and the index still
+    /// advanced by ten million, so `end` became a table of its own; a
+    /// trailing empty repeat costs nothing.
+    #[test]
+    fn repeated_content_is_limited() {
+        for rows in [true, false] {
+            let a = r#"<table:table-cell><text:p>A</text:p></table:table-cell>"#;
+            let end = r#"<table:table-cell><text:p>end</text:p></table:table-cell>"#;
+            let pad = r#"<table:table-cell table:number-columns-repeated="1000000000"/>"#;
+            let body = if rows {
+                format!(
+                    r#"<table:table-row table:number-rows-repeated="10000000">{a}{pad}</table:table-row><table:table-row>{end}</table:table-row><table:table-row table:number-rows-repeated="1048000"><table:table-cell/></table:table-row>"#
+                )
+            } else {
+                format!(
+                    r#"<table:table-row><table:table-cell table:number-columns-repeated="10000000"><text:p>A</text:p></table:table-cell>{end}{pad}</table:table-row>"#
+                )
+            };
+            let xml = format!(
+                r#"<root xmlns:table="t" xmlns:text="x"><table:table>{body}</table:table></root>"#
+            );
+            let dom = Document::parse(&xml).unwrap();
+            let table = dom.descendants().find(|n| n.has_tag_name("table")).unwrap();
+            let mut remaining = 100;
+            let (repeats, removed) = fit_repeats(table, &mut remaining);
+            assert_eq!(removed, 10_000_000 - 101, "rows: {rows}");
+            let mut doc = DoclingDocument::new("t");
+            add_ods_sheet(table, &parse_styles(&dom, None), &mut doc, &repeats);
+            let tables: Vec<&Table> = doc
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Table(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tables.len(), 1, "rows: {rows}");
+            let cells: Vec<&str> = tables[0]
+                .rows
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let mut want = vec!["A"; 101];
+            want.push("end");
+            assert_eq!(cells, want, "rows: {rows}");
+        }
+    }
+
+    /// An ODT table's trailing empty cell repeated 10^9 times sized a dense
+    /// 24 GB grid (#1172); it is dropped, as the spreadsheet's are.
+    #[test]
+    fn a_text_table_drops_its_trailing_empty_repeats() {
+        let t = table_of(
+            r#"<table:table xmlns:table="t" xmlns:text="x"><table:table-row><table:table-cell><text:p>A</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1000000000"/></table:table-row><table:table-row><table:table-cell><text:p>B</text:p></table:table-cell></table:table-row></table:table>"#,
+        );
+        assert_eq!(t.rows, [["A"], ["B"]]);
     }
 
     /// docling#4992: a blank merged row spanning the sheet only separates
@@ -3477,7 +4219,12 @@ mod tests {
             let dom = Document::parse(&xml).unwrap();
             let table = dom.descendants().find(|n| n.has_tag_name("table")).unwrap();
             let mut doc = DoclingDocument::new("t");
-            add_ods_sheet(table, &parse_styles(&dom, None), &mut doc);
+            add_ods_sheet(
+                table,
+                &parse_styles(&dom, None),
+                &mut doc,
+                &Repeats::default(),
+            );
             doc.nodes
                 .iter()
                 .filter_map(|n| match n {
@@ -3627,6 +4374,78 @@ mod tests {
     /// Flat ODF (#215): a single-file `<office:document>` converts without a
     /// zip envelope, and the in-DOM `<table:body>` style template earlier in
     /// document order does not shadow `<office:body>`.
+    /// #1298 (docling#5497): upstream's `test_odt_hidden_text_is_left_out`.
+    /// Hidden spans (own or inherited `text:display="none"`) are dropped; a
+    /// hidden paragraph or heading goes to the invisible layer; hidden text
+    /// in a list item or a table cell is dropped — in the Markdown and in
+    /// the JSON tree alike.
+    #[test]
+    fn hidden_text_is_left_out() {
+        let xml = r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+            xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">
+          <office:styles>
+            <style:style style:name="Hidden" style:family="text"><style:text-properties text:display="none"/></style:style>
+          </office:styles>
+          <office:automatic-styles>
+            <style:style style:name="T1" style:family="text"><style:text-properties text:display="none"/></style:style>
+            <style:style style:name="T2" style:family="text" style:parent-style-name="Hidden"><style:text-properties fo:font-weight="bold"/></style:style>
+            <style:style style:name="P1" style:family="paragraph" style:parent-style-name="Standard"><style:text-properties text:display="none"/></style:style>
+          </office:automatic-styles>
+          <office:body><office:text>
+            <text:p>Shown start.<text:span text:style-name="T1"> Hidden run.</text:span><text:span text:style-name="T2"> Hidden by parent style.</text:span> Shown end.</text:p>
+            <text:p text:style-name="P1">Hidden paragraph.</text:p>
+            <text:h text:outline-level="1" text:style-name="P1">Hidden heading</text:h>
+            <text:list><text:list-item><text:p>Item<text:span text:style-name="T1"> hidden</text:span></text:p></text:list-item></text:list>
+            <table:table table:name="Table1"><table:table-row>
+              <table:table-cell><text:p>Shown cell<text:span text:style-name="T1"> hidden</text:span></text:p></table:table-cell>
+              <table:table-cell><text:p>Shown paragraph</text:p><text:p text:style-name="P1">Hidden cell paragraph</text:p></table:table-cell>
+            </table:table-row></table:table>
+          </office:text></office:body></office:document>"#;
+        let source = SourceDocument::from_bytes(
+            "hidden.fodt",
+            crate::InputFormat::Odt,
+            xml.as_bytes().to_vec(),
+        );
+        let doc = OdfBackend.convert(&source).unwrap();
+        let md = doc.export_to_markdown();
+        assert!(
+            md.starts_with("Shown start. Shown end.\n\n- Item\n\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Shown cell") && md.contains("Shown paragraph"),
+            "{md}"
+        );
+        assert!(!md.contains("idden"), "{md}");
+        let v: serde_json::Value = serde_json::from_str(&doc.export_to_json()).unwrap();
+        let invisible: Vec<&str> = v["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["content_layer"] == "invisible")
+            .filter_map(|t| t["text"].as_str())
+            .collect();
+        assert_eq!(invisible, ["Hidden paragraph.", "Hidden heading"]);
+        let shown: Vec<&str> = v["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["content_layer"] != "invisible")
+            .filter_map(|t| t["text"].as_str())
+            .collect();
+        assert!(!shown.iter().any(|t| t.contains("idden")), "{shown:?}");
+        let cells: Vec<&str> = v["tables"][0]["data"]["table_cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect();
+        assert_eq!(cells, ["Shown cell", "Shown paragraph"]);
+    }
+
     #[test]
     fn flat_odf_single_file_converts() {
         let xml = r#"<office:document xmlns:office="o" xmlns:text="x" xmlns:table="t">

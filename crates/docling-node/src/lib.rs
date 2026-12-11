@@ -49,6 +49,14 @@ pub struct ConverterOptions {
     /// `text/plain` results as code blocks after their cell, image outputs
     /// as pictures).
     pub ipynb_outputs: Option<String>,
+    /// MediaWiki (#1301): how `<ref>` citations render — `"omit"`
+    /// (default), `"inline"` or `"list"` (numbered markers and a
+    /// References list).
+    pub mediawiki_references: Option<String>,
+    /// MediaWiki (#1301): keep bold formatting (default `true`).
+    pub mediawiki_preserve_bold: Option<bool>,
+    /// MediaWiki (#1301): keep italic formatting (default `true`).
+    pub mediawiki_preserve_italic: Option<bool>,
     /// Document metadata (#679): `"none"` (default, nowhere), `"json"` (a
     /// `metadata` object in the docling JSON) or `"frontmatter"` (YAML
     /// front matter at the top of the Markdown as well).
@@ -148,6 +156,11 @@ pub struct ConverterOptions {
     /// Keep each page's render as the JSON `pages[n].image` — docling's
     /// `generate_page_images` (#520). Default `false`.
     pub page_images: Option<bool>,
+    /// A PDF picture whose region holds exactly one embedded image with
+    /// nothing drawn over it gets that bitmap at native resolution (`dpi` 72)
+    /// instead of the render crop — docling's `use_embedded_picture_images`
+    /// (#1007). Default `false`.
+    pub use_embedded_picture_images: Option<bool>,
     /// Which OCR engine reads scanned pages (#460): `"ppocr"` (default, the
     /// built-in PP-OCRv3 recognizer) | `"tesseract"` (the system `tesseract`
     /// binary). Under Tesseract `ocrLang` is its language list — tessdata
@@ -156,6 +169,14 @@ pub struct ConverterOptions {
     /// Email (.eml/.msg): append an Attachments section — names and content
     /// types only, never the payload (#251). Default `false`.
     pub list_attachments: Option<bool>,
+    /// Email (.eml): append the events of its calendar invitations as a
+    /// Calendar section (docling#5357's `parse_calendar_invitations`).
+    /// Default `true`; `false` keeps a calendar body as text.
+    pub parse_calendar_invitations: Option<bool>,
+    /// How the Markdown renders underline and sub/superscript (docling-core's
+    /// `formatting_fallback_mode`, #1205): `"none"` (default) drops them,
+    /// `"html"` writes `<u>` / `<sub>` / `<sup>`. Markdown only.
+    pub formatting_fallback_mode: Option<String>,
     /// Omit empty cells from sparse XLSX/XLS table grids (#271; docling.rs
     /// extension). Default `false`.
     pub skip_empty_cells: Option<bool>,
@@ -190,13 +211,23 @@ pub struct ConverterOptions {
     /// `--pdf-password`), still read; set one of the two.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdf_password: Option<String>,
-    /// Skip TableFormer — tables come from the layout model's geometry
-    /// instead (the CLI's `--no-table-former`, #577). Default `false`.
+    /// Skip table structure (the CLI's `--no-table-former`, docling's
+    /// `do_table_structure=False`, #577). docling 2.150 emits an empty
+    /// table; the words stay text, each with its own box. Default `false`.
     pub no_table_former: Option<bool>,
+    /// Reconstruct table regions from the geometric grid — rows and columns
+    /// from the words' positions — without TableFormer (#1330): tables at
+    /// `noTableFormer`'s cost, where `noTableFormer` leaves the words as
+    /// text. Default `false`.
+    pub geometric_tables: Option<bool>,
     /// OCR every PDF page even when it carries an embedded text layer
     /// (docling's `force_full_page_ocr`) — for text layers that exist but lie.
     /// Default `false`.
     pub force_full_page_ocr: Option<bool>,
+    /// OCR only the PDF pages whose text layer a broken font mapping
+    /// produced — control / U+FFFD / private-use characters, mojibake Latin
+    /// (docling's `replace_broken_text_layer`, #1006). Default `false`.
+    pub replace_broken_text_layer: Option<bool>,
     /// Keep every detected picture as a picture: disable the demotion of
     /// uncaptioned dense-text "picture" regions into paragraphs (the escape
     /// hatch for image-extraction workflows, #173). Default `false`.
@@ -206,6 +237,10 @@ pub struct ConverterOptions {
     /// legal/outline numbering, then font style. Default `false` — headings
     /// then keep the flat detected level.
     pub heading_hierarchy: Option<bool>,
+    /// Mark PDF superscripts and subscripts as `formatting.script` runs
+    /// (docling's `script_position_options.enabled`, #1005). Default
+    /// `false`.
+    pub script_positions: Option<bool>,
     /// Classify every PDF/image picture with DocumentFigureClassifier
     /// (docling's `do_picture_classification`, #423): the 26-class prediction
     /// lands on the JSON picture item's `classification`. Needs
@@ -229,8 +264,9 @@ pub struct ConverterOptions {
     /// image placeholder, the JSON picture item carries `meta.description` +
     /// the `description` annotation, chunks include it. Needs the OCR models
     /// (`.models/ocr_rec*`, `ocr_det.onnx`; or Tesseract under `ocrEngine`);
-    /// with `skipOcr` / `textLayerOnly` it warns and reads nothing. PDF/image
-    /// pages are OCR'd by the pipeline itself. Default `false`.
+    /// with `skipOcr` / `textLayerOnly` it warns and reads nothing. A PDF
+    /// page with a text layer reads its pictures too (#1219); scanned
+    /// PDF/image pages are OCR'd by the pipeline itself. Default `false`.
     pub do_picture_ocr: Option<bool>,
     /// With `doPictureOcr`: only read the pictures the DocumentFigureClassifier
     /// labels as one of these comma-separated classes
@@ -249,6 +285,19 @@ pub struct ConverterOptions {
     /// enrichment pass (#645): slim JSON/DCLX, placeholder-only Markdown, the
     /// OCR text kept. Default `true`.
     pub keep_picture_images: Option<bool>,
+    /// Transcribe the video and audio a PPTX / ODP slide plays into its
+    /// track (#1286, docling's `do_media_conversion`): the ASR pipeline for
+    /// audio, the video pipeline for video (`asrModel` / `asrLang` apply);
+    /// a file that cannot be loaded or converted makes the result
+    /// `partial_success`. Default `false`.
+    pub convert_media: Option<bool>,
+    /// Hold the recording each track references — an audio or video input,
+    /// a slide's media file — so a DocLang archive (`dclx`) stores it as
+    /// `audio/N.*` / `video/N.*` (#1286). Default `false`.
+    pub keep_media: Option<bool>,
+    /// Store the input itself in a DocLang archive, as `source.<ext>`
+    /// (#1286). Default `false`.
+    pub keep_source: Option<bool>,
     /// Describe every picture — the embedded pictures of DOCX/PPTX/XLSX/
     /// HTML, a PDF's figures, video frames, an image input as a whole —
     /// through an OpenAI-compatible vision endpoint (#670); the answer is the
@@ -382,7 +431,9 @@ pub struct OutputOptions {
     /// `"latex"` (a complete LaTeX document, #317), `"html"` (a
     /// complete HTML document, docling-core's `HTMLDocSerializer`, #492 —
     /// pictures follow `imageMode` like Markdown) or `"pandoc"` (Pandoc's
-    /// JSON AST for `pandoc -f json`, #515 — pictures follow `imageMode`) or
+    /// JSON AST for `pandoc -f json`, #515 — pictures follow `imageMode`),
+    /// `"typst"` (Typst body markup, #1226 — pictures are placeholders unless
+    /// `imageMode` is `"referenced"`, which links `artifactsDir` files) or
     /// `"vtt"` (WebVTT subtitles, docling's `--to vtt`, #614: a cue per timed
     /// text item — an audio/video transcript's segments, a `.vtt` input's
     /// cues).
@@ -441,6 +492,14 @@ pub struct ConvertOptions {
     /// `text/plain` results as code blocks after their cell, image outputs
     /// as pictures).
     pub ipynb_outputs: Option<String>,
+    /// MediaWiki (#1301): how `<ref>` citations render — `"omit"`
+    /// (default), `"inline"` or `"list"` (numbered markers and a
+    /// References list).
+    pub mediawiki_references: Option<String>,
+    /// MediaWiki (#1301): keep bold formatting (default `true`).
+    pub mediawiki_preserve_bold: Option<bool>,
+    /// MediaWiki (#1301): keep italic formatting (default `true`).
+    pub mediawiki_preserve_italic: Option<bool>,
     /// Document metadata (#679): `"none"` (default), `"json"` or
     /// `"frontmatter"`.
     pub metadata: Option<String>,
@@ -502,12 +561,25 @@ pub struct ConvertOptions {
     /// Keep each page's render as the JSON `pages[n].image` — docling's
     /// `generate_page_images` (#520). Default `false`.
     pub page_images: Option<bool>,
+    /// A PDF picture whose region holds exactly one embedded image with
+    /// nothing drawn over it gets that bitmap at native resolution (`dpi` 72)
+    /// instead of the render crop — docling's `use_embedded_picture_images`
+    /// (#1007). Default `false`.
+    pub use_embedded_picture_images: Option<bool>,
     /// Which OCR engine reads scanned pages (#460): `"ppocr"` (default) |
     /// `"tesseract"`.
     pub ocr_engine: Option<String>,
     /// Email (.eml/.msg): append an Attachments section — names and content
     /// types only, never the payload (#251). Default `false`.
     pub list_attachments: Option<bool>,
+    /// Email (.eml): append the events of its calendar invitations as a
+    /// Calendar section (docling#5357's `parse_calendar_invitations`).
+    /// Default `true`; `false` keeps a calendar body as text.
+    pub parse_calendar_invitations: Option<bool>,
+    /// How the Markdown renders underline and sub/superscript (docling-core's
+    /// `formatting_fallback_mode`, #1205): `"none"` (default) drops them,
+    /// `"html"` writes `<u>` / `<sub>` / `<sup>`. Markdown only.
+    pub formatting_fallback_mode: Option<String>,
     /// Omit empty cells from sparse XLSX/XLS table grids (#271). Default
     /// `false`.
     pub skip_empty_cells: Option<bool>,
@@ -540,18 +612,29 @@ pub struct ConvertOptions {
     /// `--pdf-password`), still read; set one of the two.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdf_password: Option<String>,
-    /// Skip TableFormer — tables come from the layout model's geometry
-    /// instead (the CLI's `--no-table-former`, #577). Default `false`.
+    /// Skip table structure (the CLI's `--no-table-former`, docling's
+    /// `do_table_structure=False`, #577). docling 2.150 emits an empty
+    /// table; the words stay text, each with its own box. Default `false`.
     pub no_table_former: Option<bool>,
+    /// Reconstruct table regions from the geometric grid — rows and columns
+    /// from the words' positions — without TableFormer (#1330): tables at
+    /// `noTableFormer`'s cost, where `noTableFormer` leaves the words as
+    /// text. Default `false`.
+    pub geometric_tables: Option<bool>,
     /// OCR every PDF page even when it carries a text layer (docling's
     /// `force_full_page_ocr`). Default `false`.
     pub force_full_page_ocr: Option<bool>,
+    /// OCR only the pages whose text layer is broken (docling's
+    /// `replace_broken_text_layer`, #1006). Default `false`.
+    pub replace_broken_text_layer: Option<bool>,
     /// Keep every detected picture as a picture: disable text-panel demotion
     /// (#173). Default `false`.
     pub no_text_panels: Option<bool>,
     /// Infer PDF/image section-header levels after assembly (#302). Default
     /// `false`.
     pub heading_hierarchy: Option<bool>,
+    /// Mark PDF superscripts and subscripts (#1005). Default `false`.
+    pub script_positions: Option<bool>,
     /// Opt-in enrichment models (#423): picture classification, code rewrite
     /// + language, formula LaTeX. See [`ConverterOptions`]. Default `false`.
     pub do_picture_classification: Option<bool>,
@@ -564,6 +647,11 @@ pub struct ConvertOptions {
     pub picture_ocr_min_side: Option<u32>,
     pub picture_ocr_scale: Option<f64>,
     pub keep_picture_images: Option<bool>,
+    /// Slide media (#1286): transcribe it, hold it, keep the input in a
+    /// DocLang archive. See [`ConverterOptions`]. Defaults `false`.
+    pub convert_media: Option<bool>,
+    pub keep_media: Option<bool>,
+    pub keep_source: Option<bool>,
     /// Describe every picture — the embedded pictures of DOCX/PPTX/XLSX/
     /// HTML, a PDF's figures, video frames, an image input as a whole —
     /// through an OpenAI-compatible vision endpoint (#670); the answer is the
@@ -640,6 +728,11 @@ pub struct ConvertInput {
     /// Format id or extension (e.g. `"md"`, `"pdf"`, `".html"`). Omit to infer
     /// from an extension on `name`.
     pub format: Option<String>,
+    /// Where the bytes live on disk — a path or a `file:` URI (docling's
+    /// `source_uri`, docling#5017): a JATS figure or an HTML image next to
+    /// the original resolves under `imageSources: "local"`. The file need
+    /// not exist; `file:///` is refused with a warning.
+    pub source_uri: Option<String>,
 }
 
 /// One extracted image file, returned for the `referenced` image mode.
@@ -677,6 +770,14 @@ pub struct ConvertResult {
     /// `pdfReportRepairs` was on and the input is a PDF — `[]` for a
     /// well-formed file; absent otherwise.
     pub pdf_repairs: Option<Vec<PdfRepairItem>>,
+    /// Whether the conversion had the OCR it asked for (#1210):
+    /// `"available"`, or `"unavailable"` when the OCR model could not be
+    /// loaded and the conversion went on without it — scanned pages and
+    /// text inside images are then missing although the status is
+    /// `"success"`. Absent when nothing asked for OCR.
+    pub ocr_status: Option<String>,
+    /// The load error behind an `"unavailable"` `ocrStatus`.
+    pub ocr_unavailable_reason: Option<String>,
 }
 
 /// One repair the PDF reader made to read the input (#934).
@@ -838,6 +939,9 @@ enum OutputKind {
     /// Pandoc's JSON AST (#515), for `pandoc -f json`; pictures follow
     /// `imageMode` like the Markdown export.
     Pandoc,
+    /// Typst body markup (#1226); `imageMode: "referenced"` links the
+    /// pictures as files, every other mode is the placeholder.
+    Typst,
 }
 
 /// A Send-safe conversion result (raw bytes, no `Buffer`), so it can be produced
@@ -853,6 +957,7 @@ pub struct RawResult {
     errors: Vec<docling::ErrorItem>,
     redaction: Option<docling::RedactionReport>,
     pdf_repairs: Option<Vec<docling::PdfRepair>>,
+    ocr_status: Option<docling::OcrStatus>,
 }
 
 impl RawResult {
@@ -867,6 +972,11 @@ impl RawResult {
                 .redaction
                 .map(|r| r.counts.into_iter().map(|(k, v)| (k, v as u32)).collect()),
             pdf_repairs: self.pdf_repairs.map(pdf_repair_items),
+            ocr_status: self.ocr_status.as_ref().map(|s| s.as_str().to_string()),
+            ocr_unavailable_reason: match self.ocr_status {
+                Some(docling::OcrStatus::Unavailable { reason }) => Some(reason),
+                _ => None,
+            },
             images: self
                 .images
                 .into_iter()
@@ -1021,6 +1131,10 @@ fn render_doc(
     let (content, images) = match cfg.to {
         OutputKind::Json => (doc.export_to_json(), Vec::new()),
         OutputKind::Latex => (doc.export_to_latex(), Vec::new()),
+        OutputKind::Typst => doc.export_to_typst_with(&docling::typst::TypstExportOptions {
+            image_mode: cfg.image_mode,
+            artifacts_dir: cfg.artifacts_dir.clone(),
+        }),
         OutputKind::Text => (doc.export_to_text(), Vec::new()),
         OutputKind::Vtt => (doc.export_to_vtt(), Vec::new()),
         OutputKind::Html => match cfg.image_mode {
@@ -1051,6 +1165,7 @@ fn render_doc(
         errors,
         redaction,
         pdf_repairs: None,
+        ocr_status: None,
     }
 }
 
@@ -1111,6 +1226,7 @@ fn run_convert(source: SourceDocument, cfg: &ConvertConfig) -> Result<RawResult>
     let status = status_str(result.status);
     Ok(RawResult {
         pdf_repairs: result.pdf_repairs,
+        ocr_status: result.ocr_status,
         ..render_doc(
             result.document,
             cfg,
@@ -1162,6 +1278,15 @@ fn run_convert_archive(bytes: Vec<u8>, cfg: &ConvertConfig) -> Result<Vec<RawArc
 
 /// Load a [`SourceDocument`] from an in-memory [`ConvertInput`].
 fn source_from_input(input: ConvertInput) -> Result<SourceDocument> {
+    let source_uri = input.source_uri.clone();
+    let source = source_from_bytes(input)?;
+    Ok(match source_uri {
+        Some(uri) => source.with_source_uri(&uri),
+        None => source,
+    })
+}
+
+fn source_from_bytes(input: ConvertInput) -> Result<SourceDocument> {
     match &input.format {
         Some(f) => {
             let format = parse_format(f)?;
@@ -1695,9 +1820,14 @@ struct WarmPipelineConfig {
     /// The password of an encrypted PDF or Office document (#611, #625).
     password: Option<String>,
     no_table_former: bool,
+    geometric_tables: bool,
     force_full_page_ocr: bool,
+    replace_broken_text_layer: bool,
+    /// Read the text inside a text-layer PDF page's pictures (#1219).
+    picture_ocr: bool,
     no_text_panels: bool,
     heading_hierarchy: bool,
+    script_positions: bool,
     page_range: Option<(usize, usize)>,
     /// docling's `document_timeout` (#497).
     document_timeout: Option<std::time::Duration>,
@@ -1740,9 +1870,13 @@ fn warm_pipeline_config(o: &ConverterOptions) -> Result<WarmPipelineConfig> {
         text_layer_only: s.text_layer_only.unwrap_or_default(),
         password: s.password.clone(),
         no_table_former: s.no_table_former.unwrap_or(false),
+        geometric_tables: s.geometric_tables.unwrap_or(false),
         force_full_page_ocr: s.force_full_page_ocr.unwrap_or(false),
+        replace_broken_text_layer: s.replace_broken_text_layer.unwrap_or(false),
+        picture_ocr: s.do_picture_ocr.unwrap_or(false),
         no_text_panels: s.no_text_panels.unwrap_or(false),
         heading_hierarchy: s.heading_hierarchy.unwrap_or(false),
+        script_positions: s.script_positions.unwrap_or(false),
         page_range: s.page_range().map_err(option_err)?,
         document_timeout: s.document_timeout().map_err(option_err)?,
         ocr_engine: s.ocr_engine().map_err(option_err)?,
@@ -1811,11 +1945,15 @@ impl Pipeline {
             .no_ocr(warm.text_layer_only == docling::TextLayerOnly::On)
             .text_layer_auto(warm.text_layer_only == docling::TextLayerOnly::Auto)
             .no_table_former(warm.no_table_former)
+            .geometric_tables(warm.geometric_tables)
             .force_full_page_ocr(warm.force_full_page_ocr)
+            .replace_broken_text_layer(warm.replace_broken_text_layer)
+            .picture_ocr(warm.picture_ocr)
             .no_text_panels(warm.no_text_panels)
             .heading_hierarchy(docling::HeadingHierarchyOptions::enabled(
                 warm.heading_hierarchy,
             ))
+            .script_positions(warm.script_positions)
             .ocr_engine(warm.ocr_engine)
             .ocr_lang(warm.ocr_lang)
             .tesseract_lang(warm.tesseract_lang)
@@ -1825,6 +1963,7 @@ impl Pipeline {
             .keep_typography(warm.keep_typography)
             .images_scale(warm.images.scale)
             .generate_page_images(warm.images.page_images)
+            .use_embedded_picture_images(warm.images.embedded_pictures)
             .pages(warm.page_range)
             .document_timeout(warm.document_timeout)
             .enrichments(warm.enrich);
@@ -1978,6 +2117,8 @@ fn run_pipeline(
     let reporter = Arc::new(converter.reporter(1, &source.name, None));
     reporter.document_started();
     pipe.set_progress(reporter.page_hook());
+    // What an earlier conversion that failed half-way left (#1210).
+    let _ = pipe.take_ocr_status();
     // docling's PARTIAL_SUCCESS (#497): a spent budget leaves the pages done.
     let mut errors: Vec<docling::ErrorItem> = Vec::new();
     let converted = match source.format {
@@ -1996,6 +2137,7 @@ fn run_pipeline(
         _ => pipe.convert_image(&source.bytes, &source.name),
     };
     pipe.set_progress(None);
+    reporter.note_ocr_status(pipe.take_ocr_status());
     let mut doc = match converted {
         Ok(doc) => doc,
         Err(e) => {
@@ -2026,6 +2168,7 @@ fn run_pipeline(
     };
     Ok(RawResult {
         pdf_repairs,
+        ocr_status: reporter.take_ocr_status(),
         ..render_doc(
             doc,
             cfg,
@@ -2219,6 +2362,9 @@ pub struct ChunkOptions {
     /// Merge undersized peer chunks with the same headings (hybrid only).
     /// Default `true`, matching docling.
     pub merge_peers: Option<bool>,
+    /// Print tables as Markdown tables instead of docling's triplet
+    /// sentences (docling's `use_markdown_tables`, #1269). Default `false`.
+    pub use_markdown_tables: Option<bool>,
 }
 
 /// One chunk record — the analogue of docling's `DocChunk`.
@@ -2244,6 +2390,7 @@ struct ChunkConfig {
     tokenizer: Option<String>,
     max_tokens: usize,
     merge_peers: bool,
+    tables: docling::chunker::TableFormat,
 }
 
 fn build_chunk_config(options: Option<ChunkOptions>) -> Result<ChunkConfig> {
@@ -2263,6 +2410,9 @@ fn build_chunk_config(options: Option<ChunkOptions>) -> Result<ChunkConfig> {
         tokenizer: o.tokenizer,
         max_tokens: o.max_tokens.unwrap_or(256) as usize,
         merge_peers: o.merge_peers.unwrap_or(true),
+        tables: docling::chunker::TableFormat::from_markdown_flag(
+            o.use_markdown_tables.unwrap_or(false),
+        ),
     })
 }
 
@@ -2302,9 +2452,10 @@ fn run_chunker_with(
         .map_err(convert_err)?;
         HybridChunker::new(tok)
             .with_merge_peers(cfg.merge_peers)
+            .with_table_format(cfg.tables)
             .chunk_with(doc, &mut native_sink);
     } else {
-        HierarchicalChunker.chunk_with(doc, &mut native_sink);
+        HierarchicalChunker.chunk_with_format(doc, cfg.tables, &mut native_sink);
     }
     Ok(())
 }
@@ -2767,6 +2918,10 @@ pub fn supported_formats() -> Vec<String> {
         "xml",
         "ipynb",
         "feed",
+        "afp",
+        "boxnote",
+        "calendar",
+        "mediawiki",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -2810,11 +2965,12 @@ fn parse_output_kind(to: Option<&str>) -> Result<OutputKind> {
         Some("text") => Ok(OutputKind::Text),
         Some("html") => Ok(OutputKind::Html),
         Some("pandoc") => Ok(OutputKind::Pandoc),
+        Some("typst") => Ok(OutputKind::Typst),
         Some("vtt") => Ok(OutputKind::Vtt),
         Some(other) => Err(Error::new(
             Status::InvalidArg,
             format!(
-                "unknown `to` '{other}' (expected: markdown, json, html, text, latex, pandoc, vtt)"
+                "unknown `to` '{other}' (expected: markdown, json, html, text, latex, pandoc, typst, vtt)"
             ),
         )),
     }
@@ -2868,6 +3024,7 @@ fn parse_format(s: &str) -> Result<InputFormat> {
         "audio" => InputFormat::Audio,
         "video" => InputFormat::Video,
         "text" | "plain" => InputFormat::Text,
+        "mediawiki" => InputFormat::MediaWiki,
         _ => {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -3110,6 +3267,7 @@ mod tests {
             ocr_scale: Some(3.0),
             images_scale: Some(1.5),
             page_images: Some(true),
+            use_embedded_picture_images: Some(true),
             skip_ocr: Some(true),
             force_full_page_ocr: Some(true),
             no_text_panels: Some(true),
@@ -3128,7 +3286,8 @@ mod tests {
             got.images,
             docling::ImageOutput {
                 scale: Some(1.5),
-                page_images: true
+                page_images: true,
+                embedded_pictures: true,
             }
         );
         // `skipOcr` is read as `noOcr` (its pre-2.0 name, #611).
@@ -3164,9 +3323,13 @@ mod tests {
                 text_layer_only: docling::TextLayerOnly::Off,
                 password: None,
                 no_table_former: false,
+                geometric_tables: false,
                 force_full_page_ocr: false,
+                replace_broken_text_layer: false,
+                picture_ocr: false,
                 no_text_panels: false,
                 heading_hierarchy: false,
+                script_positions: false,
                 page_range: None,
                 document_timeout: None,
                 ocr_engine: None,

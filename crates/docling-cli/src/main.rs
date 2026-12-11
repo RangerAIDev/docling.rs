@@ -19,7 +19,7 @@
 //! the same name): one identifier per line, sorted, for scripts that ask the
 //! binary what it converts instead of hard-coding a list.
 //!
-//! Usage: docling-rs [--strict] [--page-break-placeholder TEXT] [--layers body|all|LIST] [--traverse-pictures] [--to md|json|html|text|dclx|chunks|images|latex|pandoc|vtt] [--pages A-B] [--scale X] [--images MODE] [--input GLOB --output DIR [--jobs N]] [--output-file PATH] [--fetch-images] [--image-sources none|embedded|local|remote] [--image-hosts LIST] [--max-images N] [--max-image-bytes N] [--max-image-total-mb N] [--min-image-bytes N] [--list-attachments] [--skip-empty-cells] [--compact-tables] [--picture-alt-text] [--ebcdic-layout JSON|PATH] [--encoding LABEL] [--ipynb-outputs none|text] [--metadata none|json|frontmatter] [--track-changes accept|reject|all] [--extract-diagrams mermaid|none] [--no-outline-level-headings] [--from FORMAT] [--mime-type TYPE] [--no-url-fetch] [--no-stream] [--progress|--no-progress] [--no-table-former] [--no-ocr] [--text-layer-only] [--password PASSWORD | --password-file PATH] [--force-full-page-ocr] [--no-text-panels] [--heading-hierarchy] [--ocr-lang LANG] [--ocr-engine ppocr|tesseract] [--ocr-mode MODE] [--ocr-scale X] [--pdf-word-gap adaptive|legacy|F] [--pdf-keep-typography] [--pdf-report-repairs] [--ocr-textline-orientation] [--images-scale X] [--page-images] [--chunker hierarchical|hybrid] [--chunk-tokenizer PATH] [--chunk-max-tokens N] [--no-chunk-merge-peers] [--pipeline standard|vlm] [--vlm-endpoint URL] [--vlm-model NAME] [--vlm-api-key TOKEN] [--vlm-prompt TEXT] [--vlm-max-tokens N] [--asr-model PRESET] [--asr-lang CODE] [--video-frames N|all] [--video-scene-threshold X] [--video-frame-max-side PX] [--video-frame-dedupe N] [--xbrl-taxonomy DIR] [--use-web-browser] [--enrich-picture-classes] [--enrich-code] [--enrich-formula] [--picture-ocr] [--picture-ocr-classes LABELS] [--picture-ocr-min-side N] [--picture-ocr-scale X] [--no-picture-images] [--picture-description] [--picture-description-endpoint URL] [--picture-description-model NAME] [--picture-description-api-key TOKEN] [--picture-description-prompt TEXT] [--picture-description-mode caption|ocr] [--picture-description-concurrency N] [--redact-pii] [--redact-mode label|pseudonym|fixed:TEXT] [--redact-kinds LIST] [--redact-pattern NAME=REGEX]... [--redact-images drop|box_out|keep] [--redact-allow-terms LIST] [--redact-deny-terms LIST] [--redact-allow-pattern REGEX]... [--redact-ner-min-score X] [--document-timeout SECONDS] [--abort-on-error] [--output-dirs auto|flat|mirror] [--archive-merge|--no-archive-merge] <input-file> | - | URL | SOURCE...
+//! Usage: docling-rs [--strict] [--page-break-placeholder TEXT] [--layers body|all|LIST] [--traverse-pictures] [--to md|json|html|text|dclx|chunks|images|latex|pandoc|typst|vtt] [--pages A-B] [--scale X] [--images MODE] [--input GLOB --output DIR [--jobs N]] [--output-file PATH] [--fetch-images] [--image-sources none|embedded|local|remote] [--image-hosts LIST] [--max-images N] [--max-image-bytes N] [--max-image-total-mb N] [--min-image-bytes N] [--list-attachments] [--no-calendar-invitations] [--skip-empty-cells] [--compact-tables] [--picture-alt-text] [--ebcdic-layout JSON|PATH] [--encoding LABEL] [--ipynb-outputs none|text] [--metadata none|json|frontmatter] [--track-changes accept|reject|all] [--extract-diagrams mermaid|none] [--no-outline-level-headings] [--from FORMAT] [--mime-type TYPE] [--no-url-fetch] [--no-stream] [--progress|--no-progress] [--no-table-former] [--geometric-tables] [--no-ocr] [--text-layer-only] [--password PASSWORD | --password-file PATH] [--force-full-page-ocr] [--replace-broken-text-layer] [--no-text-panels] [--heading-hierarchy] [--script-positions] [--ocr-lang LANG] [--ocr-engine ppocr|tesseract] [--ocr-mode MODE] [--ocr-scale X] [--pdf-word-gap adaptive|legacy|F] [--pdf-keep-typography] [--pdf-report-repairs] [--ocr-textline-orientation] [--images-scale X] [--page-images] [--chunker hierarchical|hybrid] [--chunk-tokenizer PATH] [--chunk-max-tokens N] [--no-chunk-merge-peers] [--chunk-markdown-tables] [--pipeline standard|vlm] [--vlm-endpoint URL] [--vlm-model NAME] [--vlm-api-key TOKEN] [--vlm-prompt TEXT] [--vlm-max-tokens N] [--asr-model PRESET] [--asr-lang CODE] [--convert-media] [--keep-media] [--keep-source] [--video-frames N|all] [--video-scene-threshold X] [--video-frame-max-side PX] [--video-frame-dedupe N] [--xbrl-taxonomy DIR] [--use-web-browser] [--enrich-picture-classes] [--enrich-code] [--enrich-formula] [--picture-ocr] [--picture-ocr-classes LABELS] [--picture-ocr-min-side N] [--picture-ocr-scale X] [--no-picture-images] [--picture-description] [--picture-description-endpoint URL] [--picture-description-model NAME] [--picture-description-api-key TOKEN] [--picture-description-prompt TEXT] [--picture-description-mode caption|ocr] [--picture-description-concurrency N] [--redact-pii] [--redact-mode label|pseudonym|fixed:TEXT] [--redact-kinds LIST] [--redact-pattern NAME=REGEX]... [--redact-images drop|box_out|keep] [--redact-allow-terms LIST] [--redact-deny-terms LIST] [--redact-allow-pattern REGEX]... [--redact-ner-min-score X] [--document-timeout SECONDS] [--abort-on-error] [--output-dirs auto|flat|mirror] [--archive-merge|--no-archive-merge] <input-file> | - | URL | SOURCE...
 //!   --to FORMAT        repeatable (#491, like Python's `docling convert --to
 //!                      md --to json`): each document converts once and is
 //!                      written in every format named, `<stem>.md` +
@@ -187,10 +187,15 @@
 //!                      lands only between two rendered blocks on different
 //!                      pages — never first or last, empty pages collapse. Off
 //!                      by default: docling's Markdown carries no page breaks.
+//!   --formatting-fallback-mode none|html
+//!                      how the Markdown renders underline and sub/superscript
+//!                      (docling-core's `formatting_fallback_mode`): none
+//!                      (default) drops them, html writes <u>, <sub>, <sup>.
+//!                      Markdown only; the plain text drops them still.
 //!   --layers body|all|LIST, --traverse-pictures
 //!                      docling's `export_to_markdown(included_content_layers=…,
 //!                      traverse_pictures=…)`: layers for md/text/html (default
-//!                      body; LIST from body,furniture,notes,invisible), picture
+//!                      body; LIST from body,furniture,notes,invisible,background), picture
 //!                      text for md/text.
 //!   --no-stream        build the whole document before printing Markdown instead
 //!                      of streaming it page by page. Streaming is the default for
@@ -203,11 +208,16 @@
 //!                      pipe, a log); --progress forces the plain `done/total`
 //!                      counts there. A batch logs its `start:` / `ok:` lines
 //!                      as before and shows the bars between them.
-//!   --no-table-former  skip loading/running the TableFormer table-structure
-//!                      model for PDF/image input; tables fall back to simple
-//!                      geometric reconstruction from cell positions. Faster
-//!                      (no model load, no per-table inference) at the cost of
-//!                      table fidelity — helps most in streaming mode.
+//!   --no-table-former  skip table structure for PDF/image input (docling's
+//!                      `--no-tables`, `do_table_structure=False`). Layout
+//!                      still runs. docling 2.150 emits an empty table;
+//!                      the words stay text, each with its own box. The
+//!                      geometric grid is only the fallback when TableFormer
+//!                      was requested and its model files are missing.
+//!   --geometric-tables reconstruct table regions from the geometric grid —
+//!                      rows and columns from the words' positions — without
+//!                      TableFormer (#1330): tables at --no-table-former's
+//!                      cost, where --no-table-former leaves the words as text.
 //!   --video-frames N|all
 //!                      Max frames sampled from a video input as timestamped
 //!                      pictures (needs the ffmpeg binary; 0 = transcript
@@ -253,6 +263,10 @@
 //!   --force-full-page-ocr  OCR every PDF page even when it has a text layer
 //!                      (docling's force_full_page_ocr) — for layers that lie:
 //!                      broken encodings, forms with a few typed-in fields
+//!   --replace-broken-text-layer  OCR only the PDF pages whose text layer a
+//!                      broken font mapping produced (control / U+FFFD /
+//!                      private-use characters, mojibake Latin, too few
+//!                      vowels) — docling's replace_broken_text_layer (#1006)
 //!   --pdf-word-gap adaptive|legacy|F
 //!                      where a PDF's text layer splits words the file draws
 //!                      with a cursor move and no space glyph (#921): adaptive
@@ -291,6 +305,12 @@
 //!                      are authoritative, legal/outline numbering covers the
 //!                      rest, font style breaks the ties. Off by default —
 //!                      headings then keep the flat level docling emits
+//!   --script-positions  mark PDF superscripts and subscripts (#1005, docling's
+//!                      script_position_options): characters drawn smaller
+//!                      and raised or lowered against their line become runs
+//!                      with formatting.script — HTML <sup>/<sub>, an inline
+//!                      group in the JSON; Markdown joins them (`mc2`). Off
+//!                      by default
 //!   --text-layer-only  skip layout detection, OCR, and TableFormer entirely for
 //!                      PDF/image input — no model load or inference at all
 //!                      (`--no-ocr` before 2.0, #611). `--text-layer-only=auto`
@@ -331,8 +351,10 @@
 //!                      meta.description. Needs the OCR models (.models/ocr_rec*,
 //!                      ocr_det.onnx for line detection; --ocr-engine tesseract
 //!                      works too); under --no-ocr / --text-layer-only it warns
-//!                      and reads nothing. PDF/image pages are OCR'd by the
-//!                      pipeline already and are left alone.
+//!                      and reads nothing. A PDF page with a text layer reads
+//!                      the text inside its pictures too (#1219: a seal, a
+//!                      photo's label); scanned PDF pages and images are OCR'd
+//!                      by the pipeline already and are left alone.
 //!   --picture-ocr-classes LABELS
 //!                      only read the pictures the DocumentFigureClassifier
 //!                      labels as one of these (comma-separated, e.g.
@@ -381,6 +403,17 @@
 //!                      drop the embedded image bytes from every picture after
 //!                      the enrichment (keep_picture_images=false): a slim
 //!                      JSON/DCLX and placeholder-only Markdown, the OCR text kept.
+//!   --convert-media    transcribe the video and audio a PPTX / ODP slide plays
+//!                      into its track (docling's do_media_conversion, #1286):
+//!                      the ASR pipeline for audio, the video pipeline for
+//!                      video (--asr-model / --asr-lang apply); a linked file
+//!                      is loaded under --image-sources. A file that cannot be
+//!                      loaded or converted makes the result partial_success.
+//!   --keep-media       hold the recording each track references — an audio or
+//!                      video input, a slide's media file — so --to dclx stores
+//!                      it as audio/N.* / video/N.* (#1286).
+//!   --keep-source      store the input itself in the --to dclx archive, as
+//!                      source.<ext> with its file name and media type (#1286).
 //!   --redact-pii       redact personal data from the converted document before
 //!                      any output is written (#621): e-mail, phone, card
 //!                      numbers (Luhn), IBANs (mod-97), IP addresses, URL
@@ -532,16 +565,17 @@ const USAGE: &str = "usage: docling-rs [OPTIONS] <input-file> | - | URL\n       
 /// `--help`: the synopsis plus every flag, grouped. Kept in sync with the
 /// module doc comment above, which carries the long-form rationale.
 const HELP: &str = "\
-Convert documents to Markdown, JSON, plain text, DocLang, LaTeX, Pandoc AST, WebVTT or chunks.
+Convert documents to Markdown, JSON, plain text, DocLang, LaTeX, Pandoc AST, Typst, WebVTT or chunks.
 
 OUTPUT
-  --to md|json|html|text|dclx|chunks|images|latex|pandoc|vtt   output format (default: md); repeat
+  --to md|json|html|text|dclx|chunks|images|latex|pandoc|typst|vtt   output format (default: md); repeat
                           it (or comma-separate) to write several — needs --output;
-                          vtt = WebVTT subtitles from a transcript's (or a .vtt's) cues
+                          vtt = WebVTT subtitles from a transcript's (or a .vtt's) cues;
+                          typst = Typst body markup (.typ), no preamble
   --strict                cleaner, more conformant Markdown (Markdown only)
   --page-break-placeholder TEXT   insert TEXT between pages (Markdown only, e.g. <!-- page break -->)
   --layers body|all|LIST  content layers md/text/html render (default body; LIST from
-                          body,furniture,notes,invisible)
+                          body,furniture,notes,invisible,background)
   --traverse-pictures     render text nested in pictures (md/text)
   --images MODE           picture handling: placeholder (default; embedded for --to pandoc)
                           | embedded | referenced (docling's --image-export-mode)
@@ -602,6 +636,8 @@ FORMAT OPTIONS
   --max-image-total-mb N  total resolved image bytes per document (default unlimited)
   --min-image-bytes N     smallest image that resolves (default 0)
   --list-attachments      append an Attachments section for .eml/.msg
+  --no-calendar-invitations  keep an email's calendar parts as text instead of a
+                          Calendar section of their events (docling#5357)
   --skip-empty-cells      omit empty cells from XLSX/XLS grids
   --ebcdic-layout JSON|PATH   EBCDIC copybook layout
   --encoding LABEL        character encoding of text inputs (shift_jis, koi8-r,
@@ -610,6 +646,12 @@ FORMAT OPTIONS
   --ipynb-outputs MODE    Jupyter notebooks: none (default, the notebook as
                           written) | text (stream/text outputs as code blocks,
                           image outputs as pictures)
+  --mediawiki-references MODE
+                          MediaWiki <ref> citations: omit (default) | inline
+                          (each citation in place) | list (numbered markers and
+                          a References list)
+  --mediawiki-no-bold     MediaWiki: drop bold formatting
+  --mediawiki-no-italic   MediaWiki: drop italic formatting
   --metadata MODE         document metadata (EPUB/Office/ODF properties, EXIF,
                           audio tags, PDF Info): none (default) | json (a
                           `metadata` object in the JSON) | frontmatter (YAML
@@ -630,8 +672,11 @@ FORMAT OPTIONS
 
 PDF / IMAGE PIPELINE
   --ocr-engine ppocr|tesseract   OCR engine (default: ppocr; tesseract = the system binary)
-  --no-table-former       skip the TableFormer model (geometric tables instead;
-                          docling's --no-tables)
+  --no-table-former       skip table structure (docling's --no-tables).
+  --geometric-tables      table regions from the words' geometric grid, no
+                          TableFormer (#1330)
+                          Layout still runs. docling emits an empty table;
+                          the words stay text, each with its own box
   --no-ocr                never run OCR, keep layout + tables (docling's --no-ocr;
                           --skip-ocr is the same)
   --text-layer-only       no models at all: the embedded text layer as flat
@@ -645,8 +690,13 @@ PDF / IMAGE PIPELINE
                           (keeps it out of the process list)
   --force-full-page-ocr   OCR the whole page, discarding the text layer
                           (docling's deprecated --force-ocr; = --ocr-mode full_page)
+  --replace-broken-text-layer
+                          OCR only the pages whose text layer is broken (unmapped
+                          glyphs, mojibake); other pages keep their text layer
   --no-text-panels        disable the text-panel heuristic
   --heading-hierarchy     infer heading levels from font weight/slant/case
+  --script-positions      mark PDF superscripts and subscripts (footnote
+                          markers, 1st, mc2, H2O) as formatting.script runs
   --ocr-lang LANG         OCR recognition model (default: en): en | ch, or a
                           BCP-47 tag for English/Chinese (en-US, eng, zh,
                           zh-Hans, zh-TW; docling's iso: prefix accepted)
@@ -671,6 +721,10 @@ PDF / IMAGE PIPELINE
                           0.1-4.0 (docling's images_scale; default: the 2.0 render)
   --page-images           keep each page's render as the JSON page image
                           (docling's generate_page_images)
+  --use-embedded-picture-images
+                          a PDF picture whose box holds exactly one embedded
+                          image with nothing drawn over it gets that bitmap at
+                          native resolution instead of the render crop
   --enrich-picture-classes | --enrich-code | --enrich-formula
                           optional enrichment models (off by default)
   --picture-description   describe every picture (any format) through an
@@ -690,6 +744,7 @@ CHUNKING (`--to chunks`)
   --chunk-tokenizer PATH  tokenizer.json for the hybrid chunker
   --chunk-max-tokens N    chunk budget
   --no-chunk-merge-peers  keep sibling chunks separate
+  --chunk-markdown-tables tables as Markdown tables, not triplets
 
 VLM PIPELINE
   --pipeline standard|vlm
@@ -707,6 +762,10 @@ AUDIO / VIDEO
   --video-frame-max-side PX
                           downscale frames to at most PX on the longer side
   --video-frame-dedupe N  drop frames within N hash bits of a kept one
+  --convert-media         transcribe a PPTX/ODP slide's video and audio into its
+                          track (a file that fails makes it partial_success)
+  --keep-media            hold each track's recording so --to dclx stores it
+  --keep-source           store the input itself in the --to dclx archive
   --xbrl-taxonomy DIR     taxonomy directory for XBRL instances (default: the
                           instance's own directory)
 
@@ -891,6 +950,9 @@ fn main() -> ExitCode {
             // #251: append an Attachments section to converted emails
             // (.eml/.msg) — names and content types only.
             "--list-attachments" => opts.list_attachments = Some(true),
+            // docling#5357: the events of an email's calendar invitations
+            // are a Calendar section by default; this keeps them as text.
+            "--no-calendar-invitations" => opts.parse_calendar_invitations = Some(false),
             // Sparse-spreadsheet compaction (#271, docling.rs extensions):
             // omit empty cells from XLSX/XLS table grids, and/or render all
             // Markdown tables compact (no width padding).
@@ -904,6 +966,15 @@ fn main() -> ExitCode {
                 Some(v) => opts.page_break_placeholder = Some(v),
                 None => {
                     eprintln!("error: --page-break-placeholder needs the text to insert");
+                    return ExitCode::from(2);
+                }
+            },
+            // docling-core#661 (#1205): underline and sub/superscript in the
+            // Markdown as HTML tags.
+            "--formatting-fallback-mode" => match args.next() {
+                Some(v) => opts.formatting_fallback_mode = Some(v),
+                None => {
+                    eprintln!("error: --formatting-fallback-mode needs none or html");
                     return ExitCode::from(2);
                 }
             },
@@ -926,13 +997,14 @@ fn main() -> ExitCode {
             "--layers" => match args.next().map(|v| ContentLayers::parse_list(&v)) {
                 Some(Ok(l)) if l != ContentLayers::NONE => export.layers = l,
                 _ => {
-                    eprintln!("error: --layers needs body, all or a list of body,furniture,notes,invisible");
+                    eprintln!("error: --layers needs body, all or a list of body,furniture,notes,invisible,background");
                     return ExitCode::from(2);
                 }
             },
             "--traverse-pictures" => export.traverse_pictures = true,
             // `--no-tables` is docling's spelling (`do_table_structure=False`, #611).
             "--no-table-former" | "--no-tables" => opts.no_table_former = Some(true),
+            "--geometric-tables" => opts.geometric_tables = Some(true),
             // Since 2.0 (#611) `--no-ocr` is docling's: keep layout +
             // TableFormer, never OCR (`do_ocr=False`). `--skip-ocr` is its
             // pre-2.0 name; the old skip-everything fast path is
@@ -981,8 +1053,10 @@ fn main() -> ExitCode {
                 }
             },
             "--force-full-page-ocr" => opts.force_full_page_ocr = Some(true),
+            "--replace-broken-text-layer" => opts.replace_broken_text_layer = Some(true),
             "--no-text-panels" => opts.no_text_panels = Some(true),
             "--heading-hierarchy" => opts.heading_hierarchy = Some(true),
+            "--script-positions" => opts.script_positions = Some(true),
             "--use-web-browser" => opts.use_web_browser = Some(true),
             // Opt-in enrichment models (docling CLI flag names): picture
             // classification, code rewrite + language, formula LaTeX.
@@ -1045,6 +1119,9 @@ fn main() -> ExitCode {
                 }
             },
             "--no-picture-images" => opts.keep_picture_images = Some(false),
+            "--convert-media" => opts.convert_media = Some(true),
+            "--keep-media" => opts.keep_media = Some(true),
+            "--keep-source" => opts.keep_source = Some(true),
             // PII redaction (#621); the pattern flag repeats and joins on
             // newlines, the wire form of the option.
             "--redact-pii" => opts.redact_pii = Some(true),
@@ -1190,6 +1267,17 @@ fn main() -> ExitCode {
                     std::process::exit(2);
                 }
             },
+            // MediaWiki (#1301, docling's `MediaWikiBackendOptions`); the
+            // mode is validated with the other options.
+            "--mediawiki-references" => match args.next() {
+                Some(v) => opts.mediawiki_references = Some(v),
+                None => {
+                    eprintln!("error: --mediawiki-references needs omit, inline or list");
+                    std::process::exit(2);
+                }
+            },
+            "--mediawiki-no-bold" => opts.mediawiki_preserve_bold = Some(false),
+            "--mediawiki-no-italic" => opts.mediawiki_preserve_italic = Some(false),
             "--metadata" => match args.next() {
                 Some(v) => opts.metadata = Some(v),
                 None => {
@@ -1416,6 +1504,7 @@ fn main() -> ExitCode {
                 }
             },
             "--page-images" => opts.page_images = Some(true),
+            "--use-embedded-picture-images" => opts.use_embedded_picture_images = Some(true),
             // Per-run `--to chunks` configuration (#256, mirrors the serve
             // fields / docling's service-datamodel `HybridChunkerOptions`);
             // the DOCLING_CHUNK_* env knobs stay the defaults.
@@ -1445,6 +1534,8 @@ fn main() -> ExitCode {
                 }
             },
             "--no-chunk-merge-peers" => chunk_opts.merge_peers = Some(false),
+            // docling's `use_markdown_tables` (#1269).
+            "--chunk-markdown-tables" => chunk_opts.markdown_tables = Some(true),
             // Pipeline selection (#77): `standard` (default, the ML stack) or
             // `vlm` — render pages and convert them through a remote
             // OpenAI-compatible vision endpoint returning DocLang.
@@ -1540,6 +1631,7 @@ fn main() -> ExitCode {
         keep_typography: opts
             .pdf_keep_typography
             .unwrap_or(docling::PdfTextOptions::from_env().keep_typography),
+        ..Default::default()
     };
     let strict = opts.strict.unwrap_or(false);
     let text_layer_mode = opts.text_layer_only.unwrap_or_default();
@@ -2737,6 +2829,8 @@ fn batch_out_path(file: &Path, base: &Path, output: &Path, to: &str) -> std::pat
         "dclx" => "dclx",
         "chunks" => "chunks.json",
         "latex" => "tex",
+        // #1226: Typst's own extension.
+        "typst" => "typ",
         "text" => "txt",
         "vtt" => "vtt",
         // #515: Pandoc's own extension is `.json`; the double extension keeps
@@ -2794,16 +2888,20 @@ fn batch_pipeline<'a>(
         let mut p = Pipeline::new()
             .map_err(|e| e.to_string())?
             .no_table_former(o.no_table_former.unwrap_or(false))
+            .geometric_tables(o.geometric_tables.unwrap_or(false))
             // docling-pdf's pre-2.0 names: its `no_ocr` is the text-layer
             // fast path, its `skip_ocr` docling's do_ocr=False (#611).
             .no_ocr(o.text_layer_only == Some(docling::TextLayerOnly::On))
             .text_layer_auto(o.text_layer_only == Some(docling::TextLayerOnly::Auto))
             .skip_ocr(o.ocr_disabled())
             .force_full_page_ocr(o.force_full_page_ocr.unwrap_or(false))
+            .replace_broken_text_layer(o.replace_broken_text_layer.unwrap_or(false))
+            .picture_ocr(o.do_picture_ocr.unwrap_or(false))
             .no_text_panels(o.no_text_panels.unwrap_or(false))
             .heading_hierarchy(docling::HeadingHierarchyOptions::enabled(
                 o.heading_hierarchy.unwrap_or(false),
             ))
+            .script_positions(o.script_positions.unwrap_or(false))
             .ocr_mode(o.ocr_mode().map_err(err)?)
             .ocr_engine(o.ocr_engine().map_err(err)?)
             .tesseract_lang(o.tesseract_lang().map_err(err)?)
@@ -2812,6 +2910,7 @@ fn batch_pipeline<'a>(
             .keep_typography(o.pdf_keep_typography)
             .images_scale(o.images_scale)
             .generate_page_images(o.page_images.unwrap_or(false))
+            .use_embedded_picture_images(o.use_embedded_picture_images.unwrap_or(false))
             .enrichments(o.enrichments())
             .document_timeout(o.document_timeout().map_err(err)?);
         p.set_pages(cfg.pages);
@@ -2965,6 +3064,10 @@ fn batch_convert_one(
     // itself; the VLM and warm-pipeline branches bypass `convert`, so it
     // is applied to their document below.
     let mut redaction = None;
+    // Whether the document had the OCR it asked for (#1210): the engine's
+    // own warning prints once per process, so a batch of scans names each
+    // one that came back without it.
+    let mut ocr_status = None;
     let bypasses_converter =
         cfg.vlm.is_some() || matches!(source.format, InputFormat::Pdf | InputFormat::Image);
     let mut document = if let Some(vlm) = &cfg.vlm {
@@ -2983,6 +3086,8 @@ fn batch_convert_one(
         let reporter = std::sync::Arc::new(converter.reporter(document_index, &source.name, None));
         reporter.document_started();
         p.set_progress(reporter.page_hook());
+        // What an earlier document that failed half-way left (#1210).
+        let _ = p.take_ocr_status();
         let converted = match source.format {
             InputFormat::Pdf => p
                 .convert_outcome(&source.bytes, cfg.opts.password.as_deref(), &source.name)
@@ -2999,6 +3104,7 @@ fn batch_convert_one(
             _ => p.convert_image(&source.bytes, &source.name),
         };
         p.set_progress(None);
+        ocr_status = p.take_ocr_status();
         match converted {
             Ok(mut document) => {
                 // The picture enrichment `convert` runs (#896): without it
@@ -3023,10 +3129,21 @@ fn batch_convert_one(
             .map_err(|e| e.to_string())?;
         partial.extend(result.errors.iter().map(docling::ErrorItem::describe));
         redaction = result.redaction;
+        ocr_status = result.ocr_status;
         result.document
     };
+    if let Some(docling::OcrStatus::Unavailable { .. }) = &ocr_status {
+        eprintln!(
+            "warning: {label}: OCR unavailable; text on scanned pages and inside images is \
+             missing"
+        );
+    }
     if bypasses_converter {
         redaction = converter.redact(&mut document).map_err(|e| e.to_string())?;
+        // The document-level settings `convert` ends with: without them a
+        // PDF or image here lost `--compact-tables`, `--picture-alt-text` and
+        // `--metadata`, which the single-file stdout path honours.
+        converter.finish_document(&mut document);
     }
     if let Some(report) = &redaction {
         eprintln!("{}: redacted: {}", item.label(), redaction_summary(report));
@@ -3073,6 +3190,28 @@ fn write_batch_outputs(
             // #317: the upstream CLI writes the serializer's text verbatim.
             "latex" => std::fs::write(&out, document.export_to_latex())
                 .map_err(|e| format!("writing {}: {e}", out.display()))?,
+            // #1226: Typst body markup; `--images referenced` writes the
+            // pictures under `<stem>_artifacts/` next to the `.typ`, which
+            // `#image("<stem>_artifacts/…")` resolves relative to.
+            "typst" => {
+                let stem = out
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into());
+                let (typ, artifacts) =
+                    typst_markup(document, cfg.image_mode, &format!("{stem}_artifacts"));
+                let parent = out.parent().unwrap_or(Path::new(""));
+                for (rel, bytes) in &artifacts {
+                    let target = parent.join(rel);
+                    if let Some(dir) = target.parent() {
+                        std::fs::create_dir_all(dir)
+                            .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+                    }
+                    std::fs::write(&target, bytes)
+                        .map_err(|e| format!("writing {}: {e}", target.display()))?;
+                }
+                std::fs::write(&out, typ).map_err(|e| format!("writing {}: {e}", out.display()))?;
+            }
             // #613: docling's `--to text` writes `export_to_text()` verbatim.
             "text" => std::fs::write(&out, cfg.export.text(document))
                 .map_err(|e| format!("writing {}: {e}", out.display()))?,
@@ -3478,6 +3617,20 @@ fn pandoc_json(
         .expect("the default Pandoc API version is always supported")
 }
 
+/// The Typst markup per `--images` (#1226): `referenced` links files under
+/// `artifacts_dir`; every other mode is the placeholder — Typst cannot
+/// decode a `data:` URI.
+fn typst_markup(
+    document: &docling::DoclingDocument,
+    image_mode: ImageMode,
+    artifacts_dir: &str,
+) -> (String, Vec<(String, Vec<u8>)>) {
+    document.export_to_typst_with(&docling::typst::TypstExportOptions {
+        image_mode,
+        artifacts_dir: artifacts_dir.to_string(),
+    })
+}
+
 fn output_document(
     document: docling::DoclingDocument,
     to: &str,
@@ -3547,6 +3700,30 @@ fn output_document(
         return ExitCode::SUCCESS;
     }
 
+    // #1226: Typst markup on stdout (it ends in its own newline);
+    // `--images referenced` writes the pictures under ./artifacts/.
+    if to == "typst" {
+        let (typ, artifacts) = typst_markup(&document, image_mode, "artifacts");
+        for (rel, bytes) in &artifacts {
+            let target = Path::new(rel);
+            if let Some(dir) = target.parent() {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    eprintln!("error: creating {}: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Err(e) = std::fs::write(target, bytes) {
+                eprintln!("error: writing {}: {e}", target.display());
+                return ExitCode::FAILURE;
+            }
+        }
+        if !artifacts.is_empty() {
+            eprintln!("referenced images written to ./artifacts/");
+        }
+        print!("{typ}");
+        return ExitCode::SUCCESS;
+    }
+
     // #317: docling 2.124's `--to latex`. The serializer's text carries no
     // trailing newline (upstream writes it verbatim to `<stem>.tex`); stdout
     // gets one so a shell prompt doesn't land on `\end{document}`.
@@ -3573,7 +3750,8 @@ fn output_document(
         // Chunking conformance/debug dump: a JSON object with the hierarchical
         // chunk records and, when a tokenizer is configured, the hybrid ones.
         // `DOCLING_CHUNK_TOKENIZER` points at a HuggingFace tokenizer.json
-        // (`DOCLING_CHUNK_MAX_TOKENS` overrides the default budget of 256);
+        // (`DOCLING_CHUNK_MAX_TOKENS` overrides the default budget, 254 =
+        // MiniLM's 256 less its special tokens);
         // `--chunker`/`--chunk-*` override per run (#256).
         match chunks_json(&document, chunk) {
             Ok(json) => print!("{json}"),
@@ -3676,6 +3854,16 @@ fn run_serve(args: Vec<String>) -> ExitCode {
                 Some(v) if !v.is_empty() => cfg.api_key = Some(v),
                 _ => return serve_usage("--api-key needs a key"),
             },
+            // docling-serve#715: the operator's pipeline policy
+            // (`DOCLING_SERVE_ALLOWED_PIPELINES` / `_DEFAULT_PIPELINE` when absent).
+            "--allowed-pipelines" => match it.next() {
+                Some(v) => cfg.allowed_pipelines = Some(v),
+                None => return serve_usage("--allowed-pipelines needs a list"),
+            },
+            "--default-pipeline" => match it.next() {
+                Some(v) => cfg.default_pipeline = Some(v),
+                None => return serve_usage("--default-pipeline needs a name"),
+            },
             // #892: the API without the web UI page (`DOCLING_RS_ENABLE_UI` /
             // `DOCLING_SERVE_ENABLE_UI` when absent); `--enable-ui` is
             // docling-serve's spelling of the default.
@@ -3703,7 +3891,7 @@ fn run_serve(args: Vec<String>) -> ExitCode {
 #[cfg(feature = "serve")]
 fn serve_usage(err: &str) -> ExitCode {
     eprintln!("error: {err}");
-    eprintln!("usage: docling-rs serve [--addr HOST:PORT] [--concurrency N] [--max-body-mb N] [--queue-size N] [--result-ttl SECS] [--max-memory-mb N] [--warmup] [--idle-unload-secs N] [--allow-url-fetch] [--strict] [--api-key KEY] [--no-ui | --enable-ui]");
+    eprintln!("usage: docling-rs serve [--addr HOST:PORT] [--concurrency N] [--max-body-mb N] [--queue-size N] [--result-ttl SECS] [--max-memory-mb N] [--warmup] [--idle-unload-secs N] [--allow-url-fetch] [--strict] [--api-key KEY] [--allowed-pipelines LIST] [--default-pipeline NAME] [--no-ui | --enable-ui]");
     ExitCode::from(2)
 }
 
@@ -3946,6 +4134,7 @@ mod tests {
         assert_eq!(out("/data/reports/x.pdf", "json"), Path::new("/out/x.json"));
         assert_eq!(out("/data/reports/x.pdf", "dclx"), Path::new("/out/x.dclx"));
         assert_eq!(out("/data/reports/x.pdf", "latex"), Path::new("/out/x.tex"));
+        assert_eq!(out("/data/reports/x.pdf", "typst"), Path::new("/out/x.typ"));
         assert_eq!(
             out("/data/reports/talk.mp3", "vtt"),
             Path::new("/out/talk.vtt")

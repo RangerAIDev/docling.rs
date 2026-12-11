@@ -43,8 +43,9 @@ use ego_tree::{NodeId, NodeRef};
 use scraper::{ElementRef, Html, Node as HtmlNode, Selector};
 
 use super::html::{
-    checkbox_label_text, detect_field_region, is_hidden, is_rich_cell, normalize_url, normalize_ws,
-    pre_line_breaks, resolve_line_breaks, subtree_text, text_with_breaks,
+    cell_header_flags, checkbox_label_text, detect_field_region, is_hidden, is_rich_cell,
+    normalize_url, normalize_ws, pre_line_breaks, resolve_line_breaks, subtree_text,
+    text_with_breaks,
 };
 use super::images::ImageResolver;
 
@@ -61,6 +62,44 @@ macro_rules! sel {
 const BR: char = '\u{e000}';
 
 /// upstream's `_BLOCK_TAGS`: tags that start a distinct item.
+/// upstream's `_PARA_BREAKERS`: a child that is a word boundary in a list
+/// item's text (docling#3891).
+const PARA_BREAKERS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "div",
+    "dl",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "main",
+    "nav",
+    "ol",
+    "ul",
+    "li",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "td",
+];
+
 const BLOCK_TAGS: &[&str] = &[
     "address",
     "details",
@@ -117,11 +156,18 @@ struct Part {
     hyperlink: Option<String>,
     formatting: Option<Formatting>,
     code: bool,
+    /// An inline formula (docling#5536's `data-math-tex` span): `text` is
+    /// the TeX, the item a `formula`.
+    formula: bool,
 }
 
 impl Part {
+    /// upstream's `simplify_text_elements` merge test: a formula never
+    /// merges with a neighbour.
     fn same_annotation(&self, other: &Part) -> bool {
-        self.hyperlink == other.hyperlink
+        !self.formula
+            && !other.formula
+            && self.hyperlink == other.hyperlink
             && self.formatting == other.formatting
             && self.code == other.code
     }
@@ -144,9 +190,23 @@ fn clean_unicode(text: &str) -> String {
     out
 }
 
-/// Python's `" ".join(s.split())`: collapse whitespace runs, trim the ends.
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// upstream's `_WHITESPACE_RUN.sub(" ", s)`: every whitespace run is one
+/// space, the edges kept.
+fn collapse_ws_keep_edges(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for c in s.chars() {
+        if docling_core::inline::is_space(c) {
+            if !in_ws {
+                out.push(' ');
+            }
+            in_ws = true;
+        } else {
+            out.push(c);
+            in_ws = false;
+        }
+    }
+    out
 }
 
 /// Python's `re.sub(r"\s+|\n+", " ", s).strip()`.
@@ -269,6 +329,22 @@ fn suppressed(e: &scraper::node::Element) -> bool {
 
 /// The nearest ancestor element of `node` named `name`, stopping at (and
 /// excluding) `boundary` when given.
+/// `_is_header_in_cell_or_item`: a heading the walk emits as the text of a
+/// table cell, a `<dl>` entry or a `<ul>`/`<ol>` item (one in a `<menu>`
+/// item stays a heading).
+fn header_in_cell_or_item(h: ElementRef) -> bool {
+    if ancestor_named(*h, "table", None).is_some() || ancestor_named(*h, "dl", None).is_some() {
+        return true;
+    }
+    let Some(item) = ancestor_named(*h, "li", None) else {
+        return false;
+    };
+    item.ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|e| matches!(e.value().name(), "ul" | "ol" | "menu"))
+        .is_some_and(|l| l.value().name() != "menu")
+}
+
 fn ancestor_named<'a>(
     node: NodeRef<'a, HtmlNode>,
     name: &str,
@@ -401,7 +477,11 @@ pub(super) fn build_tree(
 ) -> ItemTree {
     let root = parsed.root_element();
     let mut w = Walker {
-        tree: ItemTree::default(),
+        tree: ItemTree {
+            // The runs keep their boundary whitespace (schema 1.11.0, #997).
+            inline_whitespace: true,
+            ..ItemTree::default()
+        },
         parents: vec![None; 64],
         level: 0,
         layer: None,
@@ -409,6 +489,7 @@ pub(super) fn build_tree(
         hyperlink: None,
         images,
         el_of: HashMap::new(),
+        captioned_figures: Default::default(),
     };
     // The `<title>` is a furniture-layer title item, created first (unless
     // `add_title` is off, as for the Markdown backend's HTML detour).
@@ -436,12 +517,21 @@ pub(super) fn build_tree(
         w.record(*title, first);
     }
     let content = parsed.select(sel!("body")).next().unwrap_or(root);
-    // `infer_furniture`: everything before the first heading (one not inside
-    // a table) is site chrome on the furniture layer.
+    // `infer_furniture`: everything before the first heading is site chrome
+    // on the furniture layer. Not a heading the walk emits as cell or list
+    // item text (`_is_header_in_cell_or_item`), nor one it skips as hidden —
+    // on the heading or an ancestor below `<body>` (docling#5313, #1176): a
+    // hidden heading used to put the whole visible page on the furniture
+    // layer.
     let has_header = infer_furniture
-        && content
-            .select(sel!("h1, h2, h3, h4, h5, h6"))
-            .any(|h| ancestor_named(*h, "table", None).is_none());
+        && content.select(sel!("h1, h2, h3, h4, h5, h6")).any(|h| {
+            !header_in_cell_or_item(h)
+                && !std::iter::once(*h)
+                    .chain(h.ancestors())
+                    .take_while(|n| n.id() != content.id())
+                    .filter_map(ElementRef::wrap)
+                    .any(|e| is_hidden(e.value()))
+        });
     w.layer = has_header.then_some(ContentLayer::Furniture);
     w.walk(content);
     collect_blocks(root, &w.el_of, &mut w.tree);
@@ -709,6 +799,10 @@ struct Walker<'a> {
     images: &'a dyn ImageResolver,
     /// The element each item was created for (#903): item index → element.
     el_of: HashMap<usize, NodeId>,
+    /// `_captioned_figure_ids` (docling#4745, #1177): the figures whose
+    /// `<figcaption>` a picture has claimed, so a figure of several images
+    /// keeps one caption.
+    captioned_figures: std::collections::HashSet<NodeId>,
 }
 
 impl<'a> Walker<'a> {
@@ -876,7 +970,35 @@ impl<'a> Walker<'a> {
                 if suppressed(e) || is_checkbox_like(e) || is_checkbox_label_tag(el) {
                     return Vec::new();
                 }
+                // docling#5536: a list item's walk leaves out the
+                // `<figcaption>` of a `<figure>` holding an `<img>` — the
+                // picture emits it as its own caption.
+                if ignore_list
+                    && e.name() == "figcaption"
+                    && el.parent().and_then(ElementRef::wrap).is_some_and(|f| {
+                        f.value().name() == "figure"
+                            && f.descendants()
+                                .any(|d| d.value().as_element().is_some_and(|x| x.name() == "img"))
+                    })
+                {
+                    return Vec::new();
+                }
+                // docling#5536: `<span data-math-tex="…">` is one formula
+                // part holding the attribute's TeX (blank → the children).
+                if e.name() == "span" {
+                    if let Some(tex) = super::html::math_tex(e) {
+                        return vec![Part {
+                            text: tex.to_string(),
+                            hyperlink: self.hyperlink.clone(),
+                            formatting: self.formatting(),
+                            code: false,
+                            formula: true,
+                        }];
+                    }
+                }
                 let mut out = Vec::new();
+                // Where a block child starts or ends in `out`: a word boundary.
+                let mut block_edges: Vec<usize> = Vec::new();
                 if !ignore_list || !matches!(e.name(), "ul" | "ol" | "dl" | "table") {
                     for child in node.children() {
                         match child.value() {
@@ -892,7 +1014,35 @@ impl<'a> Walker<'a> {
                                 out.extend(self.extract(child, ignore_list, false, keep_newlines));
                                 self.restore_hyperlink(saved);
                             }
-                            _ => out.extend(self.extract(child, ignore_list, false, keep_newlines)),
+                            _ => {
+                                let sub = self.extract(child, ignore_list, false, keep_newlines);
+                                if matches!(child.value(), HtmlNode::Element(ce) if PARA_BREAKERS.contains(&ce.name()))
+                                {
+                                    block_edges.push(out.len());
+                                    block_edges.push(out.len() + sub.len());
+                                }
+                                out.extend(sub);
+                            }
+                        }
+                    }
+                }
+                if !keep_newlines {
+                    // `<li>a<p>para</p>` reads "a para": keep the boundary
+                    // unless the source has whitespace there already
+                    // (`normalize_whitespace` moves it out of code runs).
+                    block_edges.sort_unstable();
+                    block_edges.dedup();
+                    let ws_end =
+                        |t: &str| t.chars().last().is_some_and(docling_core::inline::is_space);
+                    let ws_start =
+                        |t: &str| t.chars().next().is_some_and(docling_core::inline::is_space);
+                    for i in block_edges {
+                        if 0 < i
+                            && i < out.len()
+                            && !ws_end(&out[i - 1].text)
+                            && !ws_start(&out[i].text)
+                        {
+                            out[i - 1].text.push(' ');
                         }
                     }
                 }
@@ -905,16 +1055,21 @@ impl<'a> Walker<'a> {
     /// One source text node as annotated parts (upstream's `NavigableString`
     /// branch).
     fn text_parts(&self, raw: &str, keep_newlines: bool) -> Vec<Part> {
+        // Preformatted content is taken verbatim; normal flow collapses each
+        // whitespace run to one space without trimming — a run's edge
+        // whitespace is its boundary, `H<sub>2</sub>O` vs `x<sup>2</sup> + y`
+        // (schema 1.11.0, docling#3891).
         let text = if keep_newlines {
-            raw.trim().to_string()
+            raw.to_string()
         } else {
-            collapse_ws(&raw.replace(['\n', '\r'], " "))
+            collapse_ws_keep_edges(raw)
         };
         let part = |text: String| Part {
             text,
             hyperlink: self.hyperlink.clone(),
             formatting: self.formatting(),
             code: self.in_code(),
+            formula: false,
         };
         if !text.is_empty() {
             return vec![part(text)];
@@ -931,8 +1086,9 @@ impl<'a> Walker<'a> {
         if href.is_empty() {
             return None;
         }
-        let old = self.hyperlink.replace(docling_href(href));
-        Some(old)
+        // A malformed target with a scheme is no link (docling#5462).
+        let link = (!super::odf::malformed_link(href)).then(|| docling_href(href));
+        Some(std::mem::replace(&mut self.hyperlink, link))
     }
 
     fn restore_hyperlink(&mut self, saved: Option<Option<String>>) {
@@ -970,12 +1126,12 @@ impl<'a> Walker<'a> {
     fn emit_part(&mut self, part: &Part, seg: &str, formatting: Option<Formatting>) -> usize {
         let text = clean_unicode(seg);
         let orig = Some(seg.to_string());
-        if part.code {
+        if part.code && !part.formula {
             self.add_code(text, orig, None, formatting, part.hyperlink.clone())
         } else {
             let parent = self.parent();
             self.add_annotated(
-                "text",
+                if part.formula { "formula" } else { "text" },
                 text,
                 orig,
                 formatting,
@@ -1113,14 +1269,17 @@ impl<'a> Walker<'a> {
         let element_name = element.value().name();
         let first = self.tree.items.len();
         for list in split_by_newline(&parts) {
+            // One normalization per block: the boundaries across runs and the
+            // block's edges; a whitespace-only run that survives is a
+            // significant boundary (between two code spans).
+            let list = normalize_whitespace(list);
             let force = list.len() == 1 && list[0].code && !matches!(element_name, "p" | "pre");
             let group = self.open_inline_group(&list, force);
             for part in &list {
-                let seg = part.text.trim();
-                if seg.is_empty() {
+                if part.text.is_empty() {
                     continue;
                 }
-                let r = self.emit_part(part, seg, part.formatting);
+                let r = self.emit_part(part, &part.text, part.formatting);
                 if group.is_none() {
                     added.push(r);
                 }
@@ -1150,7 +1309,11 @@ impl<'a> Walker<'a> {
                         continue;
                     }
                     if name == "img" {
-                        added.push(self.emit_image(cel));
+                        // A hidden image is no picture and claims no caption,
+                        // as upstream's walk skips it (docling#4745).
+                        if !suppressed(cel.value()) {
+                            added.push(self.emit_image(cel));
+                        }
                     } else if name == "input" {
                         if let Some(r) = self.emit_input(cel) {
                             added.push(r);
@@ -1164,7 +1327,7 @@ impl<'a> Walker<'a> {
                 let any_picture = added
                     .iter()
                     .any(|&r| matches!(self.tree.items[r].kind, TreeKind::Picture { .. }));
-                if !any_picture {
+                if !any_picture && !self.captioned_figures.contains(&tag.id()) {
                     let caption_tag = tag
                         .children()
                         .filter_map(ElementRef::wrap)
@@ -1185,13 +1348,13 @@ impl<'a> Walker<'a> {
             "p" | "address" | "summary" => {
                 let parts = simplify(self.extract(*tag, false, true, false));
                 for list in split_by_newline(&parts) {
+                    let list = normalize_whitespace(list);
                     let group = self.open_inline_group(&list, false);
                     for part in &list {
-                        let seg = part.text.trim();
-                        if seg.is_empty() {
+                        if part.text.is_empty() {
                             continue;
                         }
-                        let r = self.emit_part(part, seg, part.formatting);
+                        let r = self.emit_part(part, &part.text, part.formatting);
                         if group.is_none() {
                             added.push(r);
                         }
@@ -1203,6 +1366,8 @@ impl<'a> Walker<'a> {
                 }
                 let imgs: Vec<ElementRef<'a>> = tag.select(sel!("img")).collect();
                 for img in imgs {
+                    // Not returned, as upstream does not: a figure around the
+                    // paragraph knows its caption was claimed (docling#4745).
                     self.emit_image(img);
                 }
                 let inputs: Vec<ElementRef<'a>> = tag.select(sel!("input")).collect();
@@ -1261,13 +1426,43 @@ impl<'a> Walker<'a> {
                 );
             }
             "pre" => {
-                let parts = simplify(self.extract(*tag, false, true, true));
+                // `<pre>` maps to code, so an inner `<code>`'s code mark adds
+                // nothing; cleared, it no longer splits sibling `<code>`s into
+                // separate runs of one inline group (docling#4998).
+                let mut parts = self.extract(*tag, false, true, true);
+                for p in &mut parts {
+                    p.code = false;
+                }
+                let mut parts = simplify(parts);
+                // Preformatted: every interior space is significant, only the
+                // block's edges are trimmed (HTML drops the newline right
+                // after `<pre>`).
+                if let Some(head) = parts.first_mut() {
+                    head.text = head.text.trim_start_matches('\n').to_string();
+                }
+                if let Some(tail) = parts.last_mut() {
+                    tail.text = tail.text.trim_end().to_string();
+                }
                 let hint = code_language_hint(tag);
                 let group = self.open_inline_group(&parts, false);
-                for part in &parts {
+                let n = parts.len();
+                for (i, part) in parts.iter().enumerate() {
                     // In preformatted text each `<br>` is a newline (#769).
                     let text = pre_line_breaks(&part.text);
                     if text.is_empty() {
+                        continue;
+                    }
+                    if part.text.contains(BR) && text.trim().is_empty() {
+                        // A run of `<br>` alone: between two runs it is a line
+                        // break, as a plain run — never inside a code run.
+                        if 0 < i && i + 1 < n {
+                            let parent = self.parent();
+                            let r =
+                                self.add_annotated("text", "\n".into(), None, None, None, parent);
+                            if group.is_none() {
+                                added.push(r);
+                            }
+                        }
                         continue;
                     }
                     let clean = clean_unicode(&text);
@@ -1309,6 +1504,10 @@ impl<'a> Walker<'a> {
                 self.walk(tag);
                 self.set_parent(self.level + 1, None);
                 self.level -= 1;
+                // The group is returned so a table cell holding the details
+                // claims it as a rich cell instead of leaving it after the
+                // table (docling#5545).
+                added.push(g);
             }
             _ => {}
         }
@@ -1323,7 +1522,7 @@ impl<'a> Walker<'a> {
         self.layer = None;
         let mut level: usize = tag.value().name()[1..].parse().unwrap_or(1);
         let parts = self.extract(*tag, false, true, false);
-        let single = to_single(&parts);
+        let single = to_single(&normalize_whitespace(parts));
         let text = clean_unicode(&single.text);
         let orig = Some(single.text.clone()).filter(|o| *o != text);
         if level == 1 {
@@ -1430,18 +1629,37 @@ impl<'a> Walker<'a> {
                         if let Some(dt) = current_dt {
                             self.set_parent(self.level + 1, Some(dt));
                         }
+                        // A `<dl>` inside the term nests under it (upstream's
+                        // `for nested in child.find_all("dl", recursive=False)`)
+                        // — a wiki's `;;` term of a term (#1301, docling#5536;
+                        // the term's text leaves nested lists out, so it used
+                        // to be dropped).
+                        let nested: Vec<ElementRef<'a>> = child
+                            .children()
+                            .filter_map(ElementRef::wrap)
+                            .filter(|c| c.value().name() == "dl")
+                            .collect();
+                        if !nested.is_empty() {
+                            self.with_list_item_context(current_dt, |w| {
+                                for dl in nested {
+                                    w.handle_list(dl);
+                                }
+                            });
+                        }
                     } else {
                         let has_nested_dl = child
                             .children()
                             .filter_map(ElementRef::wrap)
                             .any(|c| c.value().name() == "dl");
-                        if has_nested_dl {
+                        // Upstream's `has_nested_dl and current_dt_item`: a
+                        // nested list without a term before it is an
+                        // ordinary `<dd>` (an item holding the nested list),
+                        // never dropped — a wiki's `::` indentation (#1301).
+                        if let (true, Some(dt)) = (has_nested_dl, current_dt) {
                             dd_group = None;
-                            if let Some(dt) = current_dt {
-                                self.with_list_item_context(Some(dt), |w| {
-                                    w.process_list_item_nested_content(child)
-                                });
-                            }
+                            self.with_list_item_context(Some(dt), |w| {
+                                w.process_list_item_nested_content(child)
+                            });
                         } else {
                             if dd_group.is_none() {
                                 if let Some(dt) = current_dt {
@@ -1479,6 +1697,28 @@ impl<'a> Walker<'a> {
             .take_while(|n| n.value().as_element().is_none_or(|e| e.name() != "li"))
             .count();
         added.extend(self.walk_nodes(tag, children[..n_leading].iter().copied()));
+        // An invisible wrapper list (docling#5643): its items' sub-lists are
+        // handled in its place, under its parent; upstream returns without
+        // their refs.
+        if !is_ordered && super::html::is_invisible_wrapper_list(tag) {
+            for li in children[n_leading..]
+                .iter()
+                .filter_map(|c| ElementRef::wrap(*c))
+            {
+                if li.value().name() != "li" {
+                    continue;
+                }
+                let subs: Vec<ElementRef<'a>> = li
+                    .children()
+                    .filter_map(ElementRef::wrap)
+                    .filter(|c| matches!(c.value().name(), "ul" | "ol" | "dl"))
+                    .collect();
+                for sub in subs {
+                    self.handle_block(sub);
+                }
+            }
+            return added;
+        }
 
         let mut list_group = Some(self.open_list_group(is_ordered, start, &mut added));
         let mut counter = 0usize;
@@ -1707,10 +1947,10 @@ impl<'a> Walker<'a> {
         extra: Option<Formatting>,
     ) -> Option<usize> {
         let parts = self.extract(*tag, true, true, false);
-        let min_parts = simplify(parts);
+        let min_parts = normalize_whitespace(simplify(parts));
         let joined: String = min_parts.iter().map(|p| p.text.as_str()).collect();
-        let item_text = resolve_line_breaks(&squash_ws(&joined));
-        if item_text.is_empty() {
+        let item_text = resolve_line_breaks(&joined);
+        if item_text.trim().is_empty() {
             return None;
         }
         let with_extra = |f: Option<Formatting>| match extra {
@@ -1724,7 +1964,9 @@ impl<'a> Walker<'a> {
             enumerated,
             marker: marker.to_string(),
         };
-        if min_parts.len() > 1 {
+        // A lone formula is complex content too (docling#5536): the item
+        // holds it as a `formula` child.
+        if min_parts.len() > 1 || min_parts[0].formula {
             let item = self.tree.add(
                 Some(parent),
                 self.layer,
@@ -1741,13 +1983,25 @@ impl<'a> Walker<'a> {
             self.set_parent(self.level + 1, Some(item));
             self.level += 1;
             let group = self.open_inline_group(&min_parts, false);
-            for part in &min_parts {
-                let text = resolve_line_breaks(&squash_ws(&part.text));
-                if clean_unicode(&text).is_empty() {
-                    // The part only held `<br>` tags.
+            // Normalized as one block above; a `<br>` is not whitespace
+            // there, so it can still sit at an edge of the item: trim it.
+            let mut texts: Vec<String> = min_parts
+                .iter()
+                .map(|p| resolve_line_breaks(&p.text))
+                .collect();
+            let non_blank: Vec<usize> = (0..texts.len())
+                .filter(|&i| !texts[i].trim().is_empty())
+                .collect();
+            let (first, last) = (non_blank[0], non_blank[non_blank.len() - 1]);
+            texts[first] = texts[first].trim_start().to_string();
+            texts[last] = texts[last].trim_end().to_string();
+            for (i, part) in min_parts.iter().enumerate() {
+                // A run that only held `<br>` stays a `"\n"` run between its
+                // neighbours, so they do not merge (`**Bold***italic*`).
+                if texts[i].is_empty() || i < first || i > last {
                     continue;
                 }
-                self.emit_part(part, &text, with_extra(part.formatting));
+                self.emit_part(part, &texts[i], with_extra(part.formatting));
             }
             self.close_inline_group(group);
             self.set_parent(self.level, None);
@@ -1755,7 +2009,9 @@ impl<'a> Walker<'a> {
             Some(item)
         } else {
             let part = &min_parts[0];
-            let text = resolve_line_breaks(&squash_ws(&part.text));
+            let text = resolve_line_breaks(&squash_ws(&part.text))
+                .trim()
+                .to_string();
             let clean = clean_unicode(&text);
             let orig = (text != clean).then_some(text);
             Some(self.tree.add(
@@ -1796,25 +2052,16 @@ impl<'a> Walker<'a> {
             parent,
             self.layer,
             TreeKind::Table {
+                footnotes: Vec::new(),
                 table: Table::default(),
                 rich_cells: Vec::new(),
                 captions: caption.into_iter().collect(),
             },
         );
-        // `thead` / `tbody` are unwrapped; a `tfoot`'s rows are not reached.
-        let mut rows: Vec<ElementRef<'a>> = Vec::new();
-        for child in tag.children().filter_map(ElementRef::wrap) {
-            match child.value().name() {
-                "tr" => rows.push(child),
-                "thead" | "tbody" => rows.extend(
-                    child
-                        .children()
-                        .filter_map(ElementRef::wrap)
-                        .filter(|c| c.value().name() == "tr"),
-                ),
-                _ => {}
-            }
-        }
+        // upstream's `_unwrap_table_sections` (docling#4323): the row groups
+        // are unwrapped, and the `tfoot`s' rows come after every other row,
+        // wherever the element sits (HTML 4 put it before `tbody`).
+        let rows = super::html::table_rows(tag);
         let cells_of = |tr: ElementRef<'a>| -> Vec<ElementRef<'a>> {
             tr.children()
                 .filter_map(ElementRef::wrap)
@@ -1930,9 +2177,11 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
-                let is_th = cell.value().name() == "th";
                 // docling#4216: a row-header row's cells label the rows they
-                // span into — row headers, not column headers.
+                // span into — row headers, not column headers; a `<th
+                // scope>` says which it heads (docling#5446, #1174).
+                let (column_header, is_row_header) =
+                    cell_header_flags(cell.value(), col_header, row_header);
                 cells.push(TableCell {
                     text: text.clone(),
                     bbox: None,
@@ -1940,8 +2189,8 @@ impl<'a> Walker<'a> {
                     start_col: col_idx,
                     row_span,
                     col_span,
-                    column_header: col_header && !row_header,
-                    row_header: row_header || (!col_header && is_th),
+                    column_header,
+                    row_header: is_row_header,
                     row_section,
                 });
                 if let Some(gid) = rich_group {
@@ -2002,9 +2251,14 @@ impl<'a> Walker<'a> {
                 hyperlink: Some(docling_href(a)),
                 formatting: None,
                 code: false,
+                formula: false,
             });
         }
-        if let Some(fig) = ancestor_named(*img, "figure", None) {
+        // The first picture of a figure claims its `<figcaption>`; a later
+        // one falls back to its `alt` (docling#4745, #1177).
+        if let Some(fig) = ancestor_named(*img, "figure", None)
+            .filter(|f| !self.captioned_figures.contains(&f.id()))
+        {
             if let Some(cap) = fig
                 .children()
                 .filter_map(ElementRef::wrap)
@@ -2012,6 +2266,7 @@ impl<'a> Walker<'a> {
             {
                 caption = self.extract(*cap, false, true, false);
                 fig_cap = Some(cap);
+                self.captioned_figures.insert(fig.id());
             }
         }
         if caption.is_empty() {
@@ -2021,35 +2276,17 @@ impl<'a> Walker<'a> {
                     hyperlink: None,
                     formatting: None,
                     code: false,
+                    formula: false,
                 });
             }
         }
-        let single = to_single(&caption);
-        let mut captions = Vec::new();
-        if !single.text.is_empty() {
-            let text = clean_unicode(single.text.trim());
-            let orig = Some(single.text.clone()).filter(|o| *o != text);
-            // `doc.add_text(label=CAPTION, …)` with no parent: the body.
-            captions.push(self.add_annotated(
-                "caption",
-                text,
-                orig,
-                single.formatting,
-                single.hyperlink,
-                None,
-            ));
-            // The caption belongs to its `<figcaption>`; an `alt` or link
-            // text caption to the image.
-            if let Some(cap) = fig_cap {
-                self.record(*cap, first);
-            }
-        }
+        let single = to_single(&normalize_whitespace(caption));
         let image = super::html::img_src(e).and_then(|s| self.images.resolve(&s));
         let pic = self.tree.add(
             parent,
             self.layer,
             TreeKind::Picture {
-                captions,
+                captions: Vec::new(),
                 image,
                 extra_classes: Vec::new(),
                 classification: None,
@@ -2060,6 +2297,28 @@ impl<'a> Walker<'a> {
             },
         );
         self.record(*img, first);
+        if !single.text.is_empty() {
+            let text = clean_unicode(&single.text);
+            let orig = Some(single.text.clone()).filter(|o| *o != text);
+            // The caption is a child of its picture, as the PDF pipeline
+            // has it, so it stays with the picture in its section or rich
+            // table cell instead of trailing in the body (docling#5037).
+            let cap_first = self.tree.items.len();
+            let cap = self.add_annotated(
+                "caption",
+                text,
+                orig,
+                single.formatting,
+                single.hyperlink,
+                Some(pic),
+            );
+            if let TreeKind::Picture { captions, .. } = &mut self.tree.items[pic].kind {
+                captions.push(cap);
+            }
+            // The caption belongs to its `<figcaption>`; an `alt` or link
+            // text caption to the image.
+            self.record(fig_cap.map_or(*img, |c| *c), cap_first);
+        }
         pic
     }
 
@@ -2067,11 +2326,11 @@ impl<'a> Walker<'a> {
     /// text item under the current parent; `None` when it holds no text.
     fn emit_caption(&mut self, cap: ElementRef<'a>) -> Option<usize> {
         let parts = self.extract(*cap, false, true, false);
-        let single = to_single(&parts);
+        let single = to_single(&normalize_whitespace(parts));
         if single.text.trim().is_empty() {
             return None;
         }
-        let text = clean_unicode(single.text.trim());
+        let text = clean_unicode(&single.text);
         let parent = self.parent();
         let first = self.tree.items.len();
         let r = self.add_annotated(
@@ -2182,27 +2441,65 @@ fn simplify(parts: Vec<Part>) -> Vec<Part> {
         return out;
     };
     let mut cur = first.clone();
-    let mut last_elm = first.text.clone();
     for p in &parts[1..] {
         if p.same_annotation(&cur) {
-            let sep = if p.text.trim().is_empty() || last_elm.trim().is_empty() {
-                ""
-            } else {
-                " "
-            };
-            cur.text.push_str(sep);
+            // Same-format neighbours merge faithfully: the whitespace between
+            // them is already in the run text (#997).
             cur.text.push_str(&p.text);
-            last_elm = p.text.clone();
         } else {
             out.push(cur);
             cur = p.clone();
-            last_elm = p.text.clone();
         }
     }
     if !cur.text.is_empty() {
         out.push(cur);
     }
     out
+}
+
+/// upstream's `AnnotatedTextList.normalize_whitespace` (docling#3891):
+/// whitespace at a run boundary — in either run or in a whitespace-only run
+/// between them — collapses to one space, carried by the left run so it sits
+/// outside the right run's formatting, and the block's outer edges are
+/// trimmed. A code run is wrapped in `` ` `` downstream, whose delimiters keep
+/// whitespace in, so the space goes on the plain neighbour, or becomes a
+/// plain `" "` run of its own between two code runs. Not for preformatted
+/// content.
+fn normalize_whitespace(parts: Vec<Part>) -> Vec<Part> {
+    let mut kept: Vec<Part> = Vec::with_capacity(parts.len());
+    let mut pending = false;
+    for at in parts {
+        if at.text.is_empty() {
+            continue;
+        }
+        let (lead, core, trail) = docling_core::inline::split_edges(&at.text);
+        if core.is_empty() {
+            pending = true;
+            continue;
+        }
+        let mut core = core.to_string();
+        let trailing = !trail.is_empty();
+        if (pending || !lead.is_empty()) && !kept.is_empty() {
+            let last = kept.last_mut().expect("non-empty");
+            // Keep boundary whitespace outside code and formula delimiters.
+            if !(last.code || last.formula) {
+                last.text.push(' ');
+            } else if !(at.code || at.formula) {
+                core.insert(0, ' ');
+            } else {
+                kept.push(Part {
+                    text: " ".into(),
+                    hyperlink: None,
+                    formatting: None,
+                    code: false,
+                    formula: false,
+                });
+            }
+        }
+        pending = trailing;
+        kept.push(Part { text: core, ..at });
+    }
+    kept
 }
 
 /// upstream's `AnnotatedTextList.split_by_newline`: two or more `<br>`
@@ -2273,15 +2570,16 @@ fn to_single(parts: &[Part]) -> Part {
         hyperlink = None;
     }
     for p in parts {
-        text.push_str(p.text.trim());
-        text.push(' ');
+        // The boundary whitespace is in the run text: concatenate as is.
+        text.push_str(&p.text);
         code = p.code || code;
     }
     Part {
-        text: resolve_line_breaks(&text),
+        text: resolve_line_breaks(&text).trim().to_string(),
         hyperlink,
         formatting,
         code,
+        formula: false,
     }
 }
 
@@ -2308,6 +2606,7 @@ mod tests {
             TreeKind::Picture { .. } => "picture".into(),
             TreeKind::FieldRegion { .. } => "field_region".into(),
             TreeKind::KeyValueGraph { .. } => "key_value_region".into(),
+            TreeKind::Track { .. } => "track".into(),
         }
     }
 
@@ -2330,6 +2629,7 @@ mod tests {
                 ..Formatting::default()
             }),
             code: false,
+            formula: false,
         };
         let out = simplify(vec![
             p("a", false),
@@ -2339,7 +2639,8 @@ mod tests {
             p("d", true),
         ]);
         let texts: Vec<&str> = out.iter().map(|p| p.text.as_str()).collect();
-        assert_eq!(texts, ["a b", "c\nd"]);
+        // Concatenated as they are: the runs carry their whitespace (#997).
+        assert_eq!(texts, ["ab", "c\nd"]);
     }
 
     /// One `<br>` is a newline inside the paragraph, two start a new one; the
@@ -2351,6 +2652,7 @@ mod tests {
             hyperlink: None,
             formatting: None,
             code: false,
+            formula: false,
         };
         let lists = split_by_newline(&[p(format!("a {BR} b{BR}{BR}c ")), p("d".into())]);
         let texts: Vec<Vec<&str>> = lists
@@ -2447,11 +2749,11 @@ mod tests {
         assert_eq!(
             parts,
             [
-                ("text", "Some"),
-                ("text", "bold"),
-                ("text", "and a"),
-                ("text", "link"),
-                ("text", "and"),
+                ("text", "Some "),
+                ("text", "bold "),
+                ("text", "and a "),
+                ("text", "link "),
+                ("text", "and "),
                 ("code", "x"),
                 ("text", "."),
             ]
@@ -2608,6 +2910,29 @@ mod tests {
         assert!(t.items[0].children.contains(&1));
     }
 
+    /// docling#5545 (#1300): a `<details>` in a table cell stays in the
+    /// cell — its section group is the cell's rich-cell content, not a
+    /// group parented outside the table.
+    #[test]
+    fn details_stay_in_their_table_cell() {
+        let t = tree(
+            r#"<body><table><tr><th>Tip</th></tr><tr><td><details><summary>Show example</summary><p>Run it twice</p></details></td></tr></table><p>After</p></body>"#,
+        );
+        let labels: Vec<String> = t.items.iter().map(label).collect();
+        let table = labels.iter().position(|l| l == "table").unwrap();
+        let details = labels
+            .iter()
+            .position(|l| l == "section:details")
+            .unwrap_or_else(|| panic!("{labels:?}"));
+        let group = t.items[details].parent.unwrap();
+        assert!(
+            labels[group].starts_with("unspecified:rich_cell_group_"),
+            "{labels:?}"
+        );
+        assert_eq!(t.items[group].parent, Some(table));
+        assert!(!t.items[table].children.is_empty());
+    }
+
     /// #903: the issue's reduction — a heading with an `id`, an anonymous
     /// `<p class="norm">` in a styled `<div>` — comes back with a locator
     /// per block, the runs of the paragraph's inline group included.
@@ -2666,7 +2991,13 @@ mod tests {
         let [item] = t.blocks[1].items[..] else {
             panic!("one top-level item: {:?}", t.blocks[1].items);
         };
-        assert_eq!(text(&t.items[item]), t.blocks[1].text);
+        // The three plain spans merge into one run that keeps their
+        // whitespace verbatim, as docling 2.148 does (`79   Die …`, #997);
+        // the block's text is the normalized one.
+        assert_eq!(
+            text(&t.items[item]).split_whitespace().collect::<Vec<_>>(),
+            t.blocks[1].text.split_whitespace().collect::<Vec<_>>()
+        );
         assert_eq!(t.items[item].block, Some(1));
         assert!(t.items.iter().all(|it| it.block.is_some()));
     }
@@ -2941,5 +3272,83 @@ mod tests {
         assert!(t.blocks[p79 + 1]
             .text
             .starts_with("80 Zu den Bestandteilen"));
+    }
+
+    fn dump(t: &ItemTree) -> Vec<(String, String, Option<usize>)> {
+        t.items
+            .iter()
+            .map(|it| (label(it), text(it).to_string(), it.parent))
+            .collect()
+    }
+
+    /// docling#5536 (#1300): `<span data-math-tex>` is an inline `formula`
+    /// item holding the attribute's TeX — its rendered children unread; a
+    /// blank attribute keeps the children's text.
+    #[test]
+    fn math_tex_span_is_an_inline_formula() {
+        let t = tree(
+            r#"<body><p>Before <span data-math-tex="E=mc^2">E = mc<sup>2</sup></span> after.</p><p><span data-math-tex=" ">Visible</span> text.</p></body>"#,
+        );
+        let s = |l: &str, t: &str, p: Option<usize>| (l.to_string(), t.to_string(), p);
+        assert_eq!(
+            dump(&t),
+            [
+                s("inline:group", "", None),
+                s("text", "Before ", Some(0)),
+                s("formula", "E=mc^2", Some(0)),
+                s("text", " after.", Some(0)),
+                s("text", "Visible text.", None),
+            ]
+        );
+    }
+
+    /// docling#5536: a list item's `<figure><img><figcaption>` keeps the
+    /// caption with its picture, out of the item text.
+    #[test]
+    fn list_figure_keeps_caption_with_its_picture() {
+        let t = tree(
+            r#"<body><ul><li>item <figure><img src="test.png"><figcaption>cap</figcaption></figure></li></ul></body>"#,
+        );
+        let s = |l: &str, t: &str, p: Option<usize>| (l.to_string(), t.to_string(), p);
+        assert_eq!(
+            dump(&t),
+            [
+                s("list:list", "", None),
+                s("list_item", "item", Some(0)),
+                s("picture", "", Some(1)),
+                s("caption", "cap", Some(2)),
+            ]
+        );
+        match &t.items[2].kind {
+            TreeKind::Picture { captions, .. } => assert_eq!(captions, &vec![3]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// docling#5536: a `<dl>` nested in a `<dt>` is processed under that
+    /// term; a leading `<dd>` holding a `<dl>` is an ordinary description.
+    #[test]
+    fn dl_nested_in_dt_goes_under_the_term() {
+        let t = tree(
+            r#"<body><dl><dt>Term<dl><dt>Inner</dt><dd>inner def</dd></dl></dt><dd>def</dd></dl><dl><dd>lead<dl><dt>T2</dt></dl></dd></dl></body>"#,
+        );
+        let s = |l: &str, t: &str, p: Option<usize>| (l.to_string(), t.to_string(), p);
+        assert_eq!(
+            dump(&t),
+            [
+                s("list:description list", "", None),
+                s("list_item", "Term", Some(0)),
+                s("list:description list", "", Some(1)),
+                s("list_item", "Inner", Some(2)),
+                s("list:descriptions", "", Some(3)),
+                s("list_item", "inner def", Some(4)),
+                s("list:descriptions", "", Some(1)),
+                s("list_item", "def", Some(6)),
+                s("list:description list", "", None),
+                s("list_item", "lead", Some(8)),
+                s("list:description list", "", Some(9)),
+                s("list_item", "T2", Some(10)),
+            ]
+        );
     }
 }

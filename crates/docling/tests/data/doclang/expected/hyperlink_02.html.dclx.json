@@ -1,6 +1,6 @@
 {
   "schema_name": "DoclingDocument",
-  "version": "1.10.0",
+  "version": "1.12.0",
   "name": "hyperlink_02.html",
   "origin": {
     "mimetype": "text/plain",
@@ -56,6 +56,7 @@
       "prov": [],
       "orig": "Home",
       "text": "Home",
+      "hyperlink": "/home.html",
       "level": 1
     }
   ],

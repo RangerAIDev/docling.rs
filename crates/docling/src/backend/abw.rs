@@ -208,6 +208,7 @@ fn emit_paragraph(
             level,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -354,6 +355,7 @@ fn runs_inline(runs: &[Run]) -> Vec<InlineRun> {
             },
             code: false,
             formula: false,
+            hyperlink: None,
         })
         .collect()
 }
