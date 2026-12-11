@@ -435,6 +435,22 @@ fn parse_font(doc: &Document, name: &[u8], fdict: &Dictionary) -> Font {
                     widths.insert(u32::from(code), w);
                 }
             }
+            // Ranger row 8: a code `/Differences` names draws the named
+            // glyph, so it advances by that glyph's AFM width, not by the
+            // width the AFM lists at the code (`[1 /minus]`: 549, where
+            // code 1 has none).
+            if let Some(enc) = &simple_encoding {
+                for code in differences_codes(doc, fdict) {
+                    let named = enc.get(&code).and_then(|&ch| {
+                        (0..=255u8)
+                            .find(|&c| crate::symbol_fonts::face_text(face, c) == Some(ch))
+                            .and_then(|c| crate::symbol_fonts::face_width(face, c))
+                    });
+                    if let Some(w) = named {
+                        widths.insert(u32::from(code), w);
+                    }
+                }
+            }
             default_width = 500.0;
         } else {
             // Any other simple font without `/Widths` (a non-embedded
