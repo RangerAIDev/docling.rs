@@ -58,27 +58,39 @@ with tag sequence
 
 1
 
-2
-
 C C
+
+3
+
+C
+
+C
+
+C
+
+C
+
+2
 
 L
 
-C C C 3
+C C
 
-C C C
+C C
 
-C C C
+C C
+
+C C
+
+NL
+
+NL
 
 NL
 
 NL
 
 NL
-
-NL
-
-C C C NL
 
 BBoxes can be
 

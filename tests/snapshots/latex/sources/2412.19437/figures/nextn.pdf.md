@@ -106,10 +106,10 @@ Linear Projection
 
 concatenation
 
-RMSNorm RMSNorm
+Shared Embedding Layer
 
 2
 
-Shared Embedding Layer
+RMSNorm RMSNorm
 
 ··

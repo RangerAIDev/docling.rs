@@ -4,6 +4,8 @@
 
 2
 
+2
+
 A
 
 B
@@ -11,6 +13,8 @@ B
 1
 
 C
+
+D
 
 NL
 
@@ -30,7 +34,7 @@ C
 
 3
 
-C L L L 2
+C L L L
 
 C
 
@@ -60,9 +64,9 @@ X X X
 
 4 - 2d merges: "C", "L", "U", "X"
 
-L L L
+C C
 
-C C D
+L L L
 
 C C C
 

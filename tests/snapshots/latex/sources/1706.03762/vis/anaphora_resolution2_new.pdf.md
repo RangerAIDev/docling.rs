@@ -38,9 +38,11 @@ this
 
 this is
 
-is what we are
+is what
 
-what we are missing
+what we are
+
+we are missing
 
 missing
 
@@ -52,7 +54,7 @@ in
 
 in my
 
-my opinion &lt;EOS&gt;
+my opinion
 
 opinion
 
@@ -63,5 +65,7 @@ opinion
 &lt;EOS&gt;
 
 &lt;pad&gt;
+
+&lt;EOS&gt;
 
 &lt;pad&gt;
