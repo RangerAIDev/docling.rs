@@ -1,0 +1,23 @@
+{
+  "version": "1.10.0",
+  "has_tracks": false,
+  "pictures": [],
+  "children": {
+    "#/furniture": [],
+    "#/body": [
+      {
+        "$ref": "#/texts/0"
+      },
+      {
+        "$ref": "#/texts/1"
+      }
+    ],
+    "#/texts/0": [],
+    "#/texts/1": []
+  },
+  "refs": [
+    "#/body",
+    "#/texts/0",
+    "#/texts/1"
+  ]
+}

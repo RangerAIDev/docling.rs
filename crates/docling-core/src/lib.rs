@@ -13,6 +13,7 @@
 pub mod assets;
 pub mod base64;
 pub mod chunker;
+pub mod compat;
 pub mod confidence;
 mod doclang;
 mod doclang_tree;
