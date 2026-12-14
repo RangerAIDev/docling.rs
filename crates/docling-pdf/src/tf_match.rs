@@ -625,3 +625,93 @@ pub fn match_and_post_process(
     );
     (cells_wo, final_matches)
 }
+
+/// Ranger divergence from docling (RD-430): give each word the post-processor
+/// left without a cell to the cell it overlaps most once every predicted cell
+/// is grown to fill its rows (see [`grow_to_rows`]). Words already matched keep
+/// their cell, so a table docling fills completely is unchanged.
+///
+/// TableFormer's box for a tall multi-line cell often covers only its first
+/// lines. The lines under it overlap no cell and, lying between two rows'
+/// bands, are not picked up by step 9 either: docling drops them from the
+/// table and the document. `predicted` is the cell list before
+/// post-processing, in the same coordinate space as `words`.
+pub fn place_dropped_words(
+    mut cells: Vec<TfCell>,
+    mut matches: Matches,
+    predicted: &[TfCell],
+    words: &[PdfWord],
+) -> (Vec<TfCell>, Matches) {
+    let dropped: Vec<PdfWord> = words
+        .iter()
+        .filter(|w| !matches.contains_key(&w.id))
+        .cloned()
+        .collect();
+    if dropped.is_empty() {
+        return (cells, matches);
+    }
+    let grown = grow_to_rows(predicted);
+    let best = do_final_assignment(&intersection_over_pdf_match(&grown, &dropped));
+    let mut max_cell_id = cells.iter().map(|c| c.cell_id).max().unwrap_or(0);
+    for word in &dropped {
+        let Some(m) = best.get(&word.id).and_then(|l| l.first()) else {
+            continue;
+        };
+        let Some(source) = grown.iter().find(|c| c.cell_id == m.table_cell_id) else {
+            continue;
+        };
+        // As in step 9: grow the cell already at that grid position, or add one.
+        let existing = cells
+            .iter()
+            .position(|c| c.row_id == source.row_id && c.column_id == source.column_id);
+        let table_cell_id = match existing {
+            Some(ix) => {
+                cells[ix].bbox = merge_two_bboxes(&cells[ix].bbox, &word.bbox);
+                cells[ix].cell_id
+            }
+            None => {
+                max_cell_id += 1;
+                cells.push(TfCell {
+                    bbox: word.bbox,
+                    cell_id: max_cell_id,
+                    ..source.clone()
+                });
+                max_cell_id
+            }
+        };
+        matches.insert(
+            word.id,
+            vec![MatchEntry {
+                table_cell_id,
+                score: m.score,
+            }],
+        );
+    }
+    (cells, matches)
+}
+
+/// The predicted cells grown, never shrunk, to fill their rows vertically: a
+/// cell reaches up to the highest top among the cells of its first row and
+/// down to that top of the row after its last. The last row keeps its own
+/// bottom: below it is the table region's margin, not a row the model missed.
+fn grow_to_rows(predicted: &[TfCell]) -> Vec<TfCell> {
+    let mut row_tops: BTreeMap<usize, f64> = BTreeMap::new();
+    for c in predicted {
+        let top = row_tops.entry(c.row_id).or_insert(c.bbox[1]);
+        *top = top.min(c.bbox[1]);
+    }
+    predicted
+        .iter()
+        .map(|c| {
+            let mut grown = c.clone();
+            if let Some(&top) = row_tops.get(&c.row_id) {
+                grown.bbox[1] = grown.bbox[1].min(top);
+            }
+            let last_row = c.row_id + c.rowspan_val.max(1) - 1;
+            if let Some((_, &next_top)) = row_tops.range(last_row + 1..).next() {
+                grown.bbox[3] = grown.bbox[3].max(next_top);
+            }
+            grown
+        })
+        .collect()
+}

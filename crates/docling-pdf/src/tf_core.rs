@@ -506,8 +506,11 @@ fn docling_match_rows(
         dump_match_inputs(&dir, &tf_cells, &scaled_words);
     }
 
+    let predicted = tf_cells.clone();
     let (cells_wo, final_matches) =
         crate::tf_match::match_and_post_process(tf_cells, &scaled_words);
+    let (cells_wo, final_matches) =
+        crate::tf_match::place_dropped_words(cells_wo, final_matches, &predicted, &scaled_words);
 
     // `_merge_tf_output`: group per (column, row) in ascending-pdf-id order; the
     // first word's table cell fixes the group's offsets and spans.
@@ -771,5 +774,74 @@ mod tests {
         assert_eq!((cells[0].colspan, cells[0].rowspan), (2, 1));
         assert_eq!((cells[0].row, cells[0].col), (0, 0));
         assert_eq!((cells[1].row, cells[1].col), (1, 0));
+    }
+
+    /// A predicted cell in a 200 pt square region, from its page-point box.
+    fn predicted(row: usize, col: usize, [l, t, r, b]: [f32; 4]) -> TableCell {
+        TableCell {
+            row,
+            col,
+            colspan: 1,
+            rowspan: 1,
+            tag: FCEL,
+            class: 2,
+            cx: (l + r) / 2.0 / 200.0,
+            cy: (t + b) / 2.0 / 200.0,
+            w: (r - l) / 200.0,
+            h: (b - t) / 200.0,
+        }
+    }
+
+    fn word(text: &str, [l, t, r, b]: [f32; 4]) -> TextCell {
+        TextCell {
+            text: text.into(),
+            l,
+            t,
+            r,
+            b,
+        }
+    }
+
+    /// Two rows of two columns; row 0's second cell is predicted over its
+    /// first line only, as TableFormer does for a tall multi-line cell.
+    fn short_tall_cell() -> Vec<TableCell> {
+        vec![
+            predicted(0, 0, [10.0, 10.0, 30.0, 20.0]),
+            predicted(0, 1, [50.0, 10.0, 190.0, 22.0]),
+            predicted(1, 0, [10.0, 120.0, 30.0, 130.0]),
+            predicted(1, 1, [50.0, 120.0, 190.0, 132.0]),
+        ]
+    }
+
+    // RD-430: a line between two rows' bands overlaps no cell and docling's
+    // orphan step drops it; it now joins the row it sits in.
+    #[test]
+    fn a_line_under_a_short_predicted_cell_stays_in_its_row() {
+        let words = [
+            word("1.", [12.0, 10.0, 28.0, 20.0]),
+            word("first", [52.0, 10.0, 90.0, 20.0]),
+            word("gap", [52.0, 40.0, 90.0, 50.0]),
+            word("2.", [12.0, 120.0, 28.0, 130.0]),
+            word("next", [52.0, 120.0, 90.0, 130.0]),
+        ];
+        let grid = table_rows(&short_tall_cell(), [0.0, 0.0, 200.0, 200.0], &words).unwrap();
+        assert_eq!(grid.rows[0], ["1.", "first gap"]);
+        assert_eq!(grid.rows[1], ["2.", "next"]);
+    }
+
+    // RD-430: only dropped words are placed by the grown rows; a word docling
+    // matched keeps its cell even where the grown row above overlaps it more.
+    #[test]
+    fn a_word_docling_matched_keeps_its_cell() {
+        let words = [
+            word("1.", [12.0, 10.0, 28.0, 20.0]),
+            word("first", [52.0, 10.0, 90.0, 20.0]),
+            word("gap", [52.0, 40.0, 90.0, 50.0]),
+            word("2.", [12.0, 120.0, 28.0, 130.0]),
+            word("edge", [52.0, 112.0, 90.0, 122.0]),
+        ];
+        let grid = table_rows(&short_tall_cell(), [0.0, 0.0, 200.0, 200.0], &words).unwrap();
+        assert_eq!(grid.rows[0], ["1.", "first gap"]);
+        assert_eq!(grid.rows[1], ["2.", "edge"]);
     }
 }
