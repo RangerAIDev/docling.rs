@@ -9,6 +9,7 @@
 //! deserializer's rules — pretty-printed indentation collapses, while CDATA
 //! sections and `<content>` wrappers keep their text verbatim.
 
+use super::doclang_tree::is_head_tag;
 use roxmltree::{Document, Node as XmlNode, NodeType};
 
 use crate::backend::ooxml::Package;
@@ -36,6 +37,11 @@ impl DeclarativeBackend for DoclangBackend {
             source.text()?.to_string()
         };
         super::xml_depth::check(&xml, "doclang")?;
+        // DocLang 0.9's reading rules first, as docling-core's deserializer
+        // applies them (`_apply_whitespace_rules`): each text node holds
+        // exactly its reading, so both walks below read text as is — a
+        // whitespace sequence one space, none at a block's edges.
+        let xml = docling_core::doclang_apply_reading_rules(&xml).unwrap_or(xml);
         let dom = Document::parse(&xml).map_err(|e| ConversionError::with_source("doclang", e))?;
         let root = dom.root_element();
         if root.tag_name().name() != "doclang" {
@@ -46,11 +52,35 @@ impl DeclarativeBackend for DoclangBackend {
         }
         check_table_budget(root)?;
         let mut doc = DoclingDocument::new(&source.name);
-        walk_body(root, &mut doc.nodes);
+        walk_body(root, &mut doc.nodes, &mut Threads::default());
         // The JSON export reads docling's item tree (see `doclang_tree`);
         // the deserializer lays every document out on 512×512 pages, one
         // per `<page_break>`, which the export's page map is built from.
-        let (tree, pages) = super::doclang_tree::build(root, pkg.as_mut());
+        let (mut tree, pages) = super::doclang_tree::build(root, pkg.as_mut());
+        // An archive's track media (`audio/N.*`, `video/N.*`) is read by the
+        // tree walk; the flat stream's tracks — what a located document's
+        // DocLang is written from — hold the same, track for track.
+        let media: Vec<_> = tree
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                docling_core::tree::TreeKind::Track { audio, video, .. } => {
+                    Some((audio.clone(), video.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut tracks = Vec::new();
+        collect_tracks(&mut doc.nodes, &mut tracks);
+        for (node, (a, v)) in tracks.into_iter().zip(media) {
+            if let Node::TrackItem { audio, video, .. } = node {
+                *audio = a;
+                *video = v;
+            }
+        }
+        // DocLang's reading rules give every run its own whitespace — the
+        // runs schema 1.11.0 expects (#997).
+        tree.inline_whitespace = true;
         doc.tree = Some(tree);
         for page_no in 1..=pages {
             doc.push(Node::PageInfo {
@@ -112,17 +142,92 @@ fn check_table_budget(root: XmlNode) -> Result<(), ConversionError> {
     Ok(())
 }
 
-fn walk_body(parent: XmlNode, out: &mut Vec<Node>) {
+/// `_thread_registry` (#1207): the node a `(thread_id, element name)`
+/// started, which the thread's later fragments continue.
+type Threads = std::collections::HashMap<(String, String), usize>;
+
+/// A threaded element's key: its `<thread>` head's id and its name.
+fn thread_key(el: XmlNode) -> Option<(String, String)> {
+    super::doclang_tree::thread_id(el).map(|id| (id, el.tag_name().name().to_string()))
+}
+
+/// A later fragment of a thread: its text continues the node the thread
+/// started (`_append_textual_fragment`). `false` when that node takes none.
+fn append_fragment(node: &mut Node, fragment: &str) -> bool {
+    match node {
+        Node::Paragraph { text } | Node::Heading { text, .. } => {
+            text.push_str(fragment);
+            true
+        }
+        Node::Furniture { inner, .. } => append_fragment(inner, fragment),
+        _ => false,
+    }
+}
+
+/// A threaded heading or text (#1207): a later fragment is appended to the
+/// node its thread started — its text as read, edge whitespace included,
+/// since the fragments are cuts of one text — and `true` returned; a first
+/// fragment is registered once pushed (`register`).
+fn continue_thread(el: XmlNode, out: &mut [Node], threads: &Threads) -> bool {
+    let Some(key) = thread_key(el) else {
+        return false;
+    };
+    let Some(&idx) = threads.get(&key) else {
+        return false;
+    };
+    let fragment = inline_runs(el, true).text;
+    let fragment = fragment.trim_end_matches(XML_WS);
+    match out.get_mut(idx) {
+        Some(node) => append_fragment(node, fragment),
+        None => false,
+    }
+}
+
+/// After the first fragment of a thread was pushed: register it, its text
+/// keeping the trailing whitespace the next fragment continues after.
+fn register_thread(el: XmlNode, out: &mut [Node], threads: &mut Threads) {
+    let Some(key) = thread_key(el) else {
+        return;
+    };
+    let Some(idx) = out.len().checked_sub(1) else {
+        return;
+    };
+    let raw = inline_runs(el, true).text;
+    let trail = &raw[raw.trim_end_matches(XML_WS).len()..];
+    if !trail.is_empty() {
+        append_fragment(&mut out[idx], trail);
+    }
+    threads.insert(key, idx);
+}
+
+fn walk_body(parent: XmlNode, out: &mut Vec<Node>, threads: &mut Threads) {
     for el in parent.children().filter(|n| n.is_element()) {
+        if matches!(el.tag_name().name(), "heading" | "text") && continue_thread(el, out, threads) {
+            continue;
+        }
         match el.tag_name().name() {
             "heading" => {
                 let level: u8 = attr(el, "level")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1)
                     .max(1);
-                // A heading's `<href>` head is dropped — docling's deserializer
-                // keeps heading text plain.
-                let inline = parse_inline(el);
+                // A heading's own `<href>` links its whole text; one whose
+                // body holds linked runs is read as those runs, each with
+                // its link and the others inheriting the heading's
+                // (docling-core#1019).
+                let linked_runs = el
+                    .children()
+                    .filter(|c| c.is_element() && !is_head_tag(c.tag_name().name()))
+                    .any(|c| c.descendants().any(|d| d.has_tag_name("href")));
+                let inline = if linked_runs {
+                    parse_inline(el)
+                } else {
+                    let mut inline = parse_inline_with(el, false);
+                    if let Some(uri) = &inline.href {
+                        inline.text = docling_core::hyperlink::markdown_link(&inline.text, uri);
+                    }
+                    inline
+                };
                 if inline.text.is_empty() {
                     continue;
                 }
@@ -134,6 +239,7 @@ fn walk_body(parent: XmlNode, out: &mut Vec<Node>) {
                         text: inline.text,
                     },
                 );
+                register_thread(el, out, threads);
             }
             "text" => {
                 // A mixed `<text>` keeps its `<layer>`: docling-core 2.102
@@ -145,17 +251,11 @@ fn walk_body(parent: XmlNode, out: &mut Vec<Node>) {
                         checked,
                         text: inline.text,
                     }
-                } else if inline.href.is_some() {
-                    // A hyperlink text comes back as its plain anchor — the
-                    // target and any styling are dropped in docling's
-                    // round-trip.
-                    Node::Paragraph {
-                        text: strip_md_markers(&inline.text),
-                    }
                 } else {
                     Node::Paragraph { text: inline.text }
                 };
                 push_with_layer(out, inline.layer, node);
+                register_thread(el, out, threads);
             }
             // docling-core#865: a footnote, a page header/footer and a lone
             // caption are text items of their own label — a mixed one a host
@@ -163,54 +263,34 @@ fn walk_body(parent: XmlNode, out: &mut Vec<Node>) {
             // body text (a furniture-layer one not at all).
             "footnote" | "page_header" | "page_footer" | "caption" => {
                 let inline = parse_inline(el);
-                if !inline.text.trim().is_empty() {
+                if !inline.text.trim_matches(XML_WS).is_empty() {
                     push_with_layer(
                         out,
                         inline.layer,
                         Node::Paragraph {
-                            text: inline.text.trim().to_string(),
+                            text: inline.text.trim_matches(XML_WS).to_string(),
                         },
                     );
                 }
             }
             "formula" => {
-                let text = raw_text(el);
-                out.push(Node::Paragraph {
-                    text: format!("$${text}$$"),
-                });
-            }
-            "code" => {
-                let language = el
-                    .children()
-                    .find(|c| c.has_tag_name("label"))
-                    .and_then(|l| attr(l, "value"))
-                    .map(str::to_string);
-                out.push(Node::Code {
-                    language,
-                    text: code_text(el),
-                    orig: None,
-                    pretty: None,
-                });
-            }
-            "list" => parse_list(el, 0, out),
-            "table" => {
-                let layer = el
-                    .children()
-                    .find(|c| c.has_tag_name("layer"))
-                    .and_then(parse_layer);
-                if let Some(mut table) = parse_table(el) {
-                    // The caption, its runs kept as inline Markdown
-                    // (`Table **1** : results`, docling-core#865) — it used to
-                    // be dropped.
-                    table.caption = el
-                        .children()
-                        .find(|c| c.has_tag_name("caption"))
-                        .map(|c| parse_inline(c).text.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    push_with_layer(out, layer, Node::Table(table));
+                let mut text = format!("$${}$$", raw_text(el));
+                if let Some(uri) = head_href(el) {
+                    text = docling_core::hyperlink::markdown_link(&text, &uri);
                 }
+                out.push(Node::Paragraph { text });
             }
-            "picture" => out.push(parse_picture(el)),
+            "code" => push_float(el, el, Vec::new(), Vec::new(), out),
+            "list" => parse_list(el, 0, out),
+            "table" | "picture" => push_float(el, el, Vec::new(), Vec::new(), out),
+            "track" => out.push(parse_track(el)),
+            // A nameless group wrapping one float and its satellites — the
+            // float's footnotes, extra captions — is the float.
+            "group" if attr(el, "name").is_none_or(str::is_empty) && float_host(el).is_some() => {
+                let host = float_host(el).expect("checked");
+                let (captions, footnotes) = satellites(el);
+                push_float(el, host, captions, footnotes, out);
+            }
             "page_break" => out.push(Node::PageBreak),
             // A bare inline run at body level (an unwrapped inline group):
             // each styled element deserializes into its own text item; the
@@ -240,7 +320,7 @@ fn walk_body(parent: XmlNode, out: &mut Vec<Node>) {
                 }
             }
             // Unknown block containers: recurse so nothing inside is lost.
-            _ => walk_body(el, out),
+            _ => walk_body(el, out, threads),
         }
     }
 }
@@ -277,14 +357,70 @@ struct Inline {
     href: Option<String>,
     layer: Option<ContentLayer>,
     checkbox: Option<bool>,
+    /// The fragments (indices into the collected parts) that already carry
+    /// a link of their own: a nested `<text>` with its own `<href>` head.
+    linked: Vec<usize>,
 }
 
+/// An element's inline content with its links (docling-core#1019): an href
+/// applies to all content of its element, so each run is linked with the
+/// element's own `<href>` head unless a nested `<text>` has its own.
 fn parse_inline(el: XmlNode) -> Inline {
+    parse_inline_with(el, true)
+}
+
+/// [`parse_inline`]; `own_link = false` leaves the element's own `<href>`
+/// in [`Inline::href`] without linking its runs (a heading links its text as
+/// a whole; a caption's own link has no place in docling's Markdown).
+fn parse_inline_with(el: XmlNode, own_link: bool) -> Inline {
+    let mut inline = inline_runs(el, own_link);
+    inline.text = inline.text.trim_matches(XML_WS).to_string();
+    inline
+}
+
+/// [`parse_inline_with`] keeping the edge whitespace: a nested run's is its
+/// boundary with the next one.
+fn inline_runs(el: XmlNode, own_link: bool) -> Inline {
     let mut inline = Inline::default();
     let mut parts: Vec<String> = Vec::new();
     collect_inline(el, &mut parts, &mut inline);
-    inline.text = join_inline(parts).trim().to_string();
+    if own_link {
+        if let Some(uri) = &inline.href {
+            for (i, part) in parts.iter_mut().enumerate() {
+                if !inline.linked.contains(&i) {
+                    *part = docling_core::inline::hoist(part, |core| {
+                        docling_core::hyperlink::markdown_link(core, uri)
+                    });
+                }
+            }
+        }
+    }
+    inline.text = join_inline(parts);
     inline
+}
+
+/// `_extract_hyperlink` on one `<href>`: read as pydantic's `AnyUrl` (with
+/// a scheme) or `Path`; an empty `uri` is no link.
+fn href_value(el: XmlNode) -> Option<String> {
+    attr(el, "uri")
+        .filter(|u| !u.is_empty())
+        .map(super::html_tree::docling_href)
+}
+
+/// The `<href>` among an element's leading head nodes.
+fn head_href(el: XmlNode) -> Option<String> {
+    for n in el.children() {
+        if n.is_text() && n.text().unwrap_or("").trim_matches(XML_WS).is_empty() {
+            continue;
+        }
+        if !(n.is_element() && is_head_tag(n.tag_name().name())) {
+            break;
+        }
+        if n.has_tag_name("href") {
+            return href_value(n);
+        }
+    }
+    None
 }
 
 /// Collect an element's inline children into Markdown fragments. Plain text
@@ -300,17 +436,31 @@ fn collect_inline(el: XmlNode, parts: &mut Vec<String>, inline: &mut Inline) {
                         parts.push(raw.to_string());
                     }
                 } else {
-                    // Per-line indentation is pretty-printer layout; the line
-                    // breaks *inside* one text node are content (a multi-line
-                    // inline group keeps them through docling's round-trip).
+                    // DocLang 0.9's reading rule (docling-core#693): a
+                    // whitespace sequence reads as one space — a run's edge
+                    // whitespace is its boundary — and none at the block's
+                    // edges (`parse_inline` trims). Per-line indentation is
+                    // pretty-printer layout; the line breaks *inside* one
+                    // text node are content (a multi-line inline group keeps
+                    // them through docling's round-trip).
                     let kept = raw
                         .lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty())
                         .collect::<Vec<_>>()
                         .join("\n");
-                    if !kept.is_empty() {
-                        parts.push(kept);
+                    let lead = raw.starts_with(|c: char| c.is_ascii_whitespace());
+                    let trail = raw.ends_with(|c: char| c.is_ascii_whitespace());
+                    if kept.is_empty() {
+                        if !raw.is_empty() {
+                            parts.push(" ".to_string());
+                        }
+                    } else {
+                        parts.push(format!(
+                            "{}{kept}{}",
+                            if lead { " " } else { "" },
+                            if trail { " " } else { "" }
+                        ));
                     }
                 }
             }
@@ -329,11 +479,19 @@ fn collect_inline(el: XmlNode, parts: &mut Vec<String>, inline: &mut Inline) {
                 // No Markdown marker — the content flattens to plain text.
                 "underline" | "subscript" | "superscript" => parts.push(inline_md(child)),
                 "code" => parts.push(docling_core::code_span(&flatten_text(child))),
-                // docling's inline formula serializes space-padded (" $eq$ "),
-                // which stacks with a neighbour's own boundary space into the
-                // double-space the reference shows.
-                "formula" => parts.push(format!(" ${}$ ", raw_text(child))),
-                "href" => inline.href = attr(child, "uri").map(str::to_string),
+                // An inline formula run: its neighbours carry the spaces
+                // (docling-core 2.106's faithful join, #997).
+                "formula" => parts.push(format!("${}$", raw_text(child))),
+                // A nested run: linked by its own head, else by this
+                // element's (docling-core#1019).
+                "text" => {
+                    let sub = inline_runs(child, true);
+                    if sub.href.is_some() {
+                        inline.linked.push(parts.len());
+                    }
+                    parts.push(sub.text);
+                }
+                "href" => inline.href = href_value(child),
                 "layer" => inline.layer = parse_layer(child),
                 "checkbox" => inline.checkbox = Some(attr(child, "class") == Some("selected")),
                 "location" => {}
@@ -360,23 +518,27 @@ fn wrap_md(el: XmlNode, marker: &str) -> String {
     if inner.is_empty() {
         String::new()
     } else {
-        format!("{marker}{inner}{marker}")
+        // Edge whitespace goes outside the markers (#997).
+        docling_core::inline::hoist(&inner, |core| format!("{marker}{core}{marker}"))
     }
 }
 
-/// Join inline fragments with single spaces — the deserializer reads each
-/// pretty-printed line as one text node, and sibling nodes are separated by
-/// the layout newline the emitter wrote, which renders as a space.
+/// Join inline fragments as they are: each carries its own boundary
+/// whitespace (a pretty-printed layout newline reads as a space).
 fn join_inline(parts: Vec<String>) -> String {
     let mut s = String::new();
     for part in parts {
         if part.is_empty() {
             continue;
         }
-        if !s.is_empty() && !s.ends_with(' ') && !part.starts_with(' ') {
-            s.push(' ');
+        // The runs carry their own boundary whitespace (DocLang 0.9,
+        // schema 1.11.0, #997): concatenate, one space where both sides
+        // bring one.
+        if s.ends_with(' ') && part.starts_with(' ') {
+            s.push_str(&part[1..]);
+        } else {
+            s.push_str(&part);
         }
-        s.push_str(&part);
     }
     // No trim here: iterative assembly relies on boundary spaces surviving
     // between rounds (a `<content>` trailing space + a formula's leading space
@@ -384,11 +546,16 @@ fn join_inline(parts: Vec<String>) -> String {
     s
 }
 
+/// `_XML_WHITESPACE`: what DocLang reads as whitespace — space, tab, CR,
+/// LF; a no-break or em space is an ordinary character, kept at an edge.
+const XML_WS: &[char] = &[' ', '\t', '\r', '\n'];
+
 fn parse_layer(el: XmlNode) -> Option<ContentLayer> {
     match attr(el, "value") {
         Some("furniture") => Some(ContentLayer::Furniture),
         Some("notes") => Some(ContentLayer::Notes),
         Some("invisible") => Some(ContentLayer::Invisible),
+        Some("background") => Some(ContentLayer::Background),
         _ => None,
     }
 }
@@ -396,11 +563,20 @@ fn parse_layer(el: XmlNode) -> Option<ContentLayer> {
 /// An element's direct text, verbatim except the outer trim — formulas keep
 /// their internal spacing exactly as serialized.
 fn raw_text(el: XmlNode) -> String {
-    let mut s = String::new();
-    for n in el.children().filter(|n| n.node_type() == NodeType::Text) {
-        s.push_str(n.text().unwrap_or(""));
+    // The reading rules have run: the text nodes hold their reading and a
+    // `<content>`'s text is literal (a formula's double spaces, #997).
+    fn collect(el: XmlNode, s: &mut String) {
+        for n in el.children() {
+            if n.is_text() {
+                s.push_str(n.text().unwrap_or(""));
+            } else if n.is_element() && n.has_tag_name("content") {
+                collect(n, s);
+            }
+        }
     }
-    s.trim().to_string()
+    let mut s = String::new();
+    collect(el, &mut s);
+    s.trim_matches(XML_WS).to_string()
 }
 
 /// All text under an element, whitespace-collapsed except CDATA (verbatim).
@@ -411,13 +587,13 @@ fn flatten_text(el: XmlNode) -> String {
         if is_cdata(n) {
             parts.push(raw.to_string());
         } else {
-            let collapsed = collapse_ws(raw);
+            let collapsed = collapse_ws_edges(raw);
             if !collapsed.is_empty() {
                 parts.push(collapsed);
             }
         }
     }
-    join_inline(parts)
+    join_inline(parts).trim_matches(XML_WS).to_string()
 }
 
 /// A code block's text: CDATA verbatim; plain text trimmed of the layout
@@ -445,6 +621,31 @@ fn is_cdata(n: XmlNode) -> bool {
 
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// [`collapse_ws`] keeping one space for edge whitespace — a text node's
+/// boundary with its neighbours (DocLang 0.9, #997); a whitespace-only node
+/// is that one space.
+fn collapse_ws_edges(s: &str) -> String {
+    let core = collapse_ws(s);
+    if core.is_empty() {
+        return if s.is_empty() {
+            String::new()
+        } else {
+            " ".into()
+        };
+    }
+    let lead = if s.starts_with(char::is_whitespace) {
+        " "
+    } else {
+        ""
+    };
+    let trail = if s.ends_with(char::is_whitespace) {
+        " "
+    } else {
+        ""
+    };
+    format!("{lead}{core}{trail}")
 }
 
 /// Drop the Markdown emphasis markers a `<text>`-wrapped list-item body picked
@@ -512,13 +713,13 @@ fn parse_list(el: XmlNode, level: u8, out: &mut Vec<Node>) {
                         .and_then(|s| s.trim().parse::<u64>().ok())
                 })
                 .unwrap_or(*number);
-            let text = match &inline.href {
-                Some(uri) if !inline.text.trim().is_empty() => {
-                    docling_core::hyperlink::markdown_link(inline.text.trim(), uri)
-                }
-                _ => inline.text.trim().to_string(),
-            };
-            if text.is_empty() {
+            // The reading rules trimmed the item's edges already; what
+            // whitespace is left came from a literal `<content>`. The links
+            // are on the runs, a `<text>` body's own (docling-core#1019); a
+            // bare `<href>` in virtual text links nothing, as upstream
+            // reads it.
+            let text = inline.text.clone();
+            if text.trim_matches(XML_WS).is_empty() {
                 return;
             }
             out.push(Node::ListItem {
@@ -529,6 +730,7 @@ fn parse_list(el: XmlNode, level: u8, out: &mut Vec<Node>) {
                 level,
                 marker: marker.filter(|_| ordered),
                 location: None,
+                split: None,
                 dclx: None,
                 href: None,
                 layer: inline.layer,
@@ -561,9 +763,6 @@ fn parse_list(el: XmlNode, level: u8, out: &mut Vec<Node>) {
                         match other {
                             "text" => {
                                 let sub = parse_inline(child);
-                                if inline.href.is_none() {
-                                    inline.href = sub.href;
-                                }
                                 if inline.layer.is_none() {
                                     inline.layer = sub.layer;
                                 }
@@ -595,7 +794,7 @@ fn parse_list(el: XmlNode, level: u8, out: &mut Vec<Node>) {
                     let frag = if is_cdata(child) {
                         raw.to_string()
                     } else {
-                        collapse_ws(raw)
+                        collapse_ws_edges(raw)
                     };
                     if !frag.is_empty() {
                         let joined = join_inline(vec![std::mem::take(&mut inline.text), frag]);
@@ -617,11 +816,20 @@ fn collect_inline_single(el: XmlNode, parts: &mut Vec<String>, inline: &mut Inli
         "strikethrough" => parts.push(wrap_md(el, "~~")),
         "underline" | "subscript" | "superscript" => parts.push(inline_md(el)),
         "code" => parts.push(docling_core::code_span(&flatten_text(el))),
-        // Leading space per docling's inline formula serialization.
-        "formula" => parts.push(format!(" ${}$ ", raw_text(el))),
-        "href" => inline.href = attr(el, "uri").map(str::to_string),
+        // An inline formula run: its neighbours carry the spaces (#997).
+        "formula" => parts.push(format!("${}$", raw_text(el))),
+        "href" => inline.href = href_value(el),
         "layer" => inline.layer = parse_layer(el),
         "location" => {}
+        // A checkbox inside a list item's or group's runs is a checkbox item
+        // of its own, its text the run after it (docling-core#955), which
+        // docling's Markdown writes as a task item there — `- - [ ] n` —
+        // without doubling the run's leading space.
+        "checkbox" => parts.push(if attr(el, "class") == Some("selected") {
+            "- [x] ".to_string()
+        } else {
+            "- [ ] ".to_string()
+        }),
         "content" => {
             let mut s = String::new();
             for t in el.children().filter(|n| n.node_type() == NodeType::Text) {
@@ -662,7 +870,7 @@ fn parse_table(el: XmlNode) -> Option<Table> {
                       row: &mut Vec<String>,
                       kind_row: &mut Vec<CellKind>| {
         if let Some((kind, inline)) = cell.take() {
-            row.push(inline.text.trim().to_string());
+            row.push(inline.text.trim_matches(XML_WS).to_string());
             kind_row.push(kind);
         }
     };
@@ -703,11 +911,17 @@ fn parse_table(el: XmlNode) -> Option<Table> {
                     other => {
                         if let Some((_, inline)) = cell.as_mut() {
                             let block = |inline: &mut Inline, seg: String| {
+                                let seg = seg.trim_matches(XML_WS);
                                 if !seg.is_empty() {
+                                    // The text before keeps its boundary
+                                    // space (#997); the block separator
+                                    // replaces it.
+                                    let kept = inline.text.trim_end().len();
+                                    inline.text.truncate(kept);
                                     if !inline.text.is_empty() {
                                         inline.text.push_str("  ");
                                     }
-                                    inline.text.push_str(&seg);
+                                    inline.text.push_str(seg);
                                 }
                             };
                             match other {
@@ -763,7 +977,7 @@ fn parse_table(el: XmlNode) -> Option<Table> {
                     let frag = if is_cdata(child) {
                         raw.to_string()
                     } else {
-                        collapse_ws(raw)
+                        collapse_ws_edges(raw)
                     };
                     if !frag.is_empty() {
                         let joined = join_inline(vec![std::mem::take(&mut inline.text), frag]);
@@ -835,6 +1049,8 @@ fn parse_table(el: XmlNode) -> Option<Table> {
         .map(|k| pad(k).iter().map(|c| *c == CellKind::RowHeader).collect())
         .collect();
     Some(Table {
+        footnotes: Vec::new(),
+        footnotes_as_runs: false,
         rows,
         location: None,
         structure: Some(TableStructure {
@@ -849,6 +1065,7 @@ fn parse_table(el: XmlNode) -> Option<Table> {
         caption: None,
         caption_parent: Default::default(),
         caption_location: None,
+        document_index: false,
     })
 }
 
@@ -874,7 +1091,7 @@ fn flatten_cell_list(el: XmlNode) -> String {
     let mut number = 0u64;
     let flush = |current: &mut Option<String>, items: &mut Vec<String>, number: &mut u64| {
         if let Some(text) = current.take() {
-            let text = text.trim().to_string();
+            let text = text.trim_matches(XML_WS).to_string();
             if !text.is_empty() {
                 *number += 1;
                 if ordered {
@@ -922,7 +1139,7 @@ fn flatten_cell_list(el: XmlNode) -> String {
                     let frag = if is_cdata(child) {
                         raw.to_string()
                     } else {
-                        collapse_ws(raw)
+                        collapse_ws_edges(raw)
                     };
                     if !frag.is_empty() {
                         *cur = join_inline(vec![std::mem::take(cur), frag]);
@@ -939,12 +1156,203 @@ fn flatten_cell_list(el: XmlNode) -> String {
 /// Parse a `<picture>`: a chart (`class="chart"`, with its `<label>` kind and
 /// `<tabular>` data grid) maps back to [`Node::Chart`]; anything else becomes a
 /// plain picture with its caption (the `<src>` payload is not re-imported).
-fn parse_picture(el: XmlNode) -> Node {
-    let caption = el
-        .children()
-        .find(|c| c.has_tag_name("caption"))
-        .map(|c| parse_inline(c).text)
-        .filter(|s| !s.is_empty());
+/// `_float_group_host`: the one `<picture>`, `<table>`, `<index>` or
+/// `<code>` a `<group>` wraps with nothing but satellites (`<text>`,
+/// `<footnote>`, `<caption>`) beside it.
+fn float_host<'a, 'i>(el: XmlNode<'a, 'i>) -> Option<XmlNode<'a, 'i>> {
+    let mut hosts = Vec::new();
+    for n in el.children().filter(|c| c.is_element()) {
+        match n.tag_name().name() {
+            "picture" | "table" | "index" | "code" => hosts.push(n),
+            "text" | "footnote" | "caption" => {}
+            _ => return None,
+        }
+    }
+    match hosts[..] {
+        [host] => Some(host),
+        _ => None,
+    }
+}
+
+/// `_extract_satellites`: a float group's `<text>` siblings (extra
+/// captions, as written before DocLang 0.8) and `<footnote>`s, as text.
+fn satellites(el: XmlNode) -> (Vec<String>, Vec<String>) {
+    let mut captions = Vec::new();
+    let mut footnotes = Vec::new();
+    for n in el.children().filter(|c| c.is_element()) {
+        let into = match n.tag_name().name() {
+            "text" => &mut captions,
+            "footnote" => &mut footnotes,
+            _ => continue,
+        };
+        let text = parse_inline_with(n, false)
+            .text
+            .trim_matches(XML_WS)
+            .to_string();
+        if !text.is_empty() {
+            into.push(text);
+        }
+    }
+    (captions, footnotes)
+}
+
+/// Every `<caption>` of an element head, as text (DocLang 0.8 allows
+/// several, docling-core#880; a mixed one keeps its runs as inline
+/// Markdown, docling-core#865).
+fn head_captions(el: XmlNode) -> Vec<String> {
+    el.children()
+        .filter(|c| c.has_tag_name("caption"))
+        .map(|c| {
+            parse_inline_with(c, false)
+                .text
+                .trim_matches(XML_WS)
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// A float — `host`, read from `el` (itself, or the group wrapping it) —
+/// with its captions and footnotes, in docling's Markdown order: a picture
+/// or table opens with its captions joined by a space and is followed by
+/// its footnotes; a code block is followed by its footnotes, then its
+/// captions. The group's own `<caption>`s win over the host's.
+fn push_float(
+    el: XmlNode,
+    host: XmlNode,
+    extra_captions: Vec<String>,
+    footnotes: Vec<String>,
+    out: &mut Vec<Node>,
+) {
+    let mut captions = head_captions(el);
+    if captions.is_empty() && el != host {
+        captions = head_captions(host);
+    }
+    captions.extend(extra_captions);
+    let caption = (!captions.is_empty()).then(|| captions.join(" "));
+    let notes = |out: &mut Vec<Node>| {
+        for text in &footnotes {
+            out.push(Node::Paragraph { text: text.clone() });
+        }
+    };
+    match host.tag_name().name() {
+        "code" => {
+            let language = host
+                .children()
+                .find(|c| c.has_tag_name("label"))
+                .and_then(|l| attr(l, "value"))
+                .map(str::to_string);
+            out.push(Node::Code {
+                language,
+                text: code_text(host),
+                orig: None,
+                pretty: None,
+            });
+            notes(out);
+            if let Some(text) = caption {
+                out.push(Node::Paragraph { text });
+            }
+        }
+        "picture" => {
+            out.push(parse_picture(host, caption));
+            notes(out);
+        }
+        _ => {
+            let layer = host
+                .children()
+                .find(|c| c.has_tag_name("layer"))
+                .and_then(parse_layer);
+            // A table's footnotes ride on it (`Table::footnotes`, which the
+            // Markdown prints after the grid and the chunker keeps in the
+            // table's chunk, docling-core#675).
+            match parse_table(host) {
+                Some(mut table) => {
+                    table.caption = caption;
+                    table.footnotes = footnotes.clone();
+                    push_with_layer(out, layer, Node::Table(table));
+                }
+                None => notes(out),
+            }
+        }
+    }
+}
+
+/// The flat stream's tracks in document order, through layer wrappers.
+fn collect_tracks<'a>(nodes: &'a mut [Node], out: &mut Vec<&'a mut Node>) {
+    for node in nodes {
+        match node {
+            Node::TrackItem { .. } => out.push(node),
+            Node::Furniture { inner, .. } | Node::Located { inner, .. } => {
+                collect_tracks(std::slice::from_mut(inner.as_mut()), out)
+            }
+            Node::Group { children, .. } => collect_tracks(children, out),
+            _ => {}
+        }
+    }
+}
+
+/// A `<track>` (docling-core#940) as a [`Node::TrackItem`]: each turn its
+/// text wrapped in the block's [`Node::Track`] timing — the text item a
+/// track's cue is, which Markdown prints as is — each `<frame>` a picture
+/// with an instant at the block's start. The cue blocks are read by
+/// [`super::doclang_tree::parse_track`], as the tree walk reads them.
+fn parse_track(el: XmlNode) -> Node {
+    let layer = super::doclang_tree::layer_of(el);
+    let (_, blocks) = super::doclang_tree::parse_track(el);
+    let mut children = Vec::new();
+    for block in blocks {
+        for cue in block.cues {
+            let (track, cue, inner) = match cue {
+                super::doclang_tree::TrackCue::Turn { text, voice } => (
+                    docling_core::tree::TreeTrack {
+                        start_time: block.start as f64 / 1000.0,
+                        end_time: block.end as f64 / 1000.0,
+                        identifier: None,
+                        voice,
+                    },
+                    text.clone(),
+                    Node::Paragraph { text },
+                ),
+                super::doclang_tree::TrackCue::Frame(frame) => {
+                    let captions = head_captions(frame);
+                    let caption = (!captions.is_empty()).then(|| captions.join(" "));
+                    (
+                        docling_core::tree::TreeTrack {
+                            start_time: block.start as f64 / 1000.0,
+                            end_time: block.start as f64 / 1000.0,
+                            identifier: None,
+                            voice: None,
+                        },
+                        String::new(),
+                        parse_picture(frame, caption),
+                    )
+                }
+            };
+            children.push(Node::Track {
+                track,
+                cue,
+                inner: Box::new(inner),
+            });
+        }
+    }
+    let captions = head_captions(el);
+    let track = Node::TrackItem {
+        caption: (!captions.is_empty()).then(|| captions.join(" ")),
+        cover: None,
+        audio: None,
+        video: None,
+        children,
+    };
+    match layer {
+        Some(layer) => Node::Furniture {
+            layer,
+            inner: Box::new(track),
+        },
+        None => track,
+    }
+}
+
+fn parse_picture(el: XmlNode, caption: Option<String>) -> Node {
     if attr(el, "class") == Some("chart") {
         let kind = el
             .children()
@@ -1155,6 +1563,42 @@ mod tests {
             serde_json::json!({ "confidence": 1.0, "class_name": "line_chart" })
         );
         assert_eq!(pic["meta"]["tabular_chart"]["chart_data"]["num_rows"], 2);
+    }
+
+    /// docling-core#1092: an unthreaded heading without content is kept as
+    /// an empty title / section header with its prov; an empty fragment of
+    /// a threaded heading stays a fragment. docling-core#1116: a rich cell
+    /// after `<ched/>`, `<rhed/>` or `<srow/>` keeps its header flags.
+    #[test]
+    fn empty_headings_and_rich_header_cells() {
+        let json = json_of(
+            r#"<doclang version="0.7">
+  <heading level="1"><location value="1"/><location value="2"/><location value="3"/><location value="4"/></heading>
+  <heading level="2">  </heading>
+  <heading level="2"><thread id="t1"/>Split</heading>
+  <heading level="2"><thread id="t1"/></heading>
+  <table>
+    <ched/><text>rich head</text><ched/>plain<nl/>
+    <rhed/><text>rich row</text><fcel/>x<nl/>
+    <srow/><text>rich section</text><lcel/><nl/>
+  </table>
+</doclang>"#,
+        );
+        let texts = json["texts"].as_array().unwrap();
+        assert_eq!(texts[0]["label"], "title");
+        assert_eq!(texts[0]["text"], "");
+        assert_eq!(texts[0]["prov"].as_array().unwrap().len(), 1);
+        assert_eq!(texts[1]["label"], "section_header");
+        assert_eq!(texts[1]["text"], "");
+        assert_eq!(texts[2]["text"], "Split");
+        let cells = json["tables"][0]["data"]["table_cells"].as_array().unwrap();
+        assert_eq!(cells[0]["text"], "rich head");
+        assert_eq!(cells[0]["column_header"], true);
+        assert_eq!(cells[1]["column_header"], true);
+        assert_eq!(cells[2]["text"], "rich row");
+        assert_eq!(cells[2]["row_header"], true);
+        assert_eq!(cells[4]["text"], "rich section");
+        assert_eq!(cells[4]["row_section"], true);
     }
 
     /// docling-core ≥ 2.93 renders a `<field_region>` and its `<field_item>`s

@@ -24,7 +24,7 @@
 use std::io::Cursor;
 use std::time::Duration;
 
-use docling_core::DoclingDocument;
+use docling_core::{DoclingDocument, Node};
 
 use crate::backend::doclang::DoclangBackend;
 use crate::backend::DeclarativeBackend;
@@ -60,6 +60,25 @@ pub struct VlmOptions {
 
 /// docling's page-conversion instruction for its DocLang-emitting VLMs.
 pub const DEFAULT_VLM_PROMPT: &str = "Convert this page to docling.";
+
+/// Granite Docling v2's full-page prompt (docling's `DOCLANG_PAGE_PROMPT`,
+/// docling#5612): the bare DocLang root opens the conversion.
+pub const DOCLANG_PAGE_PROMPT: &str = "<doclang>";
+
+/// Granite Docling v2's stop strings (docling#5612): the closing DocLang
+/// root and the end-of-text token.
+const GRANITE_DOCLING_V2_STOP: &[&str] = &["</doclang>", "<|end_of_text|>"];
+
+/// Whether `model` names a Granite Docling v2 checkpoint
+/// (`ibm-granite/granite-docling-v2-500m`, `granite_docling_v2_2b`, a local
+/// `granite-docling-v2` tag …) — docling's default VLM preset since
+/// docling#5693.
+fn is_granite_docling_v2(model: &str) -> bool {
+    model
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .contains("granite-docling-v2")
+}
 
 /// Unlimited-OCR's official model-card prompt (docling#4037), kept verbatim:
 /// the model answers other phrasings — generic "convert to markdown" included —
@@ -109,7 +128,9 @@ pub const CHANDRA_PROMPT: &str = concat!(
 /// default. `DOCLING_RS_VLM_PROMPT` / the `prompt` option override all of it.
 fn default_prompt_for(model: &str) -> &'static str {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("unlimited") {
+    if is_granite_docling_v2(model) {
+        DOCLANG_PAGE_PROMPT
+    } else if lower.contains("unlimited") {
         UNLIMITED_OCR_PROMPT
     } else if lower.contains("chandra") {
         CHANDRA_PROMPT
@@ -247,6 +268,7 @@ impl PictureDescriptionOptions {
             prompt: self.prompt(),
             max_tokens: None,
             keep_special: false,
+            stop: &[],
         };
         // A cut-off description is still the model's best answer about the
         // picture; only the page pipeline reports `finish_reason`.
@@ -316,7 +338,8 @@ pub fn convert_vlm_result(
     opts: &VlmOptions,
 ) -> Result<ConversionResult, ConversionError> {
     let agent = agent();
-    let mut fragments: Vec<String> = Vec::new();
+    // Each answered page with its source page number and size (#1146).
+    let mut fragments: Vec<PageAnswer> = Vec::new();
     let mut errors: Vec<ErrorItem> = Vec::new();
     // (page, reason) of the pages that produced no output.
     let mut failed: Vec<(usize, String)> = Vec::new();
@@ -354,7 +377,8 @@ pub fn convert_vlm_result(
                     pages += 1;
                     let step =
                         encode_png(&page.image).and_then(|png| request_page(&agent, opts, &png));
-                    take_page(i + 1, step, &mut fragments, &mut errors, &mut failed);
+                    let size = (page.width, page.height);
+                    take_page(i + 1, size, step, &mut fragments, &mut errors, &mut failed);
                     Ok(())
                 },
             )
@@ -364,7 +388,13 @@ pub fn convert_vlm_result(
             // The image file is already the page; no re-encode, no pdfium.
             pages = 1;
             let step = request_page(&agent, opts, &source.bytes);
-            take_page(1, step, &mut fragments, &mut errors, &mut failed);
+            // An image input is page 1 at its pixel size.
+            let size = image::ImageReader::new(Cursor::new(&source.bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .map_or((0.0, 0.0), |(w, h)| (w as f32, h as f32));
+            take_page(1, size, step, &mut fragments, &mut errors, &mut failed);
         }
         other => {
             return Err(ConversionError::Parse(format!(
@@ -394,31 +424,39 @@ pub fn convert_vlm_result(
     // The model-specific grammars go first (#322): their token shapes are
     // unambiguous, and each parser shares the tolerance contract — hostile
     // output degrades to text, never to an error.
-    let doc = if fragments
-        .iter()
-        .any(|f| crate::backend::looks_like_chandra(f))
-    {
+    // Each page is parsed on its own and the pages concatenated, as
+    // docling's `_concatenate_page_documents` does, so every page's items
+    // follow a `PageInfo` with its source page number and size: their boxes
+    // become `prov` on the right page, and `pages` holds exactly the pages
+    // converted — a `--pages 3-4` range included, a failed page leaving the
+    // numbers after it unchanged (#1146, docling#4498).
+    let texts: Vec<&str> = fragments.iter().map(|p| p.text.as_str()).collect();
+    let doc = if texts.iter().any(|f| crate::backend::looks_like_chandra(f)) {
         // Chandra layout HTML (`<div data-bbox=… data-label=…>`).
-        crate::backend::chandra_pages(&source.name, &fragments)
-    } else if fragments.iter().any(|f| {
+        assemble_pages(&source.name, &fragments, false, |text| {
+            crate::backend::chandra_pages(&source.name, &[text.to_string()])
+        })
+    } else if texts.iter().any(|f| {
         crate::backend::is_unlimited_ocr_markdown(f) || crate::backend::is_deepseek_markdown(f)
     }) {
         // Unlimited-OCR grounding output labels blocks the way DeepSeek-OCR
         // does (docling#3944): normalize its `<|det|>label [x,y,x,y]<|/det|>`
         // shape into the DeepSeek one and share that parser. Native
         // DeepSeek-shaped responses take the same path directly.
-        let joined = fragments
-            .iter()
-            .map(|f| crate::backend::normalize_unlimited(f))
-            .collect::<Vec<_>>()
-            .join("\n");
-        crate::backend::deepseek_text(&source.name, &joined)
-    } else if fragments.iter().any(|f| looks_like_doctags(f)) {
-        let mut doc = docling_core::doctags::parse_pages(fragments.iter().map(String::as_str));
-        doc.name = source.name.clone();
+        assemble_pages(&source.name, &fragments, false, |text| {
+            crate::backend::deepseek_text(&source.name, &crate::backend::normalize_unlimited(text))
+        })
+    } else if texts.iter().any(|f| looks_like_doctags(f)) {
+        // DocTags boxes are on a 0–500 grid; the document's are 0–511.
+        let mut doc = assemble_pages(&source.name, &fragments, true, |text| {
+            docling_core::doctags::parse_pages([text])
+        });
+        rescale_located(&mut doc.nodes);
         doc
     } else {
-        parse_doclang_fragments(&source.name, &fragments)
+        assemble_pages(&source.name, &fragments, false, |text| {
+            parse_doclang_fragments(&source.name, &[text.to_string()])
+        })
     };
     if doc.nodes.is_empty() {
         // Some request succeeded, so this is a content problem, not a
@@ -445,15 +483,129 @@ pub fn convert_vlm_result(
         errors,
         redaction: None,
         pdf_repairs: None,
+        ocr_status: None,
     })
+}
+
+/// One answered page: its 1-based source page number, its size (PDF points;
+/// an image input's pixels) and the model's markup.
+struct PageAnswer {
+    page_no: usize,
+    width: f32,
+    height: f32,
+    text: String,
+}
+
+/// The pages parsed one by one (`parse`) and concatenated, each behind a
+/// [`Node::PageInfo`] with its number and size (#1146). A parser's own page
+/// markers — the DocLang reader lays a document out on synthetic 512 × 512
+/// pages — give way to the real one. `page_breaks` keeps the
+/// [`Node::PageBreak`] the DocTags path put between pages.
+///
+/// The DocLang reader also builds docling's item tree, which is what the JSON
+/// export serializes and the only place its `<location>` boxes and per-cell
+/// header flags live (the flat walk keeps neither). When every page came
+/// with one, the trees are concatenated too, each page's boxes moved from
+/// the reader's 512-unit grid onto its real page and size — docling's
+/// `_concatenate_page_documents` over pages whose provenance the VLM
+/// pipeline scaled to the page (#1353). A page without a tree (a DocLang
+/// answer that only the tolerant DocTags salvage could read) leaves the
+/// whole document on the flat nodes, as before.
+fn assemble_pages(
+    name: &str,
+    pages: &[PageAnswer],
+    page_breaks: bool,
+    parse: impl Fn(&str) -> DoclingDocument,
+) -> DoclingDocument {
+    let mut doc = DoclingDocument::new(name);
+    let mut tree: Option<docling_core::tree::ItemTree> = None;
+    let mut all_trees = !pages.is_empty();
+    for (i, page) in pages.iter().enumerate() {
+        if i > 0 && page_breaks {
+            doc.nodes.push(Node::PageBreak);
+        }
+        doc.nodes.push(Node::PageInfo {
+            page_no: page.page_no,
+            width: page.width,
+            height: page.height,
+        });
+        let mut part = parse(&page.text);
+        match part.tree.take() {
+            Some(mut t) if all_trees => {
+                place_tree_on_page(&mut t, page);
+                let merged = tree.get_or_insert_with(|| docling_core::tree::ItemTree {
+                    inline_whitespace: t.inline_whitespace,
+                    doclang_nodes: t.doclang_nodes,
+                    ..Default::default()
+                });
+                merged.append(t);
+            }
+            _ => all_trees = false,
+        }
+        doc.nodes.extend(
+            part.nodes
+                .into_iter()
+                .filter(|n| !matches!(n, Node::PageInfo { .. })),
+        );
+        doc.links.extend(part.links);
+    }
+    if all_trees {
+        doc.tree = tree;
+    }
+    doc
+}
+
+/// Move one page's tree provenance from the DocLang reader's synthetic
+/// 512 × 512 page onto the real page: its source page number and a box
+/// scaled into the page's size (PDF points; an image's pixels), still
+/// top-left based — what docling's VLM pipeline writes for a DocLang answer
+/// (#1353). A `<page_break>` inside one answer is model misbehavior; its
+/// items stay on the page the answer came from.
+fn place_tree_on_page(tree: &mut docling_core::tree::ItemTree, page: &PageAnswer) {
+    let grid = f64::from(crate::backend::DOCLANG_PAGE_SIZE);
+    let (sx, sy) = (f64::from(page.width) / grid, f64::from(page.height) / grid);
+    for item in &mut tree.items {
+        for prov in item.prov.iter_mut().chain(item.more_prov.iter_mut()) {
+            prov.page_no = page.page_no;
+            let [l, t, r, b] = prov.bbox;
+            prov.bbox = [l * sx, t * sy, r * sx, b * sy];
+        }
+    }
+}
+
+/// Move DocTags' `loc_` boxes (a 0–500 grid) onto the 0–511 grid
+/// [`Node::Located`] carries, which the JSON export denormalizes by 512
+/// and DocLang writes as is.
+fn rescale_located(nodes: &mut [Node]) {
+    for node in nodes {
+        match node {
+            Node::Located { location, inner } => {
+                for v in location.iter_mut() {
+                    *v = ((u32::from(*v).min(500) * 512 + 250) / 500).min(511) as u16;
+                }
+                rescale_located(std::slice::from_mut(inner));
+            }
+            Node::Group { children, .. } | Node::PictureChildren(children) => {
+                rescale_located(children)
+            }
+            Node::Prov { inner, .. }
+            | Node::Track { inner, .. }
+            | Node::Furniture { inner, .. }
+            | Node::Commented { inner, .. }
+            | Node::ScriptText { inner, .. }
+            | Node::DoclangOnly(inner) => rescale_located(std::slice::from_mut(inner)),
+            _ => {}
+        }
+    }
 }
 
 /// File one page's answer: its markup into `fragments`, a cut-off answer
 /// also as a page error, a failed request as a page error and in `failed`.
 fn take_page(
     page_no: usize,
+    (width, height): (f32, f32),
     step: Result<Completion, String>,
-    fragments: &mut Vec<String>,
+    fragments: &mut Vec<PageAnswer>,
     errors: &mut Vec<ErrorItem>,
     failed: &mut Vec<(usize, String)>,
 ) {
@@ -465,7 +617,15 @@ fn take_page(
                     format!("VLM output incomplete (stop_reason={reason})."),
                 ));
             }
-            fragments.push(strip_wrappers(&completion.text));
+            if lost_special_tokens(&completion.text) {
+                errors.push(ErrorItem::vlm_page(page_no, STRIPPED_TAGS_ERROR));
+            }
+            fragments.push(PageAnswer {
+                page_no,
+                width,
+                height,
+                text: strip_wrappers(&completion.text),
+            });
         }
         Err(e) => {
             errors.push(ErrorItem::vlm_page(
@@ -509,7 +669,14 @@ fn request_page(
     // Unlimited-OCR's grounding markers are special tokens: without this vLLM
     // extension flag the server strips them from the completion and the page
     // comes back as flat text (docling#3944's api_overrides).
-    let req = ImageRequest {
+    let req = page_request(opts);
+    request_image(agent, &req, "image/png", image).map_err(String::from)
+}
+
+/// The request for one page: the model's default prompt unless one is set,
+/// and the per-model request fields (#322, docling#5612).
+fn page_request(opts: &VlmOptions) -> ImageRequest<'_> {
+    ImageRequest {
         url: opts.url(),
         model: &opts.model,
         api_key: opts.api_key.as_deref(),
@@ -518,9 +685,16 @@ fn request_page(
             .as_deref()
             .unwrap_or(default_prompt_for(&opts.model)),
         max_tokens: Some(opts.max_tokens),
-        keep_special: opts.model.to_ascii_lowercase().contains("unlimited"),
-    };
-    request_image(agent, &req, "image/png", image).map_err(String::from)
+        // Granite Docling v2's DocLang tags are special tokens too
+        // (docling#5612's `skip_special_tokens: false`).
+        keep_special: opts.model.to_ascii_lowercase().contains("unlimited")
+            || is_granite_docling_v2(&opts.model),
+        stop: if is_granite_docling_v2(&opts.model) {
+            GRANITE_DOCLING_V2_STOP
+        } else {
+            &[]
+        },
+    }
 }
 
 /// A model's answer: `choices[0].message.content` and the choice's
@@ -554,23 +728,16 @@ struct ImageRequest<'a> {
     max_tokens: Option<usize>,
     /// vLLM's `skip_special_tokens: false`.
     keep_special: bool,
+    /// Stop strings, sent as `stop` with vLLM's
+    /// `include_stop_str_in_output: true` — servers drop a matched stop
+    /// string by default, and the DocLang reader wants the closing root
+    /// back (docling#5612). Empty: neither field is sent.
+    stop: &'a [&'a str],
 }
 
-/// POST `image` (a data URI of `mimetype`) with the request's prompt and
-/// return `choices[0]`'s content and finish reason. Transport errors, 408/429 and 5xx
-/// retry with exponential backoff (2s/4s/8s) and come back as
-/// [`RequestError::Unavailable`] once exhausted; other statuses and a
-/// malformed body are [`RequestError::Rejected`] at once.
-fn request_image(
-    agent: &ureq::Agent,
-    req: &ImageRequest<'_>,
-    mimetype: &str,
-    image: &[u8],
-) -> Result<Completion, RequestError> {
-    let data_uri = format!(
-        "data:{mimetype};base64,{}",
-        docling_core::base64::encode(image)
-    );
+/// The chat-completions body for one image (`data_uri`), before
+/// `DOCLING_RS_VLM_EXTRA_BODY` is merged in.
+fn request_body(req: &ImageRequest<'_>, data_uri: &str) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": req.model,
         // Deterministic-ish output: sampling noise only hurts a structured
@@ -590,6 +757,29 @@ fn request_image(
     if req.keep_special {
         body["skip_special_tokens"] = serde_json::Value::Bool(false);
     }
+    if !req.stop.is_empty() {
+        body["stop"] = serde_json::Value::from(req.stop.to_vec());
+        body["include_stop_str_in_output"] = serde_json::Value::Bool(true);
+    }
+    body
+}
+
+/// POST `image` (a data URI of `mimetype`) with the request's prompt and
+/// return `choices[0]`'s content and finish reason. Transport errors, 408/429 and 5xx
+/// retry with exponential backoff (2s/4s/8s) and come back as
+/// [`RequestError::Unavailable`] once exhausted; other statuses and a
+/// malformed body are [`RequestError::Rejected`] at once.
+fn request_image(
+    agent: &ureq::Agent,
+    req: &ImageRequest<'_>,
+    mimetype: &str,
+    image: &[u8],
+) -> Result<Completion, RequestError> {
+    let data_uri = format!(
+        "data:{mimetype};base64,{}",
+        docling_core::base64::encode(image)
+    );
+    let mut body = request_body(req, &data_uri);
     // DOCLING_RS_VLM_EXTRA_BODY: a JSON object merged into the request at the
     // top level — the escape hatch for server-specific knobs the OpenAI shape
     // doesn't cover. The motivating case: vLLM's "skip_special_tokens": false,
@@ -704,6 +894,46 @@ fn request_image(
     )))
 }
 
+/// docling#5473's page error for a DocTags answer without element tags.
+const STRIPPED_TAGS_ERROR: &str = "No DocTags element tags found in VLM response. \
+     The server may drop special tokens from its output (skip_special_tokens).";
+
+/// docling#5473: a DocTags answer with text and `<loc_N>` coordinates but no
+/// element tag (`</?(?!loc_)[a-z][a-z0-9_]*>`) — the server dropped the
+/// special tokens, so the page parses as bare text. It is still read, and
+/// reported as a page error, which makes the result a partial success
+/// instead of passing silently.
+fn lost_special_tokens(text: &str) -> bool {
+    text.contains("<loc_") && !text.trim().is_empty() && !has_element_tag(text)
+}
+
+/// Any tag `</?[a-z][a-z0-9_]*>` whose name does not start with `loc_`.
+fn has_element_tag(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(off) = text[i..].find('<') {
+        let mut j = i + off + 1;
+        if b.get(j) == Some(&b'/') {
+            j += 1;
+        }
+        let start = j;
+        if b.get(j).is_some_and(u8::is_ascii_lowercase) {
+            j += 1;
+            while b
+                .get(j)
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+            {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'>') && !text[start..j].starts_with("loc_") {
+                return true;
+            }
+        }
+        i = start;
+    }
+    false
+}
+
 /// Is this fragment DocTags rather than DocLang? Granite-class models always
 /// carry `loc_` tokens; the OTSL/section-header vocabularies clinch it when a
 /// (hypothetical) model omits locations.
@@ -767,6 +997,9 @@ fn strip_wrappers(response: &str) -> String {
             .unwrap_or(rest)
             .trim();
     }
+    // A reply that ends at a stop string kept in the output (Granite
+    // Docling v2's `<|end_of_text|>`, docling#5612) ends there.
+    text = text.trim_end_matches("<|end_of_text|>").trim_end();
     // Unwrap a <doclang>/<doctag> root down to its children.
     for root in ["doclang", "doctag", "doctags"] {
         let open = format!("<{root}");
@@ -781,7 +1014,12 @@ fn strip_wrappers(response: &str) -> String {
             }
         }
     }
-    text.to_string()
+    // The prompt opened the root (`<doclang>`, DOCLANG_PAGE_PROMPT) and the
+    // reply only closes it: drop the dangling close.
+    text.strip_suffix("</doclang>")
+        .unwrap_or(text)
+        .trim()
+        .to_string()
 }
 
 /// PNG-encode a rendered page (the wire format every OpenAI-compatible
@@ -796,8 +1034,15 @@ fn encode_png(image: &image::RgbImage) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_prompt_for, CHANDRA_PROMPT, DEFAULT_VLM_PROMPT, UNLIMITED_OCR_PROMPT};
-    use super::{looks_like_doctags, parse_doclang_fragments, prose_fallback, strip_wrappers};
+    use super::{
+        assemble_pages, looks_like_doctags, parse_doclang_fragments, prose_fallback,
+        strip_wrappers, PageAnswer,
+    };
+    use super::{
+        default_prompt_for, page_request, request_body, take_page, Completion, VlmOptions,
+        CHANDRA_PROMPT, DEFAULT_VLM_PROMPT, DOCLANG_PAGE_PROMPT, STRIPPED_TAGS_ERROR,
+        UNLIMITED_OCR_PROMPT,
+    };
 
     /// A misbehaving model can emit malformed DocLang — here an unclosed
     /// `<heading>` — that the strict XML reader rejects with
@@ -822,6 +1067,68 @@ mod tests {
         let md = parse_doclang_fragments("d.pdf", &[frag]).export_to_markdown();
         assert!(md.contains("## Sec"), "md: {md:?}");
         assert!(md.contains("Para."), "md: {md:?}");
+    }
+
+    /// #1353: a DocLang page answer keeps its items' `<location>` boxes and
+    /// every authored `<ched/>` through the page assembly — the item tree,
+    /// with the boxes on the real page scaled to its size (docling 2.157.0's
+    /// VLM output for this response: heading TOPLEFT `[59.765625,
+    /// 54.140625, 319.1484375, 77.34375]` on 612 × 792), as reading the same
+    /// response as a `.dclg` keeps them.
+    #[test]
+    fn doclang_page_keeps_provenance_and_header_rows() {
+        let answer = concat!(
+            r#"<doclang><heading level="2"><location value="50"/><location value="35"/>"#,
+            r#"<location value="267"/><location value="50"/>Quarterly operating results</heading>"#,
+            r#"<text><location value="50"/><location value="69"/><location value="247"/>"#,
+            r#"<location value="78"/>The figures cover two reporting years.</text>"#,
+            r#"<table><location value="49"/><location value="111"/><location value="452"/>"#,
+            r#"<location value="189"/><ched/>FY2024<lcel/><ched/>FY2025<lcel/><nl/>"#,
+            r#"<ched/>Revenue<ched/>Margin<ched/>Revenue<ched/>Margin<nl/>"#,
+            r#"<fcel/>128.0<fcel/>10.8%<fcel/>143.0<fcel/>12.4%<nl/></table></doclang>"#,
+        );
+        let page = |page_no| PageAnswer {
+            page_no,
+            width: 612.0,
+            height: 792.0,
+            text: strip_wrappers(answer),
+        };
+        // Page 3 of a `--pages 3-4` window: numbers and boxes per page.
+        let doc = assemble_pages("p.pdf", &[page(3), page(4)], false, |text| {
+            parse_doclang_fragments("p.pdf", &[text.to_string()])
+        });
+        let v = doc.export_to_json_value();
+        let items: Vec<&serde_json::Value> = v["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(v["tables"].as_array().unwrap())
+            .collect();
+        assert_eq!(items.len(), 6, "{v:#}");
+        for item in &items {
+            assert_eq!(item["prov"].as_array().unwrap().len(), 1, "{item:#}");
+        }
+        let heading = &v["texts"][0]["prov"][0];
+        assert_eq!(heading["page_no"], 3);
+        assert_eq!(heading["bbox"]["coord_origin"], "TOPLEFT");
+        // docling's box to the 2 decimals every exported box is rounded to.
+        assert_eq!(heading["bbox"]["l"], 59.77);
+        assert_eq!(heading["bbox"]["t"], 54.14);
+        assert_eq!(heading["bbox"]["r"], 319.15);
+        assert_eq!(heading["bbox"]["b"], 77.34);
+        assert_eq!(v["texts"][2]["prov"][0]["page_no"], 4);
+        for table in v["tables"].as_array().unwrap() {
+            let headers = table["data"]["table_cells"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["column_header"] == true)
+                .count();
+            assert_eq!(headers, 6, "{table:#}");
+        }
+        let pages = v["pages"].as_object().unwrap();
+        assert_eq!(pages.keys().collect::<Vec<_>>(), ["3", "4"]);
+        assert_eq!(pages["3"]["size"]["width"], 612.0);
     }
 
     #[test]
@@ -913,7 +1220,103 @@ mod tests {
         );
         assert_eq!(default_prompt_for("chandra-ocr-2"), CHANDRA_PROMPT);
         assert_eq!(default_prompt_for("granite-docling"), DEFAULT_VLM_PROMPT);
+        // docling#5612: Granite Docling v2 takes the bare DocLang root.
+        for v2 in [
+            "ibm-granite/granite-docling-v2-500m",
+            "granite_docling_v2_2b",
+            "Granite-Docling-v2-2B",
+        ] {
+            assert_eq!(default_prompt_for(v2), DOCLANG_PAGE_PROMPT, "{v2}");
+        }
         assert!(CHANDRA_PROMPT.starts_with("OCR this image to HTML"));
         assert_eq!(UNLIMITED_OCR_PROMPT, "<image>document parsing.");
+    }
+
+    /// docling#5473: a DocTags answer whose element tags the server
+    /// stripped (only text and `<loc_N>` survive) is a page error; a tagged
+    /// one, DocLang, prose or an empty answer is not.
+    #[test]
+    fn doctags_without_element_tags_is_a_page_error() {
+        let run = |text: &str| {
+            let (mut fragments, mut errors, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+            let completion = Completion {
+                text: text.to_string(),
+                finish_reason: Some("stop".into()),
+            };
+            take_page(
+                3,
+                (1.0, 1.0),
+                Ok(completion),
+                &mut fragments,
+                &mut errors,
+                &mut failed,
+            );
+            assert_eq!(fragments.len(), 1, "the page is still read");
+            assert!(failed.is_empty());
+            errors
+        };
+        let errors = run(
+            "<loc_159><loc_59><loc_366><loc_65>Optimized Table Tokenization\n\
+             <loc_388><loc_59><loc_393><loc_64>9\n",
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].page_no, Some(3));
+        assert_eq!(errors[0].error_message, STRIPPED_TAGS_ERROR);
+        for ok in [
+            "<doctag><section_header_level_1><loc_159><loc_59><loc_366><loc_65>\
+             Optimized Table Tokenization</section_header_level_1></doctag>",
+            "<heading level=\"1\">T</heading>",
+            "Just prose.",
+            "",
+        ] {
+            assert!(run(ok).is_empty(), "{ok:?}");
+        }
+    }
+
+    /// docling#5612: Granite Docling v2's reply closes the root the prompt
+    /// opened and may end at `<|end_of_text|>`; both are stripped.
+    #[test]
+    fn granite_docling_v2_reply_wrappers() {
+        assert_eq!(
+            strip_wrappers("<text>hi</text></doclang>"),
+            "<text>hi</text>"
+        );
+        assert_eq!(
+            strip_wrappers("<doclang><text>hi</text></doclang><|end_of_text|>"),
+            "<text>hi</text>"
+        );
+    }
+
+    /// docling#5612: a Granite Docling v2 page request keeps the special
+    /// tokens, stops at the closing root or end of text and keeps the stop
+    /// string; other models send none of it.
+    #[test]
+    fn granite_docling_v2_request_fields() {
+        let opts = |model: &str| VlmOptions {
+            endpoint: "http://localhost:8000/v1".into(),
+            model: model.into(),
+            prompt: None,
+            api_key: None,
+            page_range: None,
+            max_tokens: 8192,
+        };
+        let v2 = opts("ibm-granite/granite-docling-v2-500m");
+        let body = request_body(&page_request(&v2), "data:,");
+        assert_eq!(body["messages"][0]["content"][0]["text"], "<doclang>");
+        assert_eq!(body["skip_special_tokens"], false);
+        assert_eq!(body["include_stop_str_in_output"], true);
+        assert_eq!(
+            body["stop"],
+            serde_json::json!(["</doclang>", "<|end_of_text|>"])
+        );
+        let v1 = opts("granite-docling");
+        let body = request_body(&page_request(&v1), "data:,");
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            "Convert this page to docling."
+        );
+        for key in ["skip_special_tokens", "include_stop_str_in_output", "stop"] {
+            assert!(body.get(key).is_none(), "{key}");
+        }
     }
 }

@@ -9,15 +9,20 @@ WebVTT or RAG chunks; `docling-rs serve` is the HTTP API and
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/docling-project/docling.rs/master/scripts/install/install.sh | bash
-# or: cargo install docling-cli   (models: scripts/install/download_dependencies.sh)
+# or: cargo install --locked docling-cli   (models: scripts/install/download_dependencies.sh)
 ```
+
+Install from crates.io with `--locked`: it builds with the dependency versions
+the release was tested with. Older releases required their sibling crates
+with a caret, so without it they can pick up a newer, incompatible
+`docling-core` and fail to compile.
 
 ## Usage
 
 ```bash
 docling-rs report.pdf > report.md                # Markdown, streamed page by page (--no-stream to buffer)
 docling-rs --strict report.docx                  # the cleaner Markdown dialect
-docling-rs report.pdf --to json                  # docling JSON; also html, text, dclx, latex, pandoc, vtt, chunks, images
+docling-rs report.pdf --to json                  # docling JSON; also html, text, dclx, latex, pandoc, typst, vtt, chunks, images
 docling-rs --images referenced report.pdf > out.md   # pictures to ./artifacts/*.png (embedded = data: URIs)
 docling-rs recording.mp3                         # Whisper transcript; --asr-model whisper_tiny_en for a preset
 cat report.docx | docling-rs --from docx -       # stdin (#668)

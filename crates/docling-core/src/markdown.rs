@@ -70,6 +70,12 @@ struct Ctx {
     image_placeholder: String,
     /// The plain-text export ([`MarkdownExportOptions::plain_text`], #613).
     plain: bool,
+    /// Rendering a list for a chunk ([`chunk_list_text`]): docling-core's
+    /// chunking serializer is its Markdown serializer with an empty image
+    /// placeholder and no escaping, so a picture folded into a list item
+    /// prints nothing — but is still a block child of its item, which is
+    /// what makes the item's sub-lists parts of it at the content column.
+    chunking: bool,
 }
 
 impl Ctx {
@@ -95,6 +101,7 @@ impl Ctx {
             escape_underscores: options.escape_underscores,
             image_placeholder: options.image_placeholder.clone(),
             plain: options.plain_text,
+            chunking: false,
         }
     }
 
@@ -167,6 +174,8 @@ impl Ctx {
     fn plain_table(&self, table: &Table) -> Table {
         let mut plain = table.clone();
         for cell in plain.rows.iter_mut().flatten() {
+            // The Markdown-fallback marks (#1205) before the widths count.
+            *cell = crate::fallback::strip_owned(std::mem::take(cell));
             if cell.contains(['*', '~', '`', '[', '\n', '<']) {
                 let text = self.drop_image_markers(&strip_hard_breaks(cell));
                 *cell = plain_inline(&text);
@@ -269,7 +278,22 @@ pub fn to_markdown_with_options(
         (false, true) => front,
         (false, false) => format!("{front}\n{body}\n"),
     };
-    (md, ctx.artifacts)
+    (fallback_tags(md, options.plain_text), ctx.artifacts)
+}
+
+/// The Markdown-fallback marks (#1205) a conversion wrote as `<u>`, `<sub>`
+/// and `<sup>` tags; the plain-text export drops them, as docling-core's
+/// `PlainTextDocSerializer` drops the formatting.
+fn fallback_tags(md: String, plain: bool) -> String {
+    let mode = if plain {
+        crate::FormattingFallback::None
+    } else {
+        crate::FormattingFallback::Html
+    };
+    match crate::fallback::render(&md, mode) {
+        std::borrow::Cow::Borrowed(_) => md,
+        std::borrow::Cow::Owned(s) => s,
+    }
 }
 
 /// Render the block content of a *rich table cell* to Markdown — what
@@ -573,6 +597,7 @@ impl MarkdownStreamer {
             escape_underscores: self.escape_underscores,
             image_placeholder: std::mem::take(&mut self.image_placeholder),
             plain: self.plain,
+            chunking: false,
         };
         let mut blocks: Vec<String> = Vec::new();
         render(nodes, &mut blocks, &mut ctx);
@@ -598,7 +623,7 @@ impl MarkdownStreamer {
             body
         };
         self.emitted_any = true;
-        chunk
+        fallback_tags(chunk, self.plain)
     }
 
     /// Emit the trailing newline that finishes the document (empty if no content
@@ -627,6 +652,11 @@ impl MarkdownStreamer {
 fn strict_text(text: &str, strict: bool) -> String {
     if !strict {
         return text.to_string();
+    }
+    // A list item's leading GFM task box (`[ ] todo`, a docling-JSON check
+    // list item, #1033) is markup, not a stray space inside brackets.
+    if let Some(rest) = text.strip_prefix("[ ] ") {
+        return format!("[ ] {}", strict_text(rest, strict));
     }
     text.replace("\\_", "_")
         .replace(" ,", ",")
@@ -660,12 +690,44 @@ pub fn longest_backtick_run(text: &str) -> usize {
 /// ``` ``a`b`` ``` and `` `x `` is ``` `` `x `` ```.
 pub fn code_span(text: &str) -> String {
     let ticks = "`".repeat(longest_backtick_run(text) + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    let pad = if text.starts_with('`') || text.ends_with('`') || needs_space_pad(text) {
         " "
     } else {
         ""
     };
     format!("{ticks}{pad}{text}{pad}{ticks}")
+}
+
+/// docling-core#981: CommonMark normalizes a code span's line endings to
+/// spaces, then strips one space from each end when both ends hold one and
+/// the content is not all spaces — so a code text with a space at each edge
+/// (`" x "`) gets one pad space per side (`` `  x  ` ``) to survive the
+/// reading. Tabs and no-break spaces are not stripped and need none.
+fn needs_space_pad(text: &str) -> bool {
+    let normalized = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+    normalized.starts_with(' ')
+        && normalized.ends_with(' ')
+        && !normalized.trim_matches(' ').is_empty()
+}
+
+/// The language docling-core 2.109 writes on a code fence
+/// (docling-core#1039): the item's `code_language` label lowercased, nothing
+/// for `unknown`; `mermaid`, which has no docling label, stays (see the
+/// `Node::Code` arm of the Markdown export). The chunkers serialize a code
+/// item through the same Markdown serializer, so their fences carry it too.
+pub(crate) fn fence_language(language: Option<&str>) -> String {
+    match language {
+        Some("mermaid") => "mermaid".to_string(),
+        Some(l) => {
+            let label = crate::json::code_language_label(l).to_ascii_lowercase();
+            if label == "unknown" {
+                String::new()
+            } else {
+                label
+            }
+        }
+        None => String::new(),
+    }
 }
 
 /// A fenced code block whose fence out-lengths every backtick run in `body`
@@ -680,10 +742,11 @@ pub fn code_fence(language: &str, body: &str) -> String {
 /// The code span (or flattened fence) opening at `chars[i]`, a run of
 /// backticks: `(content start, content end, index after the closing run)`.
 /// The closing run is the first later run of exactly the same length — a
-/// run of another length is literal inside the span, as in CommonMark. A
-/// span of two or more backticks sheds the one-space pad [`code_span`]
-/// adds; a single-backtick span keeps its content as it stands, the shape
-/// every reader of the baked text relied on.
+/// run of another length is literal inside the span, as in CommonMark. The
+/// span sheds the one-space pad [`code_span`] adds — CommonMark's rule: a
+/// space (or line ending) at each end, the content not all spaces. A
+/// single-backtick span gets one since docling-core#981 (`` `  x  ` ``
+/// is the code `" x "`).
 pub(crate) fn code_span_bounds(chars: &[char], i: usize) -> Option<(usize, usize, usize)> {
     let n = chars[i..].iter().take_while(|&&c| c == '`').count();
     if n == 0 {
@@ -698,11 +761,11 @@ pub(crate) fn code_span_bounds(chars: &[char], i: usize) -> Option<(usize, usize
         let run = chars[k..].iter().take_while(|&&c| c == '`').count();
         if run == n {
             let (mut s, mut e) = (i + n, k);
-            if n > 1
-                && e - s >= 2
-                && chars[s] == ' '
-                && chars[e - 1] == ' '
-                && chars[s..e].iter().any(|&c| c != ' ')
+            let space = |c: char| matches!(c, ' ' | '\n' | '\r');
+            if e - s >= 2
+                && space(chars[s])
+                && space(chars[e - 1])
+                && chars[s..e].iter().any(|&c| !space(c))
             {
                 s += 1;
                 e -= 1;
@@ -975,18 +1038,96 @@ fn render(nodes: &[Node], blocks: &mut Vec<String>, ctx: &mut Ctx) {
 /// Ordered items use their explicit `number`. A new sibling list (marked by
 /// `first_in_list`) at the same depth is separated by a blank line, matching
 /// docling-core's serializer.
+///
+/// The layout is docling-core 2.109's (docling-core#830 / #883, docling
+/// 2.156):
+/// - an item's *block children* — the pictures and code blocks the backends
+///   fold into its text, see [`folded_child_blocks`] — are written after a
+///   blank line, indented to the item's content column (the marker's width
+///   plus one: `- ` → 2, `1. ` → 3), with a blank line before the next item
+///   of the same list; the sub-lists of such an item follow its blocks at
+///   that same column (docling serializes them as further parts of the item,
+///   not of the enclosing list);
+/// - an item without block children leaves its sub-lists to the list
+///   serializer, which nests them four spaces deeper;
+/// - every line of an item is indented, not only the first (a nested item
+///   with a hard line break keeps its continuation line in the item);
+/// - a run that opens on a nested item — a list whose first child is a
+///   sub-list, which Markdown cannot express (an indented line with no item
+///   before it is an indented code block) — hangs that sub-list on an empty
+///   item of the outer list: `-   - inner a`.
 fn render_list_run(items: &[Node], blocks: &mut Vec<String>, ctx: &Ctx) {
+    /// An open item that later, deeper items nest under.
+    struct Open {
+        level: usize,
+        /// The column the item's sub-lists start at: its content column when
+        /// the item has block children, four spaces deeper otherwise.
+        child_col: usize,
+        /// The item's content column: where its block children go.
+        content_col: usize,
+    }
     let mut lines: Vec<String> = Vec::new();
     // Whether a top-level item has been rendered yet — a fresh-list flag on
     // the very first item opens nothing.
     let mut any_top = false;
+    let mut open: Vec<Open> = Vec::new();
+    // The levels whose next item is owed a blank line: docling-core ends the
+    // text of an item with continuation blocks in `\n` and joins a list's
+    // items with `\n`; the list's own `rstrip` takes it off after its last
+    // item, so the debt lapses when a shallower item closes the list.
+    let mut owed: Vec<usize> = Vec::new();
 
-    for item in items {
-        if let Node::ListText { level, text, glue } = item {
+    // The column of an item or list text at `level`: under its nearest open
+    // ancestor's child column, four spaces per level beyond that.
+    let column = |open: &[Open], level: usize| match open.last() {
+        Some(p) if p.level < level => p.child_col + 4 * (level - p.level - 1),
+        _ => 4 * level,
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        if let Node::ListText {
+            level,
+            text,
+            glue,
+            item_child,
+        } = item
+        {
+            let level = *level as usize;
             let text = ctx.text(text);
+            // A text child of the item open at `level`: one more block of
+            // that item — blank line, content column — the way the item's
+            // folded pictures and code blocks are written. Without its item
+            // in this run (a block that broke the run came between them) it
+            // is a plain line of the list, as before docling-core 2.109.
+            if *item_child && open.iter().any(|p| p.level == level) {
+                while open.last().is_some_and(|p| p.level > level) {
+                    open.pop();
+                }
+                let col = open.last().map_or(0, |p| p.content_col);
+                if lines.last().is_some_and(|l| !l.is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(indent_lines(&ctx.breaks(&text), col));
+                owed.retain(|&l| l < level);
+                owed.push(level);
+                if next_item_level(&items[idx + 1..]).is_some_and(|l| l > level) {
+                    lines.push(String::new());
+                }
+                continue;
+            }
             match lines.last_mut() {
                 Some(last) if *glue => last.push_str(&text),
-                _ => lines.push(format!("{}{text}", "    ".repeat(*level as usize))),
+                _ => {
+                    while open.last().is_some_and(|p| p.level > level) {
+                        open.pop();
+                    }
+                    if owed.contains(&level) && !lines.is_empty() {
+                        lines.push(String::new());
+                    }
+                    owed.retain(|&l| l < level);
+                    let col = column(&open, level);
+                    lines.push(indent_lines(&text, col));
+                }
             }
             continue;
         }
@@ -999,6 +1140,7 @@ fn render_list_run(items: &[Node], blocks: &mut Vec<String>, ctx: &Ctx) {
             marker: orig_marker,
             location: _,
             dclx: _,
+            split: _,
             href: _,
             layer,
         } = item
@@ -1013,6 +1155,14 @@ fn render_list_run(items: &[Node], blocks: &mut Vec<String>, ctx: &Ctx) {
         }
         let level = *level as usize;
 
+        // Close the items this one is not nested under. One closed at this
+        // very level with continuation blocks owes the blank line.
+        while open.last().is_some_and(|p| p.level >= level) {
+            open.pop();
+        }
+        let is_owed = owed.contains(&level);
+        owed.retain(|&l| l < level);
+
         // A new sibling list at the top level gets a blank line — and only the
         // backend knows where one starts (`first_in_list`: Word's `numId`
         // changing, an HTML `<ul>` closing, a Markdown bullet switching
@@ -1021,19 +1171,72 @@ fn render_list_run(items: &[Node], blocks: &mut Vec<String>, ctx: &Ctx) {
         // AsciiDoc `1.` … `5.`, mixed `*`/`1.` markers) — #385. Only at the
         // top level: nested sibling groups are children of a list item, and
         // docling joins an item's children without blank lines.
+        let mut blank = is_owed;
         if level == 0 {
             if any_top && *first_in_list {
-                lines.push(String::new());
+                blank = true;
             }
             any_top = true;
         }
+        if blank && !lines.is_empty() {
+            lines.push(String::new());
+        }
 
-        let indent = "    ".repeat(level);
-        lines.push(format!(
-            "{indent}{} {}",
-            list_item_marker(orig_marker.as_deref().unwrap_or(""), *ordered, *number),
-            list_item_text(text, ctx)
-        ));
+        let col = column(&open, level);
+        let marker = list_item_marker(orig_marker.as_deref().unwrap_or(""), *ordered, *number);
+        // docling-core's `content_indent`: the width of the marker it wrote
+        // (`-` in front of an informative `a)`), plus the space.
+        let content_col = marker.split(' ').next().map_or(0, str::len) + 1;
+        let (own, children, folded) = list_item_parts(text, ctx);
+        let mut line = format!("{marker} {own}");
+        if own.is_empty() && !children.is_empty() {
+            // A blank line after a marker without text would end the item:
+            // its first block goes on the very next line.
+            line.push('\n');
+        } else if !children.is_empty() {
+            line.push_str("\n\n");
+        }
+        line.push_str(
+            &children
+                .iter()
+                .map(|b| indent_lines(b, content_col))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+        let mut rendered = indent_lines(&line, col);
+        // Only the run's opening sub-list is an orphan: upstream hangs a
+        // sub-list no item of its list precedes.
+        if lines.is_empty() && level > 0 {
+            rendered = hang_orphan_sublist(&rendered, &items[idx + 1..], level);
+        }
+        lines.push(rendered);
+
+        // Sub-lists of an item with block children are further parts of it:
+        // they open after a blank line, at its content column. A text child
+        // later in the run (`ListText::item_child`) is such a block too, and
+        // makes the sub-lists before it parts of the item as well.
+        // (In a chunk a folded picture prints nothing and is a child all
+        // the same.)
+        let continued = !children.is_empty()
+            || (ctx.chunking && folded)
+            || has_child_text(&items[idx + 1..], level);
+        open.push(Open {
+            level,
+            child_col: col + if continued { content_col } else { 4 },
+            content_col: col + content_col,
+        });
+        if continued {
+            let sub_list = next_item_level(&items[idx + 1..]).is_some_and(|l| l > level);
+            // The blank line before the next item comes with a second part
+            // of this one: a block, a text child or a sub-list. A chunk's
+            // folded picture alone prints nothing and owes none.
+            if !children.is_empty() || sub_list || has_child_text(&items[idx + 1..], level) {
+                owed.push(level);
+            }
+            if sub_list {
+                lines.push(String::new());
+            }
+        }
     }
 
     // A run consisting only of furniture (content-layer-filtered) items yields no
@@ -1041,6 +1244,77 @@ fn render_list_run(items: &[Node], blocks: &mut Vec<String>, ctx: &Ctx) {
     if !lines.is_empty() {
         blocks.push(lines.join("\n"));
     }
+}
+
+/// Whether the item at `level` that `rest` follows has a text child
+/// (`ListText::item_child`) before the next item that closes it.
+fn has_child_text(rest: &[Node], level: usize) -> bool {
+    for n in rest {
+        match n {
+            Node::ListItem { level: l, .. } if *l as usize <= level => return false,
+            Node::ListText {
+                level: l,
+                item_child: true,
+                ..
+            } if *l as usize == level => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The level of the next list item in a run (a `ListText` has none).
+fn next_item_level(rest: &[Node]) -> Option<usize> {
+    rest.iter().find_map(|n| match n {
+        Node::ListItem { level, .. } => Some(*level as usize),
+        _ => None,
+    })
+}
+
+/// docling-core#883's `_fold_orphan_sublist`: a list whose first child is a
+/// sub-list hangs it on an empty item, the marker on the sub-list's first
+/// line (a bare marker on a line of its own would read as a setext underline
+/// after an item's text) and padded so the sub-list keeps its column. The
+/// marker follows the outer list's numbering (`1.` when that list is
+/// enumerated — the sub-list is its first child —, `-` otherwise); one level
+/// is hung per missing ancestor.
+fn hang_orphan_sublist(rendered: &str, rest: &[Node], level: usize) -> String {
+    let mut prefix = String::new();
+    for outer in 0..level {
+        // The outer list's own first item tells whether it is enumerated.
+        let enumerated = rest
+            .iter()
+            .filter_map(|n| match n {
+                Node::ListItem { level, ordered, .. } => Some((*level as usize, *ordered)),
+                _ => None,
+            })
+            .take_while(|(l, _)| *l >= outer)
+            .find(|(l, _)| *l == outer)
+            .is_some_and(|(_, ordered)| ordered);
+        let marker = if enumerated { "1." } else { "-" };
+        prefix.push_str(marker);
+        prefix.push_str(&" ".repeat((4usize.saturating_sub(marker.len())).clamp(1, 4)));
+    }
+    format!("{prefix}{}", rendered.trim_start_matches(' '))
+}
+
+/// `textwrap.indent(text, " " * col)`: every line that holds more than
+/// whitespace gets the prefix; blank lines stay empty.
+fn indent_lines(text: &str, col: usize) -> String {
+    if col == 0 {
+        return text.to_string();
+    }
+    let pad = " ".repeat(col);
+    text.split('\n')
+        .map(|l| {
+            if l.trim().is_empty() {
+                l.to_string()
+            } else {
+                format!("{pad}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// docling-core's list item marker (`orig_list_item_marker_mode=AUTO`,
@@ -1071,58 +1345,114 @@ fn list_item_marker(marker: &str, ordered: bool, number: u64) -> String {
     }
 }
 
-/// A list item's Markdown body. The GFM hard-line-break rule (docling-core#721)
-/// applies to the item's own text; pictures the HTML backend folded into the
-/// item (`"\n[alt\n]<!-- image -->"` per `<img>` inside the `<li>`) are
-/// docling's picture *children* of the item, which its serializer prints after
-/// the item line with plain newlines — so a folded tail keeps its newlines
-/// unmarked. The tail is recognised structurally: every line after the first is
-/// an image marker or an alt caption directly followed by one.
-fn list_item_text(text: &str, ctx: &Ctx) -> String {
-    let escaped = ctx.text(text);
-    if ctx.plain {
-        return escaped;
-    }
-    if let Some((own, tail)) = escaped.split_once('\n') {
-        if is_folded_child_tail(tail) {
-            return format!("{}\n{tail}", md_line_breaks(own));
+/// A list item's Markdown: its own text and its block children. The GFM
+/// hard-line-break rule (docling-core#721) applies to the item's own text;
+/// the pictures and code blocks a backend folded into the item (the HTML
+/// backend's `"\n[alt\n]<!-- image -->"` per `<img>` inside the `<li>`, the
+/// AsciiDoc `+` continuation blocks) are docling's *children* of the item,
+/// which its serializer prints as blocks of their own after the item line —
+/// so a folded tail keeps its newlines unmarked. Blocks that render empty
+/// (the plain export's empty image placeholder) are dropped, as docling joins
+/// only the parts that carry text.
+fn list_item_parts(text: &str, ctx: &Ctx) -> (String, Vec<String>, bool) {
+    const MARKER: &str = "<!-- image -->";
+    let own_text = |t: &str| {
+        let escaped = ctx.text(t);
+        if ctx.plain {
+            escaped
+        } else {
+            md_line_breaks(&escaped)
+        }
+    };
+    if let Some((own, tail)) = text.split_once('\n') {
+        if let Some(children) = folded_child_blocks(tail) {
+            let children = children
+                .iter()
+                .map(|b| {
+                    let b = ctx.text(b);
+                    if ctx.chunking {
+                        // The chunking serializer's empty image placeholder.
+                        b.replace(MARKER, "").trim_end().to_string()
+                    } else {
+                        b
+                    }
+                })
+                .filter(|b| !b.trim().is_empty())
+                .collect();
+            return (own_text(own), children, true);
         }
     }
-    md_line_breaks(&escaped)
+    if ctx.chunking && text.contains(MARKER) {
+        // A marker inside the item's own text prints nothing either.
+        let kept: Vec<&str> = text
+            .split('\n')
+            .map(str::trim_end)
+            .filter(|l| *l != MARKER)
+            .collect();
+        return (own_text(kept.join("\n").trim_end()), Vec::new(), false);
+    }
+    (own_text(text), Vec::new(), false)
 }
 
-/// Whether everything after a list item's own first line is a folded *child*
-/// block rather than a continuation of the item's text: an image marker
-/// (optionally preceded by its caption/alt line) or a fenced code block. The
-/// AsciiDoc backend indents such a block to the item's own depth (as
-/// docling-core's list serializer does for each part it emits), so a leading
-/// indent is ignored here.
-fn is_folded_child_tail(tail: &str) -> bool {
+/// One list as docling-core's chunkers print it: the Markdown list
+/// serializer's text (`ChunkingDocSerializer` is a `MarkdownDocSerializer`)
+/// — docling-core 2.109's layout, [`render_list_run`] — with the raw text
+/// (no HTML or underscore escaping) and an empty image placeholder.
+pub(crate) fn chunk_list_text(items: &[Node]) -> String {
+    let options = MarkdownExportOptions {
+        escape_html: false,
+        escape_underscores: false,
+        image_placeholder: String::new(),
+        ..Default::default()
+    };
+    let mut ctx = Ctx::new(&DoclingDocument::new(""), false, &options);
+    ctx.chunking = true;
+    let mut blocks = Vec::new();
+    render_list_run(items, &mut blocks, &ctx);
+    blocks.join("\n\n")
+}
+
+/// The block children folded after a list item's own first line, when
+/// everything there is such a block: an image marker (optionally preceded by
+/// its caption/alt line) or a fenced code block; `None` when the tail is a
+/// continuation of the item's text instead. A backend may indent a block to
+/// the item's depth; that indent is taken off here, the serializer indents
+/// the blocks itself.
+fn folded_child_blocks(tail: &str) -> Option<Vec<String>> {
     const MARKER: &str = "<!-- image -->";
     let mut lines = tail.split('\n').peekable();
-    let mut any = false;
-    while let Some(line) = lines.next() {
-        let line = line.trim_start();
+    let mut blocks = Vec::new();
+    while let Some(raw) = lines.next() {
+        let line = raw.trim_start();
         if line == MARKER {
-            any = true;
+            blocks.push(MARKER.to_string());
         } else if is_fence_line(line) {
-            // Skip the block's body; an unclosed fence is not a folded child.
-            // The closing fence is the opening one's length (#859).
+            // The block's body up to the closing fence — the opening one's
+            // length (#859); an unclosed fence is not a folded child.
+            let pad = raw.len() - line.len();
+            let mut block = vec![line.to_string()];
             loop {
-                match lines.next() {
-                    Some(l) if l.trim_start() == line => break,
-                    Some(_) => {}
-                    None => return false,
+                let l = lines.next()?;
+                let body = l
+                    .get(..pad)
+                    .filter(|p| p.trim().is_empty())
+                    .map_or(l, |_| &l[pad..]);
+                block.push(body.to_string());
+                if l.trim_start() == line {
+                    break;
                 }
             }
-            any = true;
-        } else if lines.next().map(str::trim_start) == Some(MARKER) {
-            any = true; // an alt caption line, then its marker
+            blocks.push(block.join("\n"));
+        } else if lines.peek().map(|l| l.trim_start()) == Some(MARKER) {
+            lines.next();
+            // A caption line, then its marker: one picture part, which
+            // docling joins with a blank line.
+            blocks.push(format!("{line}\n\n{MARKER}"));
         } else {
-            return false;
+            return None;
         }
     }
-    any
+    (!blocks.is_empty()).then_some(blocks)
 }
 
 /// Render one item: docling's content-layer gate first — an item whose layer
@@ -1133,17 +1463,20 @@ fn render_one(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
     match node {
         // Containers and layer wrappers decide for their children.
         Node::Group { .. }
+        | Node::TrackItem { .. }
         | Node::Furniture { .. }
         | Node::PageFurniture { .. }
         | Node::FurnitureText { .. }
         | Node::CommentSection { .. }
         | Node::PictureChildren(_)
         | Node::Commented { .. }
+        | Node::ScriptText { .. }
         | Node::Located { .. }
         | Node::Prov { .. }
         | Node::Track { .. }
         | Node::PageBreak
         | Node::PageInfo { .. }
+        | Node::ProvContinuation { .. }
         | Node::DoclangOnly(_) => {}
         _ if !ctx.layer_visible() => return,
         _ => {}
@@ -1185,8 +1518,11 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             });
         }
         Node::CheckboxItem { checked, text } => {
-            let mark = if *checked { "- [x] " } else { "- [ ] " };
-            blocks.push(ctx.breaks(&ctx.text(&format!("{mark}{text}"))));
+            // docling-core#955: the box needs a space after it, unless the
+            // text brings its own (a DocLang `<checkbox/> y` reads `" y"`).
+            let mark = if *checked { "- [x]" } else { "- [ ]" };
+            let sep = if text.starts_with(' ') { "" } else { " " };
+            blocks.push(ctx.breaks(&ctx.text(&format!("{mark}{sep}{text}"))));
         }
         Node::Code {
             language,
@@ -1194,13 +1530,19 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             pretty,
             ..
         } => {
-            // Legacy docling never emits a language on the fence; strict keeps
-            // it. A `mermaid` block (#858, an extraction docling has no
-            // counterpart for) keeps its tag in either mode: without it the
-            // graph is a code block no renderer draws.
+            // docling-core#1039 (2.109): the fence carries the item's
+            // `code_language` label lowercased (`python`, `c++`, `c#`) and
+            // nothing for `unknown`; strict keeps the backend's own tag. A
+            // `mermaid` block (#858, an extraction docling has no counterpart
+            // for, no docling label) keeps its tag in either mode: without it
+            // the graph is a code block no renderer draws.
+            let label;
             let lang = match language {
-                Some(l) if ctx.strict || l == "mermaid" => l.as_str(),
-                _ => "",
+                Some(l) if ctx.strict => l.as_str(),
+                _ => {
+                    label = fence_language(language.as_deref());
+                    label.as_str()
+                }
             };
             // Strict prefers the line-preserving rendering when the backend
             // supplied one (PDF); legacy stays on docling's flat `text`.
@@ -1216,9 +1558,18 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
                 code_fence(lang, body)
             });
         }
-        // A CodeFormula-decoded display formula renders as docling's `$$…$$`
-        // (the un-enriched pipeline emits a placeholder paragraph instead).
-        Node::Formula { latex, .. } => blocks.push(format!("$${latex}$$")),
+        // A decoded display formula renders as docling's `$$…$$`. Without
+        // decoded text docling-core's `MarkdownTextSerializer` prints the
+        // placeholder when the item has source text (`orig`: a PDF formula
+        // region converted without formula enrichment, #1120) and nothing
+        // when it has neither.
+        Node::Formula { latex, orig, .. } => {
+            if !latex.is_empty() {
+                blocks.push(format!("$${latex}$$"));
+            } else if !orig.is_empty() {
+                blocks.push(FORMULA_NOT_DECODED.to_string());
+            }
+        }
         Node::Table(table) => {
             // docling renders a table's caption as a text line before the grid.
             // `caption` is already escaped (backend convention), like a paragraph.
@@ -1234,6 +1585,11 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             };
             if !rendered.is_empty() {
                 blocks.push(rendered);
+            }
+            // docling-core#675: the footnotes follow the grid, one paragraph
+            // each (`serialize_footnotes` with a `\n\n` delimiter).
+            for note in table.footnotes.iter().filter(|n| !n.is_empty()) {
+                blocks.push(ctx.text(note));
             }
         }
         // Classification predictions don't affect docling's Markdown output;
@@ -1259,13 +1615,22 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
                 .as_ref()
                 .filter(|d| d.is_alt_text() && ctx.alt_text && !d.text.is_empty());
             let marker = picture_marker(image.as_ref(), ctx, alt.map(|d| d.text.as_str()));
-            if let Some(desc) = description {
+            // A docling-native `meta.description` (docling#5015) is the
+            // item's meta, which docling-core's serializer appends *after*
+            // the item; the legacy-annotation kinds precede the image.
+            let native = description
+                .as_ref()
+                .filter(|d| d.is_docling_meta() && !d.text.is_empty());
+            if let Some(desc) = description.as_ref().filter(|d| !d.is_docling_meta()) {
                 let shown = !desc.is_alt_text() || (ctx.alt_text && !marker.starts_with("!["));
                 if !desc.text.is_empty() && shown {
                     blocks.push(ctx.breaks(&ctx.text(&desc.text)));
                 }
             }
             blocks.push(marker);
+            if let Some(desc) = native {
+                blocks.push(ctx.breaks(&ctx.text(&desc.text)));
+            }
         }
         // A chart renders as docling's picture-with-meta markdown: the caption,
         // the placeholder, the humanized classification ("line_chart" ->
@@ -1308,6 +1673,36 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             ctx.current_layer = outer;
         }
         Node::Group { children, .. } => render(children, blocks, ctx),
+        // A track is written as its captions, then its cues (docling-core#940's
+        // fallback; a cover, which slide media will bring, goes between).
+        Node::TrackItem {
+            caption,
+            cover,
+            children,
+            ..
+        } => {
+            if let Some(c) = caption {
+                render(
+                    std::slice::from_ref(&Node::Paragraph { text: c.clone() }),
+                    blocks,
+                    ctx,
+                );
+            }
+            // The cover, as a picture's image part (`_serialize_image_part`).
+            if cover.is_some() {
+                let picture = Node::Picture {
+                    caption: None,
+                    caption_href: None,
+                    image: cover.clone(),
+                    classification: None,
+                    description: None,
+                    caption_parent: Default::default(),
+                    caption_location: None,
+                };
+                render(std::slice::from_ref(&picture), blocks, ctx);
+            }
+            render(children, blocks, ctx)
+        }
         Node::FieldRegion { items } => {
             // The region container and each field item carry no text of their
             // own; docling-core 2.93 (#724) serializes them to nothing (older
@@ -1366,6 +1761,9 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
             }
         }
         Node::Commented { inner, .. } => render_one(inner, blocks, ctx),
+        // The item's text is already the runs' text (docling's Markdown of
+        // its inline group: the runs joined, no markup — `H2O`).
+        Node::ScriptText { inner, .. } => render_one(inner, blocks, ctx),
         // Layout provenance is DocLang-only; render the wrapped node.
         Node::Located { inner, .. } | Node::Prov { inner, .. } | Node::Track { inner, .. } => {
             render_one(inner, blocks, ctx)
@@ -1373,7 +1771,7 @@ fn render_item(node: &Node, blocks: &mut Vec<String>, ctx: &mut Ctx) {
         // Page breaks are DocLang-only; docling omits them from Markdown.
         Node::PageBreak => {}
         // Page markers feed the JSON export only.
-        Node::PageInfo { .. } => {}
+        Node::PageInfo { .. } | Node::ProvContinuation { .. } => {}
         // A link destination (#852) feeds the JSON export only.
         Node::Anchor { .. } => {}
         // Runs of adjacent list items are merged by `render`; a stray single
@@ -1628,6 +2026,10 @@ fn flatten_header_rows(header_rows: &[Vec<String>], num_cols: usize) -> Vec<Stri
         .collect()
 }
 
+/// docling-core's Markdown for a formula item whose text was never decoded
+/// (a PDF formula region converted without formula enrichment).
+pub(crate) const FORMULA_NOT_DECODED: &str = "<!-- formula-not-decoded -->";
+
 pub(crate) fn render_table(table: &Table, compact: bool) -> String {
     if table.rows.is_empty() {
         return String::new();
@@ -1642,9 +2044,17 @@ pub(crate) fn render_table(table: &Table, compact: bool) -> String {
     // `tabulate` strips data cells of surrounding whitespace but leaves the
     // header texts as-is.
     let num_headers = table.header_row_count().min(table.rows.len());
+    // A cell's Markdown-fallback marks (#1205) are its tags before the
+    // column widths are measured, as docling-core pads the tagged text.
     let escaped = |r: usize| -> Vec<String> {
         (0..num_cols)
-            .map(|c| escape_cell(table.rows[r].get(c).map(String::as_str).unwrap_or("")))
+            .map(|c| {
+                let cell = table.rows[r].get(c).map(String::as_str).unwrap_or("");
+                escape_cell(&crate::fallback::render(
+                    cell,
+                    crate::FormattingFallback::Html,
+                ))
+            })
             .collect()
     };
     let header_rows: Vec<Vec<String>> = (0..num_headers).map(escaped).collect();
@@ -1741,6 +2151,41 @@ mod tests {
     use super::*;
     use crate::{PictureImage, TableCell, TableStructure};
 
+    /// docling-core's formula Markdown (#1120): `$$…$$` for decoded text, the
+    /// placeholder for an undecoded formula that has source text, nothing
+    /// for one with neither — never an empty `$$$$`. The chunker prints the
+    /// same, and an empty formula still takes its item slot.
+    #[test]
+    fn an_undecoded_formula_prints_the_placeholder() {
+        let formula = |latex: &str, orig: &str| Node::Formula {
+            latex: latex.into(),
+            orig: orig.into(),
+            location: None,
+        };
+        let mut doc = DoclingDocument::new("t");
+        doc.nodes = vec![
+            formula("E = mc^2", "E = mc 2"),
+            formula("", "E = mc 2"),
+            formula("", ""),
+            Node::Paragraph {
+                text: "After.".into(),
+            },
+        ];
+        assert_eq!(
+            doc.export_to_markdown().trim(),
+            "$$E = mc^2$$\n\n<!-- formula-not-decoded -->\n\nAfter."
+        );
+        let chunks: Vec<String> = crate::chunker::HierarchicalChunker
+            .chunk(&doc)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(
+            chunks,
+            ["$$E = mc^2$$", "<!-- formula-not-decoded -->", "After."]
+        );
+    }
+
     /// #385: where one list ends and the next begins is the backend's call
     /// (`first_in_list`), never the serializer's. An ordered run `1.` → `5.`
     /// is one list (an AsciiDoc numbered list around a nested one), and so are
@@ -1756,6 +2201,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -1808,6 +2254,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -1820,6 +2267,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -1849,6 +2297,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2004,24 +2453,157 @@ mod tests {
         assert_eq!(files[0].0, "My Report (final)_artifacts/image_000000.png");
     }
 
-    /// Pictures the HTML backend folds into a list item print after the item
-    /// line with plain newlines; a `<br>` newline in the item's own text is
-    /// still a GFM hard line break.
+    /// Pictures the HTML backend folds into a list item are its block
+    /// children; a `<br>` newline in the item's own text is still a GFM hard
+    /// line break.
     #[test]
-    fn folded_list_item_pictures_keep_plain_newlines() {
+    fn folded_list_item_pictures_are_block_children() {
         let doc = DoclingDocument::new("t");
         let ctx = Ctx::new(&doc, false, &MarkdownExportOptions::default());
+        let parts = |t: &str| list_item_parts(t, &ctx);
         assert_eq!(
-            list_item_text("Step\n<!-- image -->", &ctx),
-            "Step\n<!-- image -->"
+            parts("Step\n<!-- image -->"),
+            ("Step".into(), vec!["<!-- image -->".into()], true)
         );
         assert_eq!(
-            list_item_text("Step\nAlt text\n<!-- image -->\n<!-- image -->", &ctx),
-            "Step\nAlt text\n<!-- image -->\n<!-- image -->"
+            parts("Step\nAlt text\n<!-- image -->\n<!-- image -->"),
+            (
+                "Step".into(),
+                vec!["Alt text\n\n<!-- image -->".into(), "<!-- image -->".into()],
+                true
+            )
         );
         assert_eq!(
-            list_item_text("line one\nline two", &ctx),
-            "line one  \nline two"
+            parts("line one\nline two"),
+            ("line one  \nline two".into(), vec![], false)
+        );
+    }
+
+    fn list_md(nodes: Vec<Node>) -> String {
+        let mut doc = DoclingDocument::new("t");
+        doc.nodes = nodes;
+        doc.export_to_markdown()
+    }
+
+    fn li(level: u8, ordered: bool, number: u64, text: &str) -> Node {
+        Node::ListItem {
+            ordered,
+            number,
+            first_in_list: number == 1,
+            text: text.into(),
+            level,
+            marker: None,
+            location: None,
+            dclx: None,
+            split: None,
+            href: None,
+            layer: None,
+        }
+    }
+
+    /// docling-core#830: an item's block children go after a blank line at
+    /// its content column, its sub-lists after them at that same column, and
+    /// a blank line separates it from the next item of its list.
+    #[test]
+    fn list_item_block_children_sit_at_the_content_column() {
+        assert_eq!(
+            list_md(vec![
+                li(0, true, 1, "Step 1 text\n<!-- image -->"),
+                li(1, false, 1, "Note text"),
+                li(0, true, 2, "Step 2 text"),
+                li(0, true, 3, "\n<!-- image -->"),
+                li(0, true, 4, "Last"),
+            ]),
+            "1. Step 1 text\n\n   <!-- image -->\n\n   - Note text\n\n2. Step 2 text\n\
+             3. \n   <!-- image -->\n\n4. Last\n"
+        );
+        // A code block keeps its body lines at the content column too; the
+        // last item of a list owes no blank line.
+        assert_eq!(
+            list_md(vec![
+                li(0, false, 1, "outer"),
+                li(1, true, 1, "inner\n```\ndeep\n```"),
+                li(1, true, 2, "inner two\n<!-- image -->"),
+                li(0, false, 2, "next"),
+            ]),
+            "- outer\n    1. inner\n\n       ```\n       deep\n       ```\n\n\
+             \x20   2. inner two\n\n       <!-- image -->\n- next\n"
+        );
+    }
+
+    /// docling-core#830, a text child of an item (LaTeX: a paragraph after a
+    /// blank line inside an `\\item`): a block at the item's content column,
+    /// before and after the item's sub-lists, which become parts of the item
+    /// too; without its item in the run it stays a plain line.
+    #[test]
+    fn a_list_item_text_child_is_a_block_of_the_item() {
+        let child = |level: u8, text: &str| Node::ListText {
+            level,
+            text: text.into(),
+            glue: false,
+            item_child: true,
+        };
+        assert_eq!(
+            list_md(vec![
+                li(0, true, 1, "First rule:"),
+                child(0, "A paragraph child."),
+                child(0, "Second paragraph child."),
+                li(0, true, 2, "With sublist"),
+                li(1, false, 1, "inner a"),
+                child(1, "inner para"),
+                li(1, false, 2, "inner b"),
+                child(0, "text after sublist"),
+                li(0, true, 3, "Last"),
+            ]),
+            "1. First rule:\n\n   A paragraph child.\n\n   Second paragraph child.\n\n\
+             2. With sublist\n\n   - inner a\n\n     inner para\n\n   - inner b\n\n\
+             \x20  text after sublist\n\n3. Last\n"
+        );
+        assert_eq!(list_md(vec![child(0, "stray")]), "stray\n");
+    }
+
+    /// The chunkers' list text is this serializer's (docling-core's
+    /// `ChunkingDocSerializer`): raw text, hard line breaks, original
+    /// markers, and an empty image placeholder — a folded picture prints
+    /// nothing, yet as a child of its item it makes the item's sub-list a
+    /// part of it (content column, blank lines); alone it owes no blank line.
+    #[test]
+    fn a_chunk_list_is_the_markdown_list_without_escaping_or_images() {
+        assert_eq!(
+            chunk_list_text(&[
+                li(0, true, 1, "Step 1 text\n<!-- image -->"),
+                li(1, false, 1, "Note text"),
+                li(0, true, 2, "a\\_b &amp; c\n<!-- image -->"),
+                li(0, true, 3, "First line\nSecond line"),
+            ]),
+            "1. Step 1 text\n\n   - Note text\n\n2. a_b & c\n3. First line  \nSecond line"
+        );
+    }
+
+    /// Every line of a nested item is indented, not only its first.
+    #[test]
+    fn a_nested_multi_line_item_indents_every_line() {
+        assert_eq!(
+            list_md(vec![li(0, false, 1, "a"), li(1, false, 1, "one\ntwo")]),
+            "- a\n    - one  \n    two\n"
+        );
+    }
+
+    /// docling-core#883: a list whose first child is a sub-list hangs it on
+    /// an empty item instead of an indented line CommonMark reads as code.
+    #[test]
+    fn an_orphan_sub_list_hangs_on_an_empty_item() {
+        assert_eq!(
+            list_md(vec![
+                li(1, false, 1, "inner a"),
+                li(1, false, 2, "inner b"),
+                li(0, false, 2, "outer two"),
+            ]),
+            "-   - inner a\n    - inner b\n- outer two\n"
+        );
+        assert_eq!(
+            list_md(vec![li(1, false, 1, "inner"), li(0, true, 2, "two")]),
+            "1.  - inner\n2. two\n"
         );
     }
 
@@ -2260,6 +2842,8 @@ mod tests {
         // the padded GitHub serializer (covered by the regression fixtures).
         doc.compact_tables = true;
         doc.push(Node::Table(Table {
+            footnotes: Vec::new(),
+            footnotes_as_runs: false,
             rows: vec![vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]],
             location: None,
             structure: None,
@@ -2268,6 +2852,7 @@ mod tests {
             caption: None,
             caption_parent: Default::default(),
             caption_location: None,
+            document_index: false,
         }));
         let md = doc.export_to_markdown();
         assert_eq!(md, "| a | b |\n| - | - |\n| 1 | 2 |\n");
@@ -2277,6 +2862,8 @@ mod tests {
     fn renders_padded_github_table_by_default() {
         let mut doc = DoclingDocument::new("t");
         doc.push(Node::Table(Table {
+            footnotes: Vec::new(),
+            footnotes_as_runs: false,
             rows: vec![vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]],
             location: None,
             structure: None,
@@ -2285,6 +2872,7 @@ mod tests {
             caption: None,
             caption_parent: Default::default(),
             caption_location: None,
+            document_index: false,
         }));
         let md = doc.export_to_markdown();
         // Numeric data columns are right-aligned; columns padded to header+2.
@@ -2304,6 +2892,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2376,6 +2965,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2388,6 +2978,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -2399,6 +2990,8 @@ mod tests {
             pretty: None,
         });
         doc.push(Node::Table(Table {
+            footnotes: Vec::new(),
+            footnotes_as_runs: false,
             rows: vec![vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]],
             location: None,
             structure: None,
@@ -2407,6 +3000,7 @@ mod tests {
             caption: None,
             caption_parent: Default::default(),
             caption_location: None,
+            document_index: false,
         }));
         doc.push(Node::Picture {
             caption: Some("Fig 1".into()),
@@ -2707,6 +3301,7 @@ mod tests {
             level: 0,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: Some(ContentLayer::Furniture),
@@ -2800,6 +3395,39 @@ mod tests {
         assert_eq!(code_span("a ``` b"), "````a ``` b````");
         assert_eq!(code_span("`x"), "`` `x ``");
         assert_eq!(code_span("x`"), "`` x` ``");
+        // docling-core#981 (`test_markdown_inline_code_span_preserves_spaces`,
+        // all 19 cases): edge spaces survive CommonMark's strip.
+        let cases = [
+            (" x ", "`  x  `"),
+            ("  x  ", "`   x   `"),
+            (" ", "` `"),
+            ("   ", "`   `"),
+            (" x", "` x`"),
+            ("x ", "`x `"),
+            (" \t ", "`  \t  `"),
+            (" \u{a0} ", "`  \u{a0}  `"),
+            ("\tx\t", "`\tx\t`"),
+            ("\u{a0}x\u{a0}", "`\u{a0}x\u{a0}`"),
+            (" `x` ", "``  `x`  ``"),
+            ("\nx ", "` \nx  `"),
+            (" x\n", "`  x\n `"),
+            ("\nx\n", "` \nx\n `"),
+            ("\r\nx\r\n", "` \r\nx\r\n `"),
+            ("\rx\r", "` \rx\r `"),
+            (" x\ny ", "`  x\ny  `"),
+            (" \n ", "` \n `"),
+            (" \r\n ", "` \r\n `"),
+        ];
+        for (code, want) in cases {
+            assert_eq!(code_span(code), want, "{code:?}");
+            // And the readers of baked spans get the code back.
+            let chars: Vec<char> = want.chars().collect();
+            let (s, e, after) = code_span_bounds(&chars, 0).unwrap();
+            assert_eq!(after, chars.len());
+            if !code.contains(['\n', '\r']) {
+                assert_eq!(chars[s..e].iter().collect::<String>(), code, "{want:?}");
+            }
+        }
         for (span, text) in [
             ("`x`", "x"),
             ("``a`b``", "a`b"),
@@ -2823,6 +3451,34 @@ mod tests {
         doc.add_paragraph("After.");
         assert_stream_matches(&doc, false, ImageMode::Placeholder, &[1, 2]);
         assert_stream_matches(&doc, true, ImageMode::Placeholder, &[1, 2]);
+    }
+
+    /// docling-core#1039 (2.109): a fence carries the code language label
+    /// lowercased — `python`, `c++` — and nothing for an unknown language;
+    /// streamed and buffered agree.
+    #[test]
+    fn code_fence_carries_the_lowercased_language_label() {
+        let fence = |lang: Option<&str>| {
+            let mut doc = crate::DoclingDocument::new("code");
+            doc.push(Node::Code {
+                language: lang.map(Into::into),
+                text: "x = 1".into(),
+                orig: None,
+                pretty: None,
+            });
+            let md = doc.export_to_markdown();
+            let mut s = MarkdownStreamer::new(false, ImageMode::Placeholder, false);
+            let mut streamed = s.push(&doc.nodes, &[]);
+            streamed.push_str(&s.finish());
+            assert_eq!(streamed, md);
+            md
+        };
+        assert_eq!(fence(Some("python")), "```python\nx = 1\n```\n");
+        assert_eq!(fence(Some("Python")), "```python\nx = 1\n```\n");
+        assert_eq!(fence(Some("cpp")), "```\nx = 1\n```\n");
+        assert_eq!(fence(Some("C++")), "```c++\nx = 1\n```\n");
+        assert_eq!(fence(Some("klingon")), "```\nx = 1\n```\n");
+        assert_eq!(fence(None), "```\nx = 1\n```\n");
     }
 
     /// #858: a `mermaid` code item extracted from a drawing takes the
@@ -3049,6 +3705,7 @@ mod tests {
             level,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,

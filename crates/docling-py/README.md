@@ -3,7 +3,7 @@
 A **strangler-fig drop-in** for Python docling's common conversion path,
 backed by the Rust [docling.rs](https://github.com/docling-project/docling.rs) engine:
 same call shape, no torch, ~4× faster PDF conversion at a fraction of the
-memory (see [`docs/PDF_CONFORMANCE.md`](../../docs/PDF_CONFORMANCE.md)).
+memory (see [`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md)).
 
 ```python
 # was:  from docling.document_converter import DocumentConverter
@@ -11,7 +11,7 @@ from docling_rs import DocumentConverter
 
 result = DocumentConverter().convert("document.pdf")
 print(result.document.export_to_markdown())
-data = result.document.export_to_dict()     # docling-core JSON wire format (schema 1.10.0)
+data = result.document.export_to_dict()     # docling-core JSON wire format (schema 1.12.0)
 ```
 
 **Coming from [MarkItDown](https://github.com/microsoft/markitdown)?** The same
@@ -335,16 +335,17 @@ PY
 
 | docling.rs | docling counterpart | notes |
 |---|---|---|
-| `DocumentConverter(format_options=None, *, allowed_formats=None, do_ocr=True, do_table_structure=True, force_full_page_ocr=False, no_text_panels=False, heading_hierarchy=False, do_picture_classification=False, do_code_enrichment=False, do_formula_enrichment=False, do_picture_ocr=False, picture_ocr_classes=None, picture_ocr_min_side=None, picture_ocr_scale=None, keep_picture_images=True, redact_pii=False, redact_mode=None, redact_kinds=None, redact_pattern=None, redact_images=None, fetch_images=False, use_web_browser=False, artifacts_path=None, ocr_lang=None, ocr_textline_orientation=None, asr_model=None, asr_lang=None, pipeline=None, vlm_endpoint=None, vlm_model=None, vlm_api_key=None, vlm_prompt=None, vlm_max_tokens=None)` | `DocumentConverter(allowed_formats=…, format_options=…)` | Pass `{InputFormat.PDF: PdfFormatOption(pipeline_options=PdfPipelineOptions(…))}` or the shorthand kwargs; `allowed_formats` restricts conversion; `artifacts_path` overrides the model cache dir. |
+| `DocumentConverter(format_options=None, *, allowed_formats=None, do_ocr=True, do_table_structure=True, force_full_page_ocr=False, replace_broken_text_layer=False, no_text_panels=False, heading_hierarchy=False, script_positions=False, do_picture_classification=False, do_code_enrichment=False, do_formula_enrichment=False, do_picture_ocr=False, picture_ocr_classes=None, picture_ocr_min_side=None, picture_ocr_scale=None, keep_picture_images=True, redact_pii=False, redact_mode=None, redact_kinds=None, redact_pattern=None, redact_images=None, fetch_images=False, use_web_browser=False, artifacts_path=None, ocr_lang=None, ocr_textline_orientation=None, asr_model=None, asr_lang=None, pipeline=None, vlm_endpoint=None, vlm_model=None, vlm_api_key=None, vlm_prompt=None, vlm_max_tokens=None)` | `DocumentConverter(allowed_formats=…, format_options=…)` | Pass `{InputFormat.PDF: PdfFormatOption(pipeline_options=PdfPipelineOptions(…))}` or the shorthand kwargs; `allowed_formats` restricts conversion; `artifacts_path` overrides the model cache dir. |
 | `.convert(path \| url \| DocumentStream) -> ConversionResult` | `.convert(source)` | str / `pathlib.Path` / `http(s)://` URL (downloaded first; a YouTube watch URL becomes the video's title, description and caption transcript as timed items, #681; the format comes from the file name, else the response's `Content-Type`) / `DocumentStream`. Releases the GIL during conversion. |
 | `.convert_all(sources, raises_on_error=True) -> Iterator[ConversionResult]` | same | lazily converts many sources; `raises_on_error=False` yields a `failure` result instead of raising |
 | `.initialize_pipeline(format=None)` | same | pre-loads the PDF/image ML models so the first conversion isn't slow and later PDFs reuse the warm pipeline (no-op for non-ML formats; needs the models available) |
-| `.convert_bytes(name, data)` | `DocumentStream` | extension of `name` drives format detection |
-| `.convert_archive(source) -> Iterator[ArchiveItem]` | — (docling takes no archives) | every document inside a ZIP — a path, `bytes` or a `DocumentStream` — one `ArchiveItem` per entry: `outcome` `converted` (`result`) / `skipped` (`error` = the reason: unsupported type, nested archive, unsafe path, over a `DOCLING_RS_ZIP_MAX_*` limit) / `failed` (`error`); a broken document fails only itself (#557) |
+| `.convert_bytes(name, data)` | `DocumentStream` | extension of `name` drives format detection; `source_uri=` (and `DocumentStream(source_uri=…)`) — a path or a `file:` URI, as docling's backend `source_uri` (docling#5017) — names where the bytes live, so local JATS figures and HTML images resolve under `image_sources="local"` (the file need not exist; `file:///` is refused with a warning) |
+| `.convert_archive(source) -> Iterator[ArchiveItem]` | — (docling expands a ZIP inside `convert` / `convert_all`) | every document inside a ZIP — a path, `bytes` or a `DocumentStream` — one `ArchiveItem` per entry: `outcome` `converted` (`result`) / `skipped` (`error` = the reason: unsupported type, nested archive, unsafe path, over a `DOCLING_RS_ZIP_MAX_*` limit) / `failed` (`error`); a broken document fails only itself (#557) |
 | `InputFormat`, `PdfPipelineOptions`, `PdfFormatOption`, `AcceleratorOptions`, `TableFormerMode`, `DocumentStream`, `ImageRefMode` | same modules | docling-shaped config re-exported from `docling_rs` (see below) |
 | `ConversionError` | `docling.exceptions.ConversionError` | raised on a failed conversion; caught by `convert_all(..., raises_on_error=False)` |
 | `EncryptionError`, `PasswordRequiredError`, `WrongPasswordError` | — (docling.rs extension, #636) | subclasses of `ConversionError` an encrypted document raises: no password given / the given one is wrong (prompt for one) / a scheme docling.rs cannot decrypt (`EncryptionError` itself); `from docling_rs.exceptions import …` |
 | `result.status` / `result.document` / `result.input.file` / `result.confidence` | same | `.status` is a `ConversionStatus` str-enum (`"success" / "partial_success" / "failure"`); `.document` is a genuine `docling_core` `DoclingDocument`; `.confidence` is a `ConfidenceReport` with real 1-based page-number keys for PDF/image conversions, and an empty report otherwise |
+| `result.pages[i].parsed_page.textline_cells` (`generate_parsed_pages=True`), the `from_ocr` cells | `result.ocr_cells` / `result.textline_cells(page_no)` | #1246, always on: `{page_no: [TextLineCell]}` (1-based) with `text`, `bbox` (page points, `CoordOrigin.TOPLEFT`), recognition `confidence`, `from_ocr=True`; only OCR'd cells — text-layer cells are not reported |
 | `document.export_to_markdown(...)` | same | docling-core's own method — all of docling's params (`image_placeholder`, `page_break_placeholder`, …) apply |
 | `document.export_to_dict()` / `export_to_json()` / `export_to_doctags()` | same | docling-core's own serializers over the wire format |
 | `document.save_as_markdown(p)` / `save_as_json(p)` / chunkers | same | anything `docling_core` offers on a `DoclingDocument` works, since it *is* one |
@@ -904,7 +905,7 @@ it is also why the CI job builds on plain `ubuntu-24.04` instead of the
 manylinux_2_28 container the CPU wheels use (linking there fails on
 `__isoc23_*`). Measured end-to-end on an RTX 3080 Laptop: 1.5–2.1× on
 multi-page digital PDFs, 8.7× on a 1913-page manual (see
-[`PDF_CONFORMANCE.md`](../../docs/PDF_CONFORMANCE.md#measured-on-real-hardware-issue-108)).
+[`PERFORMANCE.md`](../../docs/PERFORMANCE.md#measured-on-real-hardware-issue-108)).
 
 Local build mirroring the CI wheel (order matters — the provider libraries
 must exist *and* sit inside `python/docling_rs/` before the wheel is

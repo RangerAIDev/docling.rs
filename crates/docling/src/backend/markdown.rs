@@ -4,8 +4,9 @@
 //!
 //! * **legacy** (`strict = false`, the default) reproduces docling's
 //!   `MarkdownDocumentBackend` (marko) + docling-core serializer round-trip,
-//!   quirks and all: inline content split into "runs" rejoined with single
-//!   spaces (`***x***.` → `***x*** .`), `_`/`&<>` escaping, HTML entities
+//!   quirks and all: inline content split into "runs" that keep their own
+//!   boundary whitespace (docling#3891, `***x***.` stays `***x***.`),
+//!   `_`/`&<>` escaping, HTML entities
 //!   decoded then re-escaped, and a lone inline-code paragraph turned into a
 //!   code block.
 //! * **strict** (`strict = true`) emits cleaner, more conformant Markdown:
@@ -17,13 +18,79 @@
 //! formatted cell since 2.135 (docling#4488); pipe/newline escaping is done by
 //! the serializer.
 
-use crate::backend::images::{FsImageResolver, ImagePolicy, ImageResolver, ImageSources, NoFetch};
-use docling_core::{DoclingDocument, Node, Table};
+use crate::backend::images::{FsImageResolver, ImagePolicy, ImageResolver, NoFetch};
+use docling_core::{DoclingDocument, DocumentMetadata, Node, Table};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::backend::DeclarativeBackend;
 use crate::error::ConversionError;
 use crate::source::SourceDocument;
+
+/// An image [`MarkdownBackend::collect_inline`] met inside a paragraph or a
+/// table cell (#1346): its destination and title, resolved by the caller,
+/// which holds the image policy.
+struct InlineImage {
+    dest: String,
+    title: String,
+}
+
+thread_local! {
+    /// The images of the paragraph or table cell being collected — `None`
+    /// outside [`collect_images`], where an inline image keeps its source
+    /// syntax (a heading, a list item).
+    static INLINE_IMAGES: std::cell::RefCell<Option<Vec<InlineImage>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with the inline-image collector on, returning what it gathered.
+/// The previous collector is restored afterwards, so a nested collection
+/// (none today) could not steal the outer one's images.
+fn collect_images<R>(f: impl FnOnce() -> R) -> (R, Vec<InlineImage>) {
+    let outer = INLINE_IMAGES.with(|c| c.replace(Some(Vec::new())));
+    let r = f();
+    let got = INLINE_IMAGES.with(|c| c.replace(outer)).unwrap_or_default();
+    (r, got)
+}
+
+/// Record an inline image with the active collector; `false` when none is on.
+fn record_image(dest: &str, title: &str) -> bool {
+    INLINE_IMAGES.with(|c| match c.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(InlineImage {
+                dest: dest.to_string(),
+                title: title.to_string(),
+            });
+            true
+        }
+        None => false,
+    })
+}
+
+/// A picture's text in a table cell (#760, docling#4777): docling's rich
+/// cell prints it with its title caption ahead of the placeholder; the alt
+/// text is not part of it.
+fn cell_image_text(title: &str) -> String {
+    if title.is_empty() {
+        "<!-- image -->".to_string()
+    } else {
+        format!("{title}  <!-- image -->")
+    }
+}
+
+/// The picture of an inline image, as [`MarkdownBackend::lone_image_picture`]
+/// builds a lone one's: the title its caption, the bytes when the policy
+/// resolves the destination (#646, #1276's in-memory assets).
+fn inline_picture(img: &InlineImage, images: &dyn ImageResolver) -> Node {
+    Node::Picture {
+        caption: Some(escape_text(&img.title)).filter(|t| !t.is_empty()),
+        caption_href: None,
+        image: images.resolve(&img.dest),
+        classification: None,
+        description: None,
+        caption_parent: docling_core::CaptionParent::Container,
+        caption_location: None,
+    }
+}
 
 #[derive(Default)]
 pub struct MarkdownBackend {
@@ -458,6 +525,7 @@ pub(super) fn fold_math_into_text<'a>(
     raw: Vec<(Event<'a>, std::ops::Range<usize>)>,
     text: &'a str,
 ) -> Vec<(Event<'a>, std::ops::Range<usize>)> {
+    let raw = split_display_math_paragraphs(raw);
     let standalone = |k: usize| {
         matches!(
             raw.get(k.wrapping_sub(1)),
@@ -475,6 +543,102 @@ pub(super) fn fold_math_into_text<'a>(
             _ => (event.clone(), range.clone()),
         })
         .collect()
+}
+
+/// #1344: a display formula on lines of its own inside a paragraph — the
+/// `$$` / `\[` opener on the line right after a prose line, as LaTeX
+/// exports, notebooks and LLM answers write it — ends that paragraph.
+/// CommonMark has no such block (the line is a paragraph continuation, so
+/// pulldown yields `Start(Paragraph) Text SoftBreak DisplayMath …`), and
+/// [`fold_math_into_text`] would fold it back into `$$…$$` text. Here the
+/// paragraph is cut around every `DisplayMath` that sits at the paragraph's
+/// top level (not in emphasis or a link) with a line break or the
+/// paragraph's edge on both sides: the prose before and after become
+/// paragraphs of their own and the formula a standalone one, exactly the
+/// events a blank-line-separated source gives. Math in the middle of a line
+/// (`a $$x$$ b`) has text next to it and stays prose; a tight list item's
+/// text has no paragraph and is left as it was. An extension, like the math
+/// itself (`docs/MIGRATION.md`).
+fn split_display_math_paragraphs<'a>(
+    raw: Vec<(Event<'a>, std::ops::Range<usize>)>,
+) -> Vec<(Event<'a>, std::ops::Range<usize>)> {
+    type Seg<'a> = Vec<(Event<'a>, std::ops::Range<usize>)>;
+    let is_break = |e: &Event| matches!(e, Event::SoftBreak | Event::HardBreak);
+    if !raw.iter().any(|(e, _)| matches!(e, Event::DisplayMath(_))) {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    let mut it = raw.into_iter();
+    while let Some((event, range)) = it.next() {
+        if !matches!(event, Event::Start(Tag::Paragraph)) {
+            out.push((event, range));
+            continue;
+        }
+        // Paragraphs don't nest: collect the body up to its end.
+        let mut body = Vec::new();
+        let mut end = None;
+        for (e, r) in it.by_ref() {
+            if matches!(e, Event::End(TagEnd::Paragraph)) {
+                end = Some((e, r));
+                break;
+            }
+            body.push((e, r));
+        }
+        // The indices of the formulas that stand on lines of their own.
+        let mut depth = 0usize;
+        let mut cuts = Vec::new();
+        for (k, (e, _)) in body.iter().enumerate() {
+            match e {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth = depth.saturating_sub(1),
+                Event::DisplayMath(_)
+                    if depth == 0
+                        && (k == 0 || is_break(&body[k - 1].0))
+                        && body.get(k + 1).is_none_or(|(n, _)| is_break(n)) =>
+                {
+                    cuts.push(k)
+                }
+                _ => {}
+            }
+        }
+        if cuts.is_empty() || body.len() == 1 {
+            out.push((event, range));
+            out.extend(body);
+            out.extend(end);
+            continue;
+        }
+        // Emit `[from, to)` of the body as a paragraph, line breaks at its
+        // edges dropped (a run of only breaks emits nothing).
+        let emit = |seg: &mut Seg<'a>, out: &mut Seg<'a>| {
+            while seg.first().is_some_and(|(e, _)| is_break(e)) {
+                seg.remove(0);
+            }
+            while seg.last().is_some_and(|(e, _)| is_break(e)) {
+                seg.pop();
+            }
+            if let (Some(first), Some(last)) = (seg.first(), seg.last()) {
+                let span = first.1.start..last.1.end;
+                out.push((Event::Start(Tag::Paragraph), span.clone()));
+                out.append(seg);
+                out.push((Event::End(TagEnd::Paragraph), span));
+            }
+            seg.clear();
+        };
+        let mut seg = Vec::new();
+        let mut cut_iter = cuts.into_iter().peekable();
+        for (k, item) in body.into_iter().enumerate() {
+            if cut_iter.peek() == Some(&k) {
+                cut_iter.next();
+                emit(&mut seg, &mut out);
+                seg.push(item);
+                emit(&mut seg, &mut out);
+            } else {
+                seg.push(item);
+            }
+        }
+        emit(&mut seg, &mut out);
+    }
+    out
 }
 
 /// Is this trimmed line a GFM table delimiter row (`--- | :---:` …)? Every
@@ -590,6 +754,571 @@ fn normalize_table_edge_pipes(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out.join("\n"))
 }
 
+/// TeX's own math delimiters (#1274): `\(…\)` is rewritten to `$…$` and a
+/// `\[…\]` display — `\[` opening a line, `\]` closing one — to `$$…$$`, so
+/// pulldown's `ENABLE_MATH` reads them exactly as the dollar spellings (a
+/// standalone display is a formula item, inline math stays text spelled
+/// `$…$`, which the Typst export reads as math). CommonMark itself takes
+/// `\(` / `\[` for escaped punctuation, so the LaTeX, notebook and LLM
+/// exports that write them came out as `(a^2 …)` with the math mangled by
+/// emphasis. docling's marko has no math at all; this is an extension
+/// (`docs/MIGRATION.md`). Left literal: fenced and indented code, code
+/// spans, an escaped backslash (`\\(`), an opener with no closer in its
+/// paragraph, a body holding `$`, and a mid-line `\[…\]` — Markdown's
+/// escaped brackets (`\[1\]`, `\[x\]`), not a display. Input without a
+/// `\(` / `\[` borrows unchanged.
+fn normalize_tex_math(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("\\(") && !text.contains("\\[") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut block = String::new();
+    // An open fence: its character and length.
+    let mut fence: Option<(char, usize)> = None;
+    let mut prev_blank = true;
+    let mut in_indented_code = false;
+    let flush = |block: &mut String, out: &mut String| {
+        if !block.is_empty() {
+            out.push_str(&tex_math_block(block));
+            block.clear();
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let indent = body.len() - body.trim_start_matches(' ').len();
+        let trimmed = body.trim_start();
+        let fence_run = |t: &str| -> Option<(char, usize)> {
+            let c = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+            let n = t.chars().take_while(|&x| x == c).count();
+            (n >= 3).then_some((c, n))
+        };
+        if let Some((c, n)) = fence {
+            out.push_str(line);
+            if indent <= 3 {
+                if let Some((c2, n2)) = fence_run(trimmed) {
+                    if c2 == c && n2 >= n && trimmed[n2..].trim().is_empty() {
+                        fence = None;
+                    }
+                }
+            }
+            prev_blank = false;
+            continue;
+        }
+        let blank = trimmed.is_empty();
+        let opens_fence = indent <= 3 && fence_run(trimmed).is_some();
+        let indented =
+            !blank && (body.starts_with('\t') || indent >= 4) && (prev_blank || in_indented_code);
+        if blank || opens_fence || indented {
+            flush(&mut block, &mut out);
+            if opens_fence {
+                fence = fence_run(trimmed);
+            }
+            in_indented_code = indented || (in_indented_code && blank);
+            out.push_str(line);
+        } else {
+            in_indented_code = false;
+            block.push_str(line);
+        }
+        prev_blank = blank;
+    }
+    flush(&mut block, &mut out);
+    std::borrow::Cow::Owned(out)
+}
+
+/// [`normalize_tex_math`] over one paragraph-like run of prose lines.
+fn tex_math_block(block: &str) -> String {
+    let b = block.as_bytes();
+    let mut out = String::with_capacity(block.len());
+    let mut i = 0;
+    // `\` + `c` at `at`, the backslash itself unescaped (the scan below
+    // steps over escape pairs, so a backslash it stops on starts one).
+    let pair = |at: usize, c: u8| b.get(at) == Some(&b'\\') && b.get(at + 1) == Some(&c);
+    // The unescaped `\` + `close` closing a span opened before `from`.
+    let closer = |from: usize, close: u8| -> Option<usize> {
+        let mut k = from;
+        while k + 1 < b.len() {
+            if b[k] == b'\\' {
+                if b[k + 1] == close {
+                    return Some(k);
+                }
+                k += 2;
+            } else {
+                k += 1;
+            }
+        }
+        None
+    };
+    let line_start = |at: usize| {
+        block[..at]
+            .rsplit('\n')
+            .next()
+            .is_some_and(|l| l.trim().is_empty())
+    };
+    let line_end = |at: usize| {
+        block[at..]
+            .split('\n')
+            .next()
+            .is_some_and(|l| l.trim().is_empty())
+    };
+    while i < b.len() {
+        match b[i] {
+            b'`' => {
+                // A code span: the run, its body and the closing run of the
+                // same length are copied verbatim; an unclosed run is text.
+                let n = b[i..].iter().take_while(|&&c| c == b'`').count();
+                let mut k = i + n;
+                let mut end = i + n;
+                while k < b.len() {
+                    if b[k] == b'`' {
+                        let m = b[k..].iter().take_while(|&&c| c == b'`').count();
+                        if m == n {
+                            end = k + m;
+                            break;
+                        }
+                        k += m;
+                    } else {
+                        k += 1;
+                    }
+                }
+                out.push_str(&block[i..end]);
+                i = end;
+            }
+            b'\\' if pair(i, b'(') || (pair(i, b'[') && line_start(i)) => {
+                let display = b[i + 1] == b'[';
+                let close = if display { b']' } else { b')' };
+                let span = closer(i + 2, close).filter(|&k| {
+                    let inner = &block[i + 2..k];
+                    !inner.trim().is_empty()
+                        && !inner.contains('$')
+                        && (!display || line_end(k + 2))
+                });
+                match span {
+                    Some(k) => {
+                        let inner = block[i + 2..k].trim();
+                        let delim = if display { "$$" } else { "$" };
+                        out.push_str(delim);
+                        out.push_str(inner);
+                        out.push_str(delim);
+                        i = k + 2;
+                    }
+                    None => {
+                        out.push_str(&block[i..i + 2]);
+                        i += 2;
+                    }
+                }
+            }
+            b'\\' => {
+                // An escape pair (`\\`, `\*`, …) is copied whole, so an
+                // escaped backslash never opens math (`\\(x\\)`).
+                let n = block[i + 1..].chars().next().map_or(0, char::len_utf8);
+                out.push_str(&block[i..i + 1 + n]);
+                i += 1 + n;
+            }
+            _ => {
+                let n = block[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&block[i..i + n]);
+                i += n;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the byte at `at` is a backslash escape's escaped character: an
+/// odd number of backslashes right before it (an even run is escaped
+/// backslashes, not an escape of what follows).
+pub(super) fn escaped_at(text: &str, at: usize) -> bool {
+    let run = text.as_bytes()[..at.min(text.len())]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    run % 2 == 1
+}
+
+/// docling's `_strip_frontmatter` (docling#4596): the text after a leading
+/// `---` … `---` (or `...`) block that is a YAML *mapping*, else the text
+/// unchanged. As in Pandoc, an opening `---` followed by a blank line is a
+/// thematic break, and an empty block is not a mapping. Upstream asks
+/// `yaml.safe_load`; [`is_yaml_mapping`] is a conservative stand-in, so no
+/// YAML parser enters the library for one test.
+fn strip_frontmatter(text: &str) -> &str {
+    split_frontmatter(text).map_or(text, |(_, rest)| rest)
+}
+
+/// The leading frontmatter of `text` as `(YAML body, the text after it)`,
+/// under [`strip_frontmatter`]'s rules; `None` when there is none.
+fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next()?;
+    fn line_body(l: &str) -> &str {
+        l.trim_end_matches('\n').trim_end_matches('\r')
+    }
+    if line_body(first).trim_end_matches([' ', '\t']) != "---" || !first.ends_with('\n') {
+        return None;
+    }
+    let mut offset = first.len();
+    let mut body_end = None;
+    for (n, line) in lines.enumerate() {
+        let content = line_body(line);
+        if n == 0 && content.trim_matches([' ', '\t']).is_empty() {
+            return None;
+        }
+        let fence = content.trim_end_matches([' ', '\t']);
+        if fence == "---" || fence == "..." {
+            body_end = Some((offset, offset + line.len()));
+            break;
+        }
+        offset += line.len();
+    }
+    let (body_end, end) = body_end?;
+    let body = &text[first.len()..body_end];
+    is_yaml_mapping(body).then(|| (body, &text[end..]))
+}
+
+/// The document metadata a Markdown file's YAML frontmatter declares
+/// (#1275) — Pandoc's metadata block, which docling drops (#1022): `title`,
+/// `author` / `authors` (a name, a list of names, or Pandoc's list of
+/// `name:` mappings), `date`, `lang` / `language`, `subject`, `description`
+/// / `abstract`, `keywords` / `tags` (a list or a comma-separated string),
+/// `publisher`, `rights` / `copyright`, `identifier`; any other key with a
+/// plain value lands in `properties`. Read only into the in-memory
+/// [`DocumentMetadata`] — the Pandoc export's `meta` (#836), and the JSON /
+/// Markdown front matter when `metadata_output` asks — so the default
+/// exports are unchanged. Like [`is_yaml_mapping`] this is a reader for the
+/// block shapes frontmatter is written in (scalars — plain, quoted, `|` /
+/// `>` blocks — flow `[…]` lists, `- ` lists, one level of mappings), not a
+/// YAML parser; what it does not understand is skipped.
+pub(crate) fn frontmatter_metadata(text: &str) -> DocumentMetadata {
+    let mut m = DocumentMetadata::default();
+    let Some((body, _)) = split_frontmatter(text) else {
+        return m;
+    };
+    for (key, value) in yaml_entries(body) {
+        let one = || value.first_scalar();
+        match key.to_ascii_lowercase().as_str() {
+            "title" => m.title = one(),
+            "author" | "authors" => m.authors = value.names(),
+            "date" => m.date = one(),
+            "lang" | "language" => m.language = one(),
+            "subject" => m.subject = one(),
+            "description" | "abstract" if m.description.is_none() => m.description = one(),
+            "keywords" | "tags" => {
+                m.keywords = match value {
+                    YamlValue::Scalar(s) => s
+                        .split([',', ';'])
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    v => v.names(),
+                }
+            }
+            "publisher" => m.publisher = one(),
+            "rights" | "copyright" => m.rights = one(),
+            "identifier" => m.identifier = one(),
+            other => {
+                if let YamlValue::Scalar(s) = value {
+                    if !s.is_empty() {
+                        m.properties.insert(other.to_string(), s);
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// A frontmatter value, as far as [`frontmatter_metadata`] reads one.
+#[derive(Debug, PartialEq)]
+enum YamlValue {
+    Scalar(String),
+    List(Vec<YamlValue>),
+    Map(Vec<(String, YamlValue)>),
+}
+
+impl YamlValue {
+    fn first_scalar(&self) -> Option<String> {
+        match self {
+            Self::Scalar(s) => (!s.is_empty()).then(|| s.clone()),
+            Self::List(items) => items.iter().find_map(Self::first_scalar),
+            Self::Map(_) => self.name(),
+        }
+    }
+
+    /// A person or keyword: a scalar, or a mapping's `name` (Pandoc's
+    /// `author: [{name: …, affiliation: …}]`).
+    fn name(&self) -> Option<String> {
+        match self {
+            Self::Scalar(s) => (!s.is_empty()).then(|| s.clone()),
+            Self::Map(entries) => entries
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("name"))
+                .and_then(|(_, v)| v.first_scalar()),
+            Self::List(_) => None,
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        match self {
+            Self::List(items) => items.iter().filter_map(Self::name).collect(),
+            v => v.name().into_iter().collect(),
+        }
+    }
+}
+
+/// The top-level `key: value` entries of a frontmatter body.
+fn yaml_entries(body: &str) -> Vec<(String, YamlValue)> {
+    let lines: Vec<&str> = body
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .collect();
+    let mut i = 0;
+    yaml_mapping(&lines, &mut i, 0)
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// A block mapping whose keys sit at `indent`, from `lines[*i]` on.
+fn yaml_mapping(lines: &[&str], i: &mut usize, indent: usize) -> Vec<(String, YamlValue)> {
+    let mut out = Vec::new();
+    while *i < lines.len() && indent_of(lines[*i]) == indent {
+        let line = lines[*i].trim_start_matches(' ');
+        if line.starts_with("- ") || line == "-" {
+            break;
+        }
+        let Some((key, rest)) = split_key(line) else {
+            *i += 1;
+            continue;
+        };
+        *i += 1;
+        out.push((key, yaml_value(rest, lines, i, indent)));
+    }
+    out
+}
+
+/// `key: rest` → `(key, rest)`, the key unquoted.
+fn split_key(line: &str) -> Option<(String, &str)> {
+    let (key, rest) = if let Some(q) = line.strip_prefix(['"', '\'']) {
+        let quote = line.as_bytes()[0] as char;
+        let close = q.find(quote)?;
+        (&q[..close], q[close + 1..].trim_start().strip_prefix(':')?)
+    } else {
+        let colon = line
+            .find(": ")
+            .or_else(|| line.strip_suffix(':').map(|k| k.len()))?;
+        (&line[..colon], &line[colon + 1..])
+    };
+    Some((key.trim().to_string(), rest.trim()))
+}
+
+/// The value after `key:` (`rest`, the line's remainder): inline, or the
+/// block below it, deeper than the key (a `- ` list may sit at its depth).
+fn yaml_value(rest: &str, lines: &[&str], i: &mut usize, indent: usize) -> YamlValue {
+    let rest = strip_comment(rest);
+    if rest.starts_with('|') || rest.starts_with('>') {
+        let folded = rest.starts_with('>');
+        let mut parts = Vec::new();
+        while *i < lines.len() && indent_of(lines[*i]) > indent {
+            parts.push(lines[*i].trim());
+            *i += 1;
+        }
+        return YamlValue::Scalar(parts.join(if folded { " " } else { "\n" }));
+    }
+    if !rest.is_empty() {
+        return flow_value(rest);
+    }
+    let Some(next) = lines.get(*i) else {
+        return YamlValue::Scalar(String::new());
+    };
+    let next_indent = indent_of(next);
+    let item = next.trim_start().starts_with("- ") || next.trim_start() == "-";
+    if item && next_indent >= indent {
+        return YamlValue::List(yaml_list(lines, i, next_indent));
+    }
+    if next_indent > indent {
+        return YamlValue::Map(yaml_mapping(lines, i, next_indent));
+    }
+    YamlValue::Scalar(String::new())
+}
+
+/// A block list whose `- ` markers sit at `indent`.
+fn yaml_list(lines: &[&str], i: &mut usize, indent: usize) -> Vec<YamlValue> {
+    let mut out = Vec::new();
+    while *i < lines.len() && indent_of(lines[*i]) == indent {
+        let line = lines[*i].trim_start_matches(' ');
+        let Some(rest) = line.strip_prefix('-') else {
+            break;
+        };
+        if !(rest.is_empty() || rest.starts_with(' ')) {
+            break;
+        }
+        let rest = rest.trim_start();
+        *i += 1;
+        // `- name: Ada` opens a mapping whose further keys line up with
+        // `name`, two or more columns in.
+        if let Some((key, value)) =
+            split_key(rest).filter(|_| !rest.starts_with(['"', '\'', '[', '{']))
+        {
+            let key_indent = indent + (line.len() - rest.len());
+            let mut entries = vec![(key, yaml_value(value, lines, i, key_indent))];
+            entries.extend(yaml_mapping(lines, i, key_indent));
+            out.push(YamlValue::Map(entries));
+        } else {
+            out.push(flow_value(strip_comment(rest)));
+        }
+    }
+    out
+}
+
+/// A one-line value: a flow list `[a, "b, c"]`, else a scalar.
+fn flow_value(s: &str) -> YamlValue {
+    match s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(inner) => {
+            let mut items = Vec::new();
+            let (mut cur, mut quote) = (String::new(), None::<char>);
+            for c in inner.chars() {
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    None if c == '"' || c == '\'' => quote = Some(c),
+                    None if c == ',' => items.push(std::mem::take(&mut cur)),
+                    _ => {}
+                }
+                cur.push(c);
+            }
+            items.push(cur);
+            YamlValue::List(
+                items
+                    .iter()
+                    .map(|t| t.trim().trim_start_matches(','))
+                    .map(|t| YamlValue::Scalar(scalar(t.trim())))
+                    .filter(|v| v != &YamlValue::Scalar(String::new()))
+                    .collect(),
+            )
+        }
+        None => YamlValue::Scalar(scalar(s)),
+    }
+}
+
+/// A plain or quoted scalar's text.
+fn scalar(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let mut out = String::new();
+        let mut chars = s[1..s.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        }
+        return out;
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    s.to_string()
+}
+
+/// The value without a trailing ` # comment` (outside quotes).
+fn strip_comment(s: &str) -> &str {
+    let mut quote = None;
+    let mut prev = ' ';
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' && (prev == ' ' || prev == '\t') => return s[..i].trim_end(),
+            None => {}
+        }
+        prev = c;
+    }
+    s.trim()
+}
+
+/// Whether a frontmatter block reads as a YAML mapping: its first
+/// significant line is a `key:` entry (or a `{…}` flow mapping), every line
+/// at that indentation is another entry (or a `- ` item of the entry above,
+/// which YAML allows unindented), deeper lines continue an entry, and the
+/// flow brackets and quotes balance. A block of prose (`Just a sentence`,
+/// a setext heading), a list or an unclosed `[` is not one — upstream's
+/// `yaml.safe_load` gives a string, a list or an error for those. YAML that
+/// this misjudges (a complex `?` key, tab indentation) keeps its text.
+fn is_yaml_mapping(body: &str) -> bool {
+    let key = cached_regex!(
+        r#"^(?:"[^"]*"|'[^']*'|[^\s#\-?:,\[\]{}!&*|>'"%@`][^#]*?|-[^\s#][^#]*?)[ \t]*:(?:[ \t]|$)"#
+    );
+    let mut base: Option<usize> = None;
+    let mut entries = 0usize;
+    let (mut depth, mut quote) = (0i32, None::<char>);
+    for raw in body.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start_matches(' ');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('\t') {
+            return false;
+        }
+        let indent = line.len() - trimmed.len();
+        match base {
+            None => {
+                if trimmed.starts_with('{') {
+                    entries += 1;
+                } else if !key.is_match(trimmed) {
+                    return false;
+                }
+                base = Some(indent);
+                entries += 1;
+            }
+            Some(b) if indent == b && depth == 0 && quote.is_none() => {
+                let item = trimmed == "-" || trimmed.starts_with("- ");
+                if !(key.is_match(trimmed) || item) {
+                    return false;
+                }
+                entries += usize::from(!item);
+            }
+            Some(b) if indent < b => return false,
+            Some(_) => {}
+        }
+        // Flow brackets and quotes, outside comments.
+        let mut prev = ' ';
+        for ch in trimmed.chars() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None => match ch {
+                    '#' if prev == ' ' || prev == '\t' => break,
+                    '"' | '\'' if matches!(prev, ' ' | ':' | '[' | '{' | ',') => quote = Some(ch),
+                    '[' | '{' => depth += 1,
+                    ']' | '}' => depth -= 1,
+                    _ => {}
+                },
+            }
+            if depth < 0 {
+                return false;
+            }
+            prev = ch;
+        }
+        // A single-quoted or double-quoted scalar may span lines; a quote
+        // still open at the block's end is an error (checked below).
+    }
+    entries > 0 && depth == 0 && quote.is_none()
+}
+
 impl DeclarativeBackend for MarkdownBackend {
     fn convert(&self, source: &SourceDocument) -> Result<DoclingDocument, ConversionError> {
         // GFM makes a table row's edge pipes optional, but pulldown-cmark only
@@ -598,42 +1327,36 @@ impl DeclarativeBackend for MarkdownBackend {
         // up front lets pulldown parse the same tables. `text` stays borrowed
         // (no allocation) when nothing needs normalizing — the common case.
         let text = source.text()?;
-        let normalized = normalize_table_edge_pipes(&text);
-        let text = normalized.as_ref();
+        // docling#4596 (#1022): a leading YAML frontmatter block is metadata,
+        // not content — dropped before either walk parses the text.
+        let text = strip_frontmatter(&text);
+        let normalized = normalize_table_edge_pipes(text);
+        let math = normalize_tex_math(normalized.as_ref());
+        let text = math.as_ref();
         let mut opts = Options::empty();
         opts.insert(Options::ENABLE_TABLES);
         opts.insert(Options::ENABLE_STRIKETHROUGH);
         opts.insert(Options::ENABLE_MATH);
 
-        // Merge only *contiguous* text events. pulldown splits both `[11]`
-        // (failed link) and `2\.` (escape) into multiple text events, but the
-        // escape leaves an offset gap (the backslash). marko keeps `[11]` as one
-        // run yet treats the escaped `.` as a separate run — so merging the
-        // contiguous pieces and leaving gapped ones split reproduces both.
-        // Inside a table the gap rule does not apply: a cell's text is its
-        // plain text as a whole (`_cell_plain_text`), so a backslash-escaped
-        // `\|` — or any other escape — is cell content with nothing around it
-        // (docling#4313: `a\|b` is the cell `a|b`).
+        // Merge neighbouring text events into one run. pulldown splits both
+        // `[11]` (a failed link) and `2\.` (an escape) into several text
+        // events; the escape leaves an offset gap — the backslash. docling
+        // merges marko's neighbouring `RawText` and escaped `Literal` nodes
+        // into one run too (docling#4991, #1022: `snake\_case here` is one
+        // text, not `snake` / `_` / `case here`), as it always did for a
+        // table cell's plain text (docling#4313: `a\|b` is the cell `a|b`).
         let raw: Vec<(Event, std::ops::Range<usize>)> =
             Parser::new_ext(text, opts).into_offset_iter().collect();
         let raw = marko_strikethrough(raw, text);
         let raw = link_bare_urls(fold_math_into_text(raw, text), text);
         let mut events: Vec<Event> = Vec::with_capacity(raw.len());
         let mut k = 0;
-        let mut in_table = false;
         while k < raw.len() {
-            match &raw[k].0 {
-                Event::Start(Tag::Table(_)) => in_table = true,
-                Event::End(TagEnd::Table) => in_table = false,
-                _ => {}
-            }
             if matches!(raw[k].0, Event::Text(_)) {
                 let mut merged = String::new();
                 let mut end = raw[k].1.start;
                 while let Some((Event::Text(t), range)) = raw.get(k) {
-                    let escape_gap = in_table
-                        && range.start == end + 1
-                        && text.as_bytes().get(end) == Some(&b'\\');
+                    let escape_gap = escaped_at(text, range.start) && range.start == end + 1;
                     if range.start != end && !escape_gap {
                         break;
                     }
@@ -651,18 +1374,17 @@ impl DeclarativeBackend for MarkdownBackend {
         // One resolver (and one per-document budget) for both walks; the
         // `None` tier keeps the no-op resolver, so the default path is the
         // pre-#646 one.
-        let fs_resolver;
-        let images: &dyn ImageResolver = if self.images.sources == ImageSources::None {
-            &NoFetch
-        } else {
-            fs_resolver = FsImageResolver::new(
-                source.base_dir().map(|p| p.to_path_buf()),
-                source.base_url.clone(),
-                self.images.clone(),
-            );
-            &fs_resolver
+        // A source with in-memory assets (#1276) gets the resolver under
+        // the `None` tier too, for those assets alone.
+        let fs_resolver = FsImageResolver::for_source(source, self.images.clone());
+        let images: &dyn ImageResolver = match &fs_resolver {
+            Some(resolver) => resolver,
+            None => &NoFetch,
         };
         let mut doc = DoclingDocument::new(&source.name);
+        // Markdown is written in Pandoc's syntax: its `[@key]` citations are
+        // `Cite`s in the Pandoc export (#1275).
+        doc.pandoc_citations = true;
         let mut i = 0;
         self.parse_blocks(&events, &mut i, &mut doc.nodes, 0, Stop::Eof, 0, images);
         // The JSON serializes docling's item tree — marko's CommonMark view of
@@ -820,19 +1542,28 @@ impl MarkdownBackend {
                         out.extend(nodes);
                         continue;
                     }
-                    let runs = self.collect_inline(events, i, false);
+                    // An image among other inline content (#1346) is a
+                    // picture too: its alt text stays in the sentence where
+                    // the image stood and the picture follows the paragraph —
+                    // the HTML flat walk's rule for a `<p>`'s `<img>` (#1177).
+                    // The item tree nests it in the paragraph's inline group,
+                    // as docling 2.157's Markdown backend does; the flat
+                    // nodes have no inline picture, and cutting the sentence
+                    // around it would break the formatting markers it sits in.
+                    let (runs, pictures) = collect_images(|| self.collect_inline(events, i, false));
                     consume_end(events, i);
-                    let text = self.join_runs(&runs, false);
+                    let text = self.block_text(&runs);
                     if !text.is_empty() {
                         out.push(Node::Paragraph { text });
                     }
+                    out.extend(pictures.iter().map(|p| inline_picture(p, images)));
                 }
                 Event::Start(Tag::Heading { level, .. }) => {
                     let lvl = heading_level(*level);
                     *i += 1;
                     let runs = self.collect_inline(events, i, false);
                     consume_end(events, i);
-                    let text = self.join_runs(&runs, false);
+                    let text = self.block_text(&runs);
                     if !text.is_empty() {
                         out.push(Node::Heading { level: lvl, text });
                     }
@@ -888,7 +1619,7 @@ impl MarkdownBackend {
                 }
                 Event::Start(Tag::Table(_)) => {
                     *i += 1;
-                    self.parse_table(events, i, out);
+                    self.parse_table(events, i, out, images);
                 }
                 _ => {
                     *i += 1;
@@ -955,7 +1686,7 @@ impl MarkdownBackend {
             return None;
         }
         let mut j = start + 1;
-        let alt = self.join_runs(&self.collect_inline(events, &mut j, false), false);
+        let alt = self.block_text(&self.collect_inline(events, &mut j, false));
         let mut nodes = vec![Node::Picture {
             caption: Some(escape_text(title)).filter(|t| !t.is_empty()),
             caption_href: None,
@@ -1035,7 +1766,7 @@ impl MarkdownBackend {
                         ordered,
                         number,
                         first_in_list,
-                        self.join_runs(&runs, false),
+                        self.block_text(&runs),
                         level,
                     );
                 }
@@ -1047,7 +1778,7 @@ impl MarkdownBackend {
                         ordered,
                         number,
                         first_in_list,
-                        self.join_runs(&runs, false),
+                        self.block_text(&runs),
                         level,
                     );
                 }
@@ -1058,13 +1789,22 @@ impl MarkdownBackend {
         }
     }
 
-    fn parse_table(&self, events: &[Event], i: &mut usize, out: &mut Vec<Node>) {
+    fn parse_table(
+        &self,
+        events: &[Event],
+        i: &mut usize,
+        out: &mut Vec<Node>,
+        images: &dyn ImageResolver,
+    ) {
         let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut blocks: Vec<Vec<Vec<Node>>> = Vec::new();
         while *i < events.len() {
             match &events[*i] {
                 Event::Start(Tag::TableHead) | Event::Start(Tag::TableRow) => {
                     *i += 1;
-                    rows.push(self.parse_table_row(events, i));
+                    let (cells, cell_blocks) = self.parse_table_row(events, i, images);
+                    rows.push(cells);
+                    blocks.push(cell_blocks);
                 }
                 Event::End(TagEnd::Table) => {
                     *i += 1;
@@ -1076,28 +1816,72 @@ impl MarkdownBackend {
             }
         }
         if !rows.is_empty() {
+            // A cell with an image is rich (#1346): its picture is a block of
+            // the cell, as docling's `RichTableCell` holds it, so the exports
+            // that render a cell's blocks (Typst, LaTeX, DocLang) carry the
+            // image; the Markdown keeps the cell's `<!-- image -->` text.
+            let cell_blocks = blocks
+                .iter()
+                .flatten()
+                .any(|b| !b.is_empty())
+                .then_some(blocks);
             out.push(Node::Table(Table {
+                footnotes: Vec::new(),
+                footnotes_as_runs: false,
                 rows,
                 location: None,
                 structure: None,
-                cell_blocks: None,
+                cell_blocks,
                 cells: None,
                 caption: None,
                 caption_parent: Default::default(),
                 caption_location: None,
+                document_index: false,
             }));
         }
     }
 
-    fn parse_table_row(&self, events: &[Event], i: &mut usize) -> Vec<String> {
+    /// One row's cell texts, and each cell's blocks: a
+    /// [`docling_core::rich_cell_group`] of its text and pictures when it
+    /// holds an image, else none.
+    fn parse_table_row(
+        &self,
+        events: &[Event],
+        i: &mut usize,
+        images: &dyn ImageResolver,
+    ) -> (Vec<String>, Vec<Vec<Node>>) {
         let mut cells = Vec::new();
+        let mut blocks = Vec::new();
         while *i < events.len() {
             match &events[*i] {
                 Event::Start(Tag::TableCell) => {
                     *i += 1;
-                    let runs = self.collect_inline(events, i, true);
+                    let (runs, pictures) = collect_images(|| self.collect_inline(events, i, true));
                     consume_end(events, i);
-                    cells.push(self.join_runs(&runs, true));
+                    let text = self.join_runs(&runs, true);
+                    blocks.push(if pictures.is_empty() {
+                        Vec::new()
+                    } else {
+                        // The cell's text without its image placeholders,
+                        // then its pictures.
+                        let mut stripped = text.clone();
+                        for p in &pictures {
+                            stripped = stripped.replacen(&cell_image_text(&p.title), "\0", 1);
+                        }
+                        let rest = stripped
+                            .split('\0')
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let mut children = Vec::new();
+                        if !rest.is_empty() {
+                            children.push(Node::Paragraph { text: rest });
+                        }
+                        children.extend(pictures.iter().map(|p| inline_picture(p, images)));
+                        vec![docling_core::rich_cell_group(children)]
+                    });
+                    cells.push(text);
                 }
                 Event::End(TagEnd::TableHead) | Event::End(TagEnd::TableRow) => {
                     *i += 1;
@@ -1108,7 +1892,7 @@ impl MarkdownBackend {
                 }
             }
         }
-        cells
+        (cells, blocks)
     }
 
     // -----------------------------------------------------------------------
@@ -1147,11 +1931,23 @@ impl MarkdownBackend {
                         // Strict concatenates, so the separator is explicit.
                         runs.push(if hard { "\n" } else { " " }.to_string());
                     } else {
-                        pending = Some(if hard { Break::Hard } else { Break::Soft });
+                        pending = Some(add_break(pending, hard));
                     }
                     *i += 1;
                 }
-                // Raw inline HTML tags are dropped.
+                // An inline `<br>` is a hard break (docling#5275): counted,
+                // so `First<br><br>second` keeps a blank line between.
+                Event::InlineHtml(t) if is_html_break(t) => {
+                    if table {
+                        // A cell is one line (see the breaks above).
+                    } else if self.strict {
+                        runs.push("\n".to_string());
+                    } else {
+                        pending = Some(add_break(pending, true));
+                    }
+                    *i += 1;
+                }
+                // Other raw inline HTML tags are dropped.
                 Event::InlineHtml(_) | Event::Html(_) => {
                     *i += 1;
                 }
@@ -1163,7 +1959,10 @@ impl MarkdownBackend {
                     } else {
                         unescape_entities(t)
                     };
-                    runs.push(docling_core::code_span(&content));
+                    // docling's backend strips a code span's text
+                    // (`str(element.children).strip()`), as the item tree
+                    // does — `` `  x  ` `` is the code `x`.
+                    runs.push(docling_core::code_span(content.trim()));
                     *i += 1;
                 }
                 Event::Start(Tag::Emphasis) => {
@@ -1187,9 +1986,18 @@ impl MarkdownBackend {
                     *i += 1;
                     let inner = self.join_runs(&self.collect_inline(events, i, table), table);
                     consume_end(events, i);
-                    // A table cell keeps its links too (docling 2.140 prints
-                    // `[label](url)` in a cell).
-                    runs.push(docling_core::hyperlink::markdown_link(&inner, &url));
+                    // A malformed or empty target is no link, its text kept
+                    // (docling#5462: `[API](https://h:{port}/v1)`, `[B]()`).
+                    if super::odf::malformed_link(&url) {
+                        runs.push(inner);
+                    } else {
+                        // A table cell keeps its links too (docling 2.140
+                        // prints `[label](url)` in a cell); edge whitespace
+                        // is hoisted.
+                        runs.push(docling_core::inline::hoist(&inner, |core| {
+                            docling_core::hyperlink::markdown_link(core, &url)
+                        }));
+                    }
                 }
                 Event::Start(Tag::Image {
                     dest_url, title, ..
@@ -1198,16 +2006,18 @@ impl MarkdownBackend {
                     *i += 1;
                     let alt = self.join_runs(&self.collect_inline(events, i, table), table);
                     consume_end(events, i);
-                    runs.push(if table {
-                        // A picture in a table cell (#760, docling#4777):
-                        // docling's rich cell prints it with its title
-                        // caption ahead of the placeholder; the alt text is
-                        // not part of it.
-                        if title.is_empty() {
-                            "<!-- image -->".to_string()
-                        } else {
-                            format!("{title}  <!-- image -->")
+                    // Under a paragraph's or cell's collector the image is a
+                    // picture the caller emits (#1346); a paragraph keeps the
+                    // alt text in its place.
+                    let collected = record_image(&url, title);
+                    if collected && !table {
+                        if !alt.is_empty() {
+                            runs.push(alt);
                         }
+                        continue;
+                    }
+                    runs.push(if table {
+                        cell_image_text(title)
                     } else {
                         format!("![{alt}]({url})")
                     });
@@ -1233,8 +2043,8 @@ impl MarkdownBackend {
         let new = runs.pop().expect("two runs");
         let prev = runs.pop().expect("two runs");
         let sep = match brk {
-            Break::Hard => "\n",
-            Break::Soft => " ",
+            Break::Hard(n) => "\n".repeat(n),
+            Break::Soft => " ".to_string(),
         };
         let marker_of = |r: &str| -> Option<&'static str> {
             ["**", "~~", "*"]
@@ -1252,10 +2062,12 @@ impl MarkdownBackend {
                 runs.push(format!("{m}{inner_prev}{sep}{inner_new}{m}"));
             }
             _ => {
+                // The break still separates runs that cannot merge: a
+                // newline, or a space for a soft break (docling#3891).
                 runs.push(prev);
                 runs.push(match brk {
-                    Break::Hard => format!("\n{new}"),
-                    Break::Soft => new,
+                    Break::Hard(n) => format!("{}{new}", "\n".repeat(n)),
+                    Break::Soft => format!(" {new}"),
                 });
             }
         }
@@ -1265,8 +2077,10 @@ impl MarkdownBackend {
         *i += 1;
         let inner = self.join_runs(&self.collect_inline(events, i, table), table);
         consume_end(events, i);
-        // A table cell keeps its formatting too (docling#4488, 2.135).
-        format!("{marker}{inner}{marker}")
+        // A table cell keeps its formatting too (docling#4488, 2.135). The
+        // runs' edge whitespace goes outside the markers (docling-core's
+        // `hoist_decoration_whitespace`, #997): `**bold** tail`.
+        docling_core::inline::hoist(&inner, |core| format!("{marker}{core}{marker}"))
     }
 
     /// Push one text event as a run. Legacy (non-table) trims and escapes
@@ -1282,19 +2096,38 @@ impl MarkdownBackend {
             if !text.is_empty() {
                 runs.push(text.to_string());
             }
-        } else {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                runs.push(escape_html(&escape_underscores(trimmed)));
-            }
+        } else if !text.is_empty() {
+            // The raw fragment, its edge whitespace kept: that is the run
+            // boundary docling's runs carry since docling#3891 (`Foo
+            // *emph* bar` → `"Foo "`, `"emph"`, `" bar"`), and a
+            // whitespace-only fragment between runs is significant. Block
+            // edges are trimmed by [`Self::block_text`].
+            let (lead, core, trail) = docling_core::inline::split_edges(text);
+            runs.push(format!(
+                "{lead}{}{trail}",
+                escape_html(&escape_underscores(core))
+            ));
         }
     }
 
-    /// Join runs. Legacy (and all table cells) drops empty runs and separates
-    /// with single spaces; strict (non-table) concatenates verbatim, preserving
-    /// the source spacing carried in the text runs.
+    /// A block's runs joined, its outer edges trimmed (the runs keep the
+    /// interior boundaries).
+    fn block_text(&self, runs: &[String]) -> String {
+        let text = self.join_runs(runs, false);
+        if self.strict {
+            text
+        } else {
+            text.trim().to_string()
+        }
+    }
+
+    /// Join runs. Table cells drop empty runs and separate with single
+    /// spaces; elsewhere the runs are concatenated verbatim, preserving the
+    /// source spacing carried in the text runs.
     fn join_runs(&self, runs: &[String], table: bool) -> String {
-        if self.strict && !table {
+        // Outside a table both modes concatenate: legacy runs carry their
+        // boundary whitespace too since docling#3891 (#997).
+        if !table {
             runs.concat()
         } else {
             runs.iter()
@@ -1326,6 +2159,7 @@ fn emit_item(
             level,
             marker: None,
             location: None,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -1340,11 +2174,35 @@ fn consume_end(events: &[Event], i: &mut usize) {
     }
 }
 
-/// A line break waiting for the run that follows it (see `collect_inline`).
+/// A line break waiting for the run that follows it (see `collect_inline`):
+/// soft, or that many hard ones (docling#5275 counts consecutive `<br>`s).
 #[derive(Clone, Copy)]
 enum Break {
     Soft,
-    Hard,
+    Hard(usize),
+}
+
+/// One more break after `pending`: hard breaks add up, a hard one wins
+/// over a soft one (docling's `_pending_hard_line_breaks` /
+/// `_pending_soft_line_break` pair).
+fn add_break(pending: Option<Break>, hard: bool) -> Break {
+    match (pending, hard) {
+        (Some(Break::Hard(n)), true) => Break::Hard(n + 1),
+        (Some(Break::Hard(n)), false) => Break::Hard(n),
+        (_, true) => Break::Hard(1),
+        (_, false) => Break::Soft,
+    }
+}
+
+/// docling's `_is_inline_html_break` (docling#5275): an inline HTML
+/// opening `br` tag — `<br>`, `<br/>`, `<BR>`, `<br class="x">` — is a
+/// hard line break; `<bra>` or a closing `</br>` is not.
+pub(super) fn is_html_break(html: &str) -> bool {
+    let b = html.as_bytes();
+    b.len() >= 4
+        && b[0] == b'<'
+        && b[1..3].eq_ignore_ascii_case(b"br")
+        && (b[3].is_ascii_whitespace() || b[3] == b'/' || b[3] == b'>')
 }
 
 /// A link's target: an e-mail autolink (`<me@x.y>`, a bare address) is a
@@ -1513,6 +2371,288 @@ mod tests {
         doc
     }
 
+    /// The JSON's text items as `(label, text)` and its group labels.
+    fn json_texts(md: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let json = convert(md).export_to_json_value();
+        let texts = json["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let s = |k: &str| t[k].as_str().unwrap_or_default().to_string();
+                (s("label"), s("text"))
+            })
+            .collect();
+        let groups = json["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["label"].as_str().unwrap().to_string())
+            .collect();
+        (texts, groups)
+    }
+
+    /// #1022, docling#4991 (`test_backslash_escape_stays_in_its_text_run`):
+    /// a backslash escape is part of the text run around it, not an item of
+    /// its own, and an escape protects the entity around it.
+    #[test]
+    fn a_backslash_escape_stays_in_its_text_run() {
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            (r"snake\_case here", &[("text", "snake_case here")]),
+            (
+                r"Price is \$5 and 50\% off",
+                &[("text", "Price is $5 and 50% off")],
+            ),
+            (r"\*not emphasis\*", &[("text", "*not emphasis*")]),
+            (r"1\. not a list", &[("text", "1. not a list")]),
+            (r"- item with \* star", &[("list_item", "item with * star")]),
+            (r"# Head \# x", &[("title", "Head # x")]),
+            (r"> quote \* star", &[("text", "quote * star")]),
+            (
+                r"Use `x` and snake\_case",
+                &[("text", "Use "), ("code", "x"), ("text", " and snake_case")],
+            ),
+            (
+                r"**bold \* star** plain",
+                &[("text", "bold * star"), ("text", " plain")],
+            ),
+            (r"a \&amp; b", &[("text", "a &amp; b")]),
+            (r"&\#35;x", &[("text", "&#35;x")]),
+            (r"&amp\; e", &[("text", "&amp; e")]),
+            (r"&\#169; vs &#169;", &[("text", "&#169; vs ©")]),
+            (r"R&D &amp; \_x &#169;", &[("text", "R&D & _x ©")]),
+        ];
+        for (md, expected) in cases {
+            let (texts, groups) = json_texts(md);
+            let want: Vec<(String, String)> = expected
+                .iter()
+                .map(|(l, t)| (l.to_string(), t.to_string()))
+                .collect();
+            assert_eq!(texts, want, "{md}");
+            // One run of text is one item: no inline group wraps it.
+            if expected.len() == 1 {
+                assert!(!groups.iter().any(|g| g == "inline"), "{md}: {groups:?}");
+            }
+        }
+    }
+
+    /// docling#5275 (#1300): an inline `<br>` (any case, self-closing, with
+    /// attributes) is a hard break in a paragraph, a heading and a list
+    /// item; consecutive ones count; an escaped or code `<br>` stays
+    /// literal; a trailing one leaves the paragraph as it was. Both walks.
+    #[test]
+    fn inline_br_is_a_hard_break() {
+        let texts = |md: &str| -> Vec<String> {
+            let json = convert(md).export_to_json_value();
+            json["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(texts("First<br>Second"), ["First\nSecond"]);
+        assert_eq!(texts("First<BR/>Second"), ["First\nSecond"]);
+        assert_eq!(texts("First<br class=\"x\">Second"), ["First\nSecond"]);
+        assert_eq!(texts("- First<br><br>second"), ["First\n\nsecond"]);
+        assert_eq!(texts("## Title<br>line"), ["Title\nline"]);
+        assert_eq!(texts("Intro\n<br>\n\nAfter"), ["Intro", "After"]);
+        assert_eq!(texts("Ends here<br>\n\nNext"), ["Ends here", "Next"]);
+        // Not a `br` tag: no break (the runs stay apart as before).
+        assert_eq!(texts("A<bra>B"), ["A", "B"]);
+        let md =
+            convert("First<br>Second\n\n- a<br><br>b\n\nx \\<br> y `<br>`").export_to_markdown();
+        assert!(md.starts_with("First  \nSecond\n\n"), "{md}");
+        assert!(md.contains("&lt;br&gt;"), "{md}");
+        assert!(!md.contains("FirstSecond"), "{md}");
+    }
+
+    /// docling#5462 (#1300): a link target that is empty, or that has a
+    /// scheme AnyUrl rejects (a bad port, an invalid IPv4 host), gives no
+    /// link — the text stays; a path, a drive path and a valid URL do.
+    #[test]
+    fn malformed_link_targets_are_dropped() {
+        let md = convert(
+            "[API](https://api.example.com:{port}/v1) [C](http://1.2.3.256/x) [B]() \
+             [ok](http://1.2.3.4/x) [p](sub/page.html) [d](C:/docs/page.html)",
+        )
+        .export_to_markdown();
+        assert_eq!(
+            md.trim(),
+            "API C B [ok](http://1.2.3.4/x) [p](sub/page.html) [d](C:/docs/page.html)"
+        );
+        let json = convert("[API](https://api.example.com:{port}/v1)").export_to_json_value();
+        assert!(json["texts"][0]
+            .get("hyperlink")
+            .is_none_or(|h| h.is_null()));
+        assert_eq!(json["texts"][0]["text"], "API");
+    }
+
+    /// docling#4991: an escape inside link text stays in the one text item
+    /// that carries the link; inside a rich table cell the runs are `z` and
+    /// `* w`, not `z`, `*` and `w`.
+    #[test]
+    fn a_backslash_escape_in_a_link_or_rich_cell_stays_in_its_run() {
+        let json = convert(r"[a\_b](http://x.y)").export_to_json_value();
+        let texts = json["texts"].as_array().unwrap();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0]["text"], "a_b");
+        assert!(texts[0]["hyperlink"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://x.y"));
+
+        let (texts, _) = json_texts("| h |\n|---|\n| **z**\\* w |");
+        let texts: Vec<&str> = texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, ["z", "* w"]);
+    }
+
+    /// #1022, docling#4596 (`test_convert_strips_leading_frontmatter`): a
+    /// leading `---` block that is a YAML mapping is dropped; a `---`
+    /// followed by a blank line stays a thematic break, and a block that is
+    /// not a mapping stays content.
+    #[test]
+    fn a_leading_yaml_frontmatter_is_dropped() {
+        let cases = [
+            ("---\ntitle: T\n---\n\n# H\n\nbody\n", "# H\n\nbody"),
+            (
+                "---\r\ntitle: T\r\n---\r\n\r\n# H\r\n\r\nbody\r\n",
+                "# H\n\nbody",
+            ),
+            (
+                "---\ntitle: T\n\ntags: [a, b]\n---\n\n# H\n\nbody\n",
+                "# H\n\nbody",
+            ),
+            ("---\ntitle: T\n...\n\n# H\n\nbody\n", "# H\n\nbody"),
+            ("---\n\n# H\n\nbody\n", "# H\n\nbody"),
+            (
+                "---\n\nNote: this is important.\n\n---\n\nbody\n",
+                "Note: this is important.\n\nbody",
+            ),
+            (
+                "---\nJust a sentence\n---\n\nbody\n",
+                "## Just a sentence\n\nbody",
+            ),
+            ("---\n---\n\n# H\n\nbody\n", "# H\n\nbody"),
+            ("---\ntitle: T\n---", ""),
+            ("---   \ntitle: T\n---  \n\n# H\n\nbody\n", "# H\n\nbody"),
+        ];
+        for (md, expected) in cases {
+            let out = convert(md).export_to_markdown();
+            assert_eq!(out.trim_end(), expected, "{md:?}");
+        }
+        // Frontmatter directly followed by content keeps the content
+        // (`test_convert_frontmatter_followed_by_content_keeps_the_content`).
+        let out = convert("---\ntitle: T\n---\nIntro\nSection\n---\n\nbody\n").export_to_markdown();
+        assert!(!out.contains("title: T"), "{out}");
+        for word in ["Intro", "Section", "body"] {
+            assert!(out.contains(word), "{out}");
+        }
+    }
+
+    /// #1275: the frontmatter as document metadata — the issue's block,
+    /// Pandoc's `name:` author mappings, flow and comma keyword lists,
+    /// quoted and folded scalars, other keys as properties; no metadata
+    /// from a block that is not frontmatter.
+    #[test]
+    fn frontmatter_is_document_metadata() {
+        let m = frontmatter_metadata(
+            "---\ntitle: Synthetic citation example\nauthor:\n  - Ada Example\n  - Lin Example\ndate: 2026-01-15\nlang: en-US\n---\n\nBody\n",
+        );
+        assert_eq!(m.title.as_deref(), Some("Synthetic citation example"));
+        assert_eq!(m.authors, ["Ada Example", "Lin Example"]);
+        assert_eq!(m.date.as_deref(), Some("2026-01-15"));
+        assert_eq!(m.language.as_deref(), Some("en-US"));
+
+        let m = frontmatter_metadata(concat!(
+            "---\n",
+            "title: \"Quoted: \\\"title\\\"\" # a comment\n",
+            "author:\n",
+            "- name: Ada Example\n",
+            "  affiliation: Example Lab\n",
+            "- name: 'Lin O''Example'\n",
+            "keywords: [alpha, \"beta, gamma\"]\n",
+            "abstract: >\n",
+            "  Folded\n",
+            "  text.\n",
+            "documentclass: article\n",
+            "---\n",
+        ));
+        assert_eq!(m.title.as_deref(), Some("Quoted: \"title\""));
+        assert_eq!(m.authors, ["Ada Example", "Lin O'Example"]);
+        assert_eq!(m.keywords, ["alpha", "beta, gamma"]);
+        assert_eq!(m.description.as_deref(), Some("Folded text."));
+        assert_eq!(
+            m.properties.get("documentclass").map(String::as_str),
+            Some("article")
+        );
+
+        let m = frontmatter_metadata("---\nauthor: Solo Author\ntags: a, b\n---\n");
+        assert_eq!(m.authors, ["Solo Author"]);
+        assert_eq!(m.keywords, ["a", "b"]);
+
+        assert!(frontmatter_metadata("# Title\n\n---\ntitle: x\n---\n").is_empty());
+        assert!(frontmatter_metadata("---\nJust prose\n---\n").is_empty());
+    }
+
+    /// The mapping test behind [`strip_frontmatter`]: what `yaml.safe_load`
+    /// gives a dict for, and what it does not.
+    #[test]
+    fn frontmatter_must_be_a_yaml_mapping() {
+        for yes in [
+            "title: T\n",
+            "title: \"a: b\"\ntags:\n  - x\n  - y\n",
+            "tags:\n- x\n- y\nauthor: me # comment\n",
+            "{a: 1, b: [2, 3]}\n",
+            "# a comment\nkey: |\n  block\n  text\n",
+        ] {
+            assert!(is_yaml_mapping(yes), "{yes:?}");
+        }
+        for no in [
+            "",
+            "Just a sentence\n",
+            "- a\n- b\n",
+            "title: [unclosed\n",
+            "title: T\nnot an entry\n",
+            "\ttitle: T\n",
+        ] {
+            assert!(!is_yaml_mapping(no), "{no:?}");
+        }
+        // Not at the very start: content, not frontmatter.
+        assert_eq!(
+            strip_frontmatter("x\n---\na: 1\n---\n"),
+            "x\n---\na: 1\n---\n"
+        );
+        assert_eq!(strip_frontmatter("---\na: 1\n---\nrest"), "rest");
+    }
+
+    /// #1040: a raw HTML block sends the document through the HTML backend
+    /// (upstream's detour); each following paragraph's inline group stays
+    /// its own — upstream's `<span class='inline-group'>`s parsed back as
+    /// one paragraph, merging `**2.1** First.` and `**2.2** Second.`.
+    #[test]
+    fn paragraphs_after_a_raw_html_block_keep_their_own_inline_groups() {
+        for prefix in [
+            "<!-- note -->\n\n",
+            "<!--\nmulti\n-->\n\n",
+            "<div>hi</div>\n\n",
+            "",
+        ] {
+            let md = format!("{prefix}## 2. PURPOSE\n\n**2.1** First.\n\n**2.2** Second.\n");
+            let json = convert(&md).export_to_json_value();
+            let sizes: Vec<usize> = json["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|g| g["label"] == "inline")
+                .map(|g| g["children"].as_array().unwrap().len())
+                .collect();
+            assert_eq!(sizes, [2, 2], "{prefix:?}");
+            let out = convert(&md).export_to_markdown();
+            assert!(out.contains("First.\n\n**2.2**"), "{prefix:?}: {out}");
+        }
+    }
+
     /// Block nesting is capped at markdown-it's `maxNesting` (100): 50 000
     /// `>` or a 5 000-level list used to recurse the parser off the stack.
     /// The document still converts, with the content past the cap dropped.
@@ -1535,11 +2675,13 @@ mod tests {
     }
 
     #[test]
-    fn inline_runs_get_spaced_in_legacy() {
+    fn inline_runs_keep_their_own_spacing_in_legacy() {
+        // docling#3891 (#997): the runs carry their whitespace, no invented
+        // space before the period.
         let doc = convert("Foo *emphasis* **strong** ***both***.\n");
         assert_eq!(
             doc.export_to_markdown(),
-            "Foo *emphasis* **strong** ***both*** .\n"
+            "Foo *emphasis* **strong** ***both***.\n"
         );
     }
 
@@ -1582,6 +2724,112 @@ mod tests {
         );
         let md = doc.export_to_markdown();
         assert!(md.contains("$$H(y) = -\\sum_i y_i \\log y_i$$"), "{md}");
+    }
+
+    /// #1274: TeX's `\(…\)` / `\[…\]` read as the dollar spellings; code,
+    /// escaped backslashes, unclosed openers and Markdown's escaped
+    /// brackets stay literal.
+    #[test]
+    fn tex_math_delimiters_read_as_dollar_math() {
+        let src = "Inline: \\(a^2 + b^2 = c^2\\).\n\n\
+                   \\[\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n\\]\n\n\
+                   `\\(not math\\)` and `\\[not math\\]`\n\n\
+                   ```latex\n\\[\nliteral code, not a formula\n\\]\n```\n\n\
+                   ~~~\n\\(tilde\\)\n~~~\n\n\
+                   Escaped \\\\(x\\\\) and open \\(y only, \\[1\\] cite.\n\n\
+                   \\[ E = mc^2 \\]\n";
+        let doc = convert(src);
+        let nodes: Vec<String> = doc
+            .nodes
+            .iter()
+            .map(|n| match n {
+                Node::Paragraph { text } => format!("P:{text}"),
+                Node::Formula { latex, .. } => format!("F:{latex}"),
+                Node::Code { text, .. } => format!("C:{text}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                "P:Inline: $a^2 + b^2 = c^2$.",
+                "F:\\int_0^1 x^2\\,dx = \\frac{1}{3}",
+                "P:`\\(not math\\)` and `\\[not math\\]`",
+                "C:\\[\nliteral code, not a formula\n\\]",
+                "C:\\(tilde\\)",
+                "P:Escaped \\(x\\) and open (y only, [1] cite.",
+                "F:E = mc^2",
+            ]
+        );
+        // Dollar math is untouched, and input without TeX delimiters
+        // borrows.
+        assert!(matches!(
+            normalize_tex_math("$x$ and $$y$$"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            normalize_tex_math("    \\(indented code\\)\n"),
+            "    \\(indented code\\)\n"
+        );
+
+        // End to end with #1273: TeX-delimited math reaches the Typst
+        // export as math, a fenced `latex` block stays literal code.
+        let typ = convert(
+            "\\[\n\\begin{cases}\nx^2 & x \\ge 0 \\\\\n-x & x < 0\n\\end{cases}\n\\]\n\n\
+             Inline \\(\\left(\\frac{a}{b}\\right)\\).\n\n```latex\n\\[x\\]\n```\n",
+        )
+        .export_to_typst();
+        assert!(
+            typ.contains("$ cases(x^(2) & x ≥ 0, - x & x < 0) $"),
+            "{typ}"
+        );
+        assert!(typ.contains("Inline $lr(\\( frac(a, b) \\))$."), "{typ}");
+        assert!(typ.contains("```latex\n\\[x\\]\n```"), "{typ}");
+    }
+
+    /// #1344: a display formula opened on the line right after a prose
+    /// line ends the paragraph — `\[…\]` or `$$…$$`, several lines or one —
+    /// and prose after its closer is a paragraph of its own. Mid-line
+    /// display math, inline math and fenced code stay as they were.
+    #[test]
+    fn display_math_right_after_a_paragraph_line_is_a_formula() {
+        let src = "**a.**\n\\[\n24 \\times 30 = 720\n\\]\n\n\
+                   Text before\n$$\nx = 1\n$$\n\n\
+                   One line:\n\\[ y = 2 \\]\n\n\
+                   text\n\\[x=1\\]\nwhich continues.\n\n\
+                   Separated by a blank line (already works):\n\n\\[\nz = 3\n\\]\n\n\
+                   mid a $$m$$ b and $i$ inline\n\n\
+                   ```\ntext\n$$\nc = 1\n$$\n```\n";
+        let expected = [
+            "P:**a.**",
+            "F:24 \\times 30 = 720",
+            "P:Text before",
+            "F:x = 1",
+            "P:One line:",
+            "F:y = 2",
+            "P:text",
+            "F:x=1",
+            "P:which continues.",
+            "P:Separated by a blank line (already works):",
+            "F:z = 3",
+            "P:mid a $$m$$ b and $i$ inline",
+            "C:text\n$$\nc = 1\n$$",
+        ];
+        let doc = convert(src);
+        let nodes: Vec<String> = doc
+            .nodes
+            .iter()
+            .map(|n| match n {
+                Node::Paragraph { text } => format!("P:{text}"),
+                Node::Formula { latex, .. } => format!("F:{latex}"),
+                Node::Code { text, .. } => format!("C:{text}"),
+                Node::ListItem { text, .. } => format!("L:{text}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(nodes, expected, "{nodes:#?}");
+        let md = doc.export_to_markdown();
+        assert!(!md.contains("\\$\\$"), "{md}");
     }
 
     #[test]

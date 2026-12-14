@@ -315,7 +315,9 @@ A DOCX or PPTX full of screenshots, an HTML page whose figures are images
 of text, the sampled frames of a video — docling leaves the words inside
 those pictures unread, since only its PDF/image pipeline runs OCR. Opt in
 and the same OCR models read every embedded picture of a non-PDF document
-(#645; PDF/image/METS pages are OCR'd by the pipeline already and are left
+(#645) and every picture of a PDF page that has a text layer (#1219 — a
+lab report's accreditation seal, a photo's rating label; scanned PDF pages,
+image and METS inputs are OCR'd by the pipeline already and are left
 alone), and the text lands on the picture as docling's description
 annotation — exactly where upstream's picture-description (VLM captioning)
 models put theirs: Markdown prints it between the caption and the image
@@ -416,7 +418,8 @@ warns once and the remaining pictures keep no description — the conversion
 never fails over it. With `--picture-ocr` on as well, the local models read
 only what the endpoint left undescribed. docling-serve maps docling's
 `picture_description_api` request option onto this (a request-supplied
-endpoint needs `--allow-url-fetch`, like `vlm_endpoint`).
+endpoint needs `--allow-url-fetch`, like `vlm_endpoint`); of its `params`,
+which docling merges into the request body, only `model` is read.
 
 ## PII redaction (`--redact-pii`)
 
@@ -520,7 +523,7 @@ corpus) and dynamic INT8 of the TableFormer decoder. On CPUs with AVX-512
 VNNI they make layout inference — the dominant PDF cost — **~2.4× faster**
 (~1.4–1.8× end-to-end) at conformance validated as unchanged against the
 corpus groundtruth; the TableFormer output is byte-identical. See
-[`docs/PDF_CONFORMANCE.md`](PDF_CONFORMANCE.md) for the measurements.
+[`docs/PERFORMANCE.md`](PERFORMANCE.md) for the measurements.
 
 **The pipeline uses them automatically** whenever they sit next to the fp32
 files at the default paths (`download_dependencies.sh` fetches them by
@@ -769,7 +772,7 @@ faster on CPU unless you amortize EP init with the warm
 `Pipeline`/`docling-serve`.
 Output is byte-identical to the CPU run on 21 of 22 corpus fixtures (fp32
 GPU kernels aren't bit-exact, one heavy fixture drifts by 2 lines). Details
-+ per-file table: [`PDF_CONFORMANCE.md`](PDF_CONFORMANCE.md#measured-on-real-hardware-issue-108);
++ per-file table: [`PERFORMANCE.md`](PERFORMANCE.md#measured-on-real-hardware-issue-108);
 reproduce with `scripts/test/gpu_benchmark.sh`.
 
 > **Link fails with an undefined `…basic_string…_M_replace_cold` (Ubuntu ≤

@@ -7,13 +7,14 @@
 //! files fine.
 //!
 //! Data: the Adobe Core 14 AFM metrics (redistributable per Adobe's AFM
-//! license), as tabulated by pdfminer.six's `fontmetrics.py`, re-keyed by the
+//! license — the notice that licence asks for is section 2 of
+//! `data/adobe-glyph-list/LICENSE.txt`, which every published binary
+//! carries), as tabulated by pdfminer.six's `fontmetrics.py`, re-keyed by the
 //! Unicode character each glyph decodes to. Oblique/Italic Helvetica share the
 //! upright widths and the Courier family is fixed-pitch 600, so six tables
-//! cover the twelve text faces; ZapfDingbats is excluded (it needs its own
-//! built-in *encoding*, not just widths, and is practically always embedded).
-//! Symbol's widths were added for a non-embedded Symbol whose `/Differences`
-//! name the glyphs (see `SYMBOL`).
+//! cover the twelve text faces; Symbol and ZapfDingbats are excluded (they
+//! need their own built-in *encodings*, not just widths, and are practically
+//! always embedded).
 
 /// The width every glyph of the fixed-pitch Courier family advances.
 const COURIER_WIDTH: f64 = 600.0;
@@ -252,35 +253,8 @@ static TIMES_BOLD_ITALIC: &[(u32, u16)] = &[
     (9674,494),(63171,250),(64257,556),(64258,556),
 ];
 
-/// Symbol's AFM metrics (docling-parse's `fonts/standard/Symbol.afm`), keyed
-/// by the Unicode value of each glyph name in the Adobe glyph list. Widths
-/// only: a Symbol font that carries no `/Encoding` still decodes through
-/// WinAnsi, as before.
-#[rustfmt::skip]
-static SYMBOL: &[(u32, u16)] = &[
-    (32,250),(33,333),(35,500),(37,833),(38,778),(40,333),(41,333),(43,549),(44,250),(46,250),
-    (47,278),(48,500),(49,500),(50,500),(51,500),(52,500),(53,500),(54,500),(55,500),(56,500),
-    (57,500),(58,278),(59,278),(60,549),(61,549),(62,549),(63,444),(91,333),(93,333),(95,500),
-    (123,480),(124,200),(125,480),(172,713),(176,400),(177,549),(181,576),(215,549),(247,549),(402,500),
-    (913,722),(914,667),(915,603),(917,611),(918,611),(919,722),(920,741),(921,333),(922,722),(923,686),
-    (924,889),(925,722),(926,645),(927,722),(928,768),(929,556),(931,592),(932,611),(933,690),(934,763),
-    (935,722),(936,795),(945,631),(946,549),(947,411),(948,494),(949,439),(950,494),(951,603),(952,521),
-    (953,329),(954,549),(955,549),(957,521),(958,493),(959,549),(960,549),(961,549),(962,439),(963,603),
-    (964,439),(965,576),(966,521),(967,549),(968,686),(969,686),(977,631),(978,620),(981,603),(982,713),
-    (8226,460),(8230,1000),(8242,247),(8243,411),(8260,167),(8364,750),(8465,686),(8472,987),(8476,795),(8486,768),
-    (8501,823),(8592,987),(8593,603),(8594,987),(8595,603),(8596,1042),(8629,658),(8656,987),(8657,603),(8658,987),
-    (8659,603),(8660,1042),(8704,713),(8706,494),(8707,549),(8709,823),(8710,612),(8711,713),(8712,713),(8713,713),
-    (8715,439),(8719,823),(8721,713),(8722,549),(8727,500),(8730,549),(8733,713),(8734,713),(8736,768),(8743,603),
-    (8744,603),(8745,768),(8746,768),(8747,274),(8756,863),(8764,549),(8773,549),(8776,549),(8800,549),(8801,549),
-    (8804,549),(8805,549),(8834,713),(8835,713),(8836,713),(8838,713),(8839,713),(8853,768),(8855,768),(8869,658),
-    (8901,250),(8992,686),(8993,686),(9001,329),(9002,329),(9674,494),(9824,753),(9827,753),(9829,753),(9830,753),
-    (63193,790),(63194,790),(63195,890),(63717,500),(63718,603),(63719,1000),(63720,790),(63721,790),(63722,786),(63723,384),
-    (63724,384),(63725,384),(63726,384),(63727,384),(63728,384),(63729,494),(63730,494),(63731,494),(63732,494),(63733,686),
-    (63734,384),(63735,384),(63736,384),(63737,384),(63738,384),(63739,384),(63740,494),(63741,494),(63742,494),(63743,790),
-];
-
 /// Width table for a normalized standard-14 family, or `None` when the face
-/// is not one of the twelve text faces or Symbol (ZapfDingbats included).
+/// is not one of the twelve text faces (Symbol/ZapfDingbats included).
 /// `base` is the `/BaseFont` name with any `ABCDEF+` subset prefix stripped.
 pub(crate) fn widths_for(base: &[u8]) -> Option<Std14Widths> {
     // Aliases per the PDF spec's standard-14 substitution table: Arial ->
@@ -294,9 +268,16 @@ pub(crate) fn widths_for(base: &[u8]) -> Option<Std14Widths> {
     };
     let bold = style.contains("bold");
     let italic = style.contains("italic") || style.contains("oblique");
-    match family.as_str() {
+    // The Monotype PostScript names the Microsoft faces go by: `ArialMT`,
+    // `TimesNewRomanPSMT`, `TimesNewRomanPS-BoldMT`, `CourierNewPSMT`
+    // (#1153). docling-parse carries AFMs under these names; they are the
+    // same metrics as the standard-14 faces they substitute.
+    let family = ["psmt", "mt", "ps"]
+        .iter()
+        .find_map(|sfx| family.strip_suffix(sfx))
+        .unwrap_or(&family);
+    match family {
         "courier" | "couriernew" => Some(Std14Widths::Fixed(COURIER_WIDTH)),
-        "symbol" => Some(Std14Widths::Table(SYMBOL)),
         "helvetica" | "arial" => Some(Std14Widths::Table(if bold {
             HELVETICA_BOLD
         } else {

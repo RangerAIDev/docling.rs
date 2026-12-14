@@ -116,11 +116,36 @@ struct PyNativeResult {
     /// kept outside the document JSON just as Python docling does.
     #[pyo3(get)]
     confidence_json: Option<String>,
+    /// The OCR'd text-line cells with their recognition confidence (#915,
+    /// #1246) as `{"<page_no>": [{"text", "l", "t", "r", "b",
+    /// "confidence"}]}` — page points, top-left origin — when the
+    /// conversion ran the PDF/image pipeline; `None` otherwise.
+    #[pyo3(get)]
+    ocr_cells_json: Option<String>,
     /// What the PDF reader repaired to read the input (#934), as a JSON
     /// list of `{"kind": …}` objects, when `pdf_report_repairs` was on and
     /// the input is a PDF; `None` otherwise.
     #[pyo3(get)]
     pdf_repairs_json: Option<String>,
+    /// Whether the conversion had the OCR it asked for (#1210):
+    /// `"available"`, `"unavailable"` (the OCR model could not be loaded and
+    /// the conversion went on without it), `None` when nothing asked for OCR.
+    #[pyo3(get)]
+    ocr_status: Option<String>,
+    /// The load error behind an `"unavailable"` [`Self::ocr_status`].
+    #[pyo3(get)]
+    ocr_unavailable_reason: Option<String>,
+}
+
+/// [`PyNativeResult::ocr_status`] and its reason (#1210).
+fn ocr_status_fields(status: Option<docling::OcrStatus>) -> (Option<String>, Option<String>) {
+    match status {
+        None => (None, None),
+        Some(docling::OcrStatus::Unavailable { reason }) => {
+            (Some("unavailable".to_string()), Some(reason))
+        }
+        Some(s) => (Some(s.as_str().to_string()), None),
+    }
 }
 
 /// The `metadata` object of `doc`'s JSON (#679), when its output mode
@@ -132,6 +157,12 @@ fn metadata_json(doc: &docling::DoclingDocument) -> Option<String> {
 
 fn confidence_json(doc: &docling::DoclingDocument) -> Option<String> {
     doc.confidence.as_ref().map(|r| r.to_json().to_string())
+}
+
+fn ocr_cells_json(doc: &docling::DoclingDocument) -> Option<String> {
+    doc.confidence
+        .as_ref()
+        .map(|r| r.ocr_cells_json().to_string())
 }
 
 fn pdf_repairs_json(repairs: Option<Vec<docling::PdfRepair>>) -> Option<String> {
@@ -262,13 +293,19 @@ struct PyDocumentConverter {
     text_layer_auto: bool,
     skip_ocr: bool,
     no_table_former: bool,
+    geometric_tables: bool,
     no_text_panels: bool,
     heading_hierarchy: bool,
+    script_positions: bool,
     enrich: docling::EnrichmentOptions,
     /// OCR knobs the warm pipeline needs at `initialize_pipeline` time (the
     /// transient `inner` path reads them off the converter instead). Parsed /
     /// validated in `new`, so they hold engine values, not raw strings.
     force_full_page_ocr: bool,
+    /// OCR only the pages whose text layer is broken (#1006).
+    replace_broken_text_layer: bool,
+    /// Read the text inside a text-layer PDF page's pictures (#1219).
+    picture_ocr: bool,
     ocr_lang: Option<docling::OcrLang>,
     ocr_engine: Option<docling::OcrEngine>,
     /// Tesseract's `-l` argument from `ocr_lang` when the engine is Tesseract.
@@ -321,8 +358,16 @@ impl PyDocumentConverter {
     /// * `force_full_page_ocr` — OCR every PDF page even when it carries a
     ///   text layer (docling's `force_full_page_ocr`); ignored when
     ///   `do_ocr=False`.
+    /// * `replace_broken_text_layer` — OCR only the PDF pages whose text
+    ///   layer a broken font mapping produced (docling's
+    ///   `OcrOptions.replace_broken_text_layer`, #1006); ignored when
+    ///   `do_ocr=False`.
     /// * `do_table_structure` — recover table structure with TableFormer
     ///   (docling's `do_table_structure`).
+    /// * `geometric_tables` — reconstruct table regions from the geometric
+    ///   grid (rows and columns from the words' positions) without
+    ///   TableFormer (#1330): tables at `do_table_structure=False`'s cost,
+    ///   where that leaves the words as text.
     /// * `no_text_panels` — keep every detected picture as a picture: disable
     ///   the demotion of uncaptioned dense-text "picture" regions into
     ///   paragraphs (docling.rs-specific escape hatch for image-extraction
@@ -331,6 +376,9 @@ impl PyDocumentConverter {
     ///   assembly (docling's `HeadingHierarchyModel`, #302): PDF bookmarks
     ///   are authoritative, then legal/outline numbering, then font style.
     ///   Off by default; headings then keep the flat detected level.
+    /// * `script_positions` — mark PDF superscripts and subscripts as
+    ///   `formatting.script` runs (docling's
+    ///   `script_position_options.enabled`, #1005). Off by default.
     /// * `do_picture_classification` — classify pictures with the
     ///   DocumentFigureClassifier enrichment model (docling's flag of the same
     ///   name; needs .models/picture_classifier.onnx).
@@ -338,7 +386,7 @@ impl PyDocumentConverter {
     ///   decode formula LaTeX with the CodeFormulaV2 VLM (docling's flags of
     ///   the same names; need .models/code_formula/).
     /// * `do_picture_ocr` — OCR the pictures embedded in non-PDF documents
-    ///   (#645) and attach the text as the picture's description annotation
+    ///   (#645) and the pictures of text-layer PDF pages (#1219), and attach the text as the picture's description annotation
     ///   (`meta.description` / `annotations`); `picture_ocr_classes` (a
     ///   comma-separated DocumentFigureClassifier label list) and
     ///   `picture_ocr_min_side` (px, default 32) filter which pictures are
@@ -346,6 +394,14 @@ impl PyDocumentConverter {
     ///   picture pixel under RapidOCR's 2000 px cap (#666; `1.0` = native
     ///   pixels, `None` = the image-input rule);
     ///   `keep_picture_images=False` drops the image bytes afterwards.
+    /// * `do_media_conversion` (#1286, docling's option): transcribe the
+    ///   video and audio a PPTX / ODP slide plays into its track (the ASR
+    ///   pipeline for audio, the video pipeline for video); a file that
+    ///   cannot be loaded or converted makes the result `partial_success`.
+    ///   `keep_media` holds each track's recording — an audio or video input,
+    ///   a slide's media file — so a DocLang archive stores it as
+    ///   `audio/N.*` / `video/N.*`; `keep_source` keeps the input itself in
+    ///   the archive as `source.<ext>`.
     /// * `do_picture_description` + `picture_description_endpoint` / `_model`
     ///   / `_api_key` / `_prompt` / `_mode` (`caption` | `ocr`) /
     ///   `_concurrency` (#670): describe every picture through an
@@ -401,6 +457,10 @@ impl PyDocumentConverter {
     ///   `document.pages[n].image` (docling's `generate_page_images`, #520),
     ///   which docling-core's `TableItem.get_image` / `FormulaItem.get_image`
     ///   crop from.
+    /// * `use_embedded_picture_images` — a PDF picture whose region holds
+    ///   exactly one embedded image with nothing drawn over it gets that
+    ///   bitmap at native resolution (`dpi` 72) instead of the render crop
+    ///   (docling's `use_embedded_picture_images`, #1007).
     /// * `ocr_engine` — which OCR engine reads scanned pages (#460):
     ///   `"ppocr"` (default, the built-in PP-OCRv3 recognizer) or
     ///   `"tesseract"` (the system `tesseract` binary, docling's
@@ -434,6 +494,10 @@ impl PyDocumentConverter {
     /// * `ipynb_outputs` — Jupyter notebooks (#673): `"none"` (default, the
     ///   notebook as written) or `"text"` (stream and `text/plain` results
     ///   as code blocks after their cell, image outputs as pictures).
+    /// * `mediawiki_references` — MediaWiki (#1301): `"omit"` (default),
+    ///   `"inline"` (each `<ref>` citation in place) or `"list"` (numbered
+    ///   markers and a References list); `mediawiki_preserve_bold` /
+    ///   `mediawiki_preserve_italic` (default `True`) keep the emphasis.
     /// * `metadata` — document metadata (#679): `"none"` (default, nowhere),
     ///   `"json"` (a `metadata` object in the docling JSON, and
     ///   `result.metadata`) or `"frontmatter"` (YAML front matter at the top
@@ -476,9 +540,12 @@ impl PyDocumentConverter {
         min_image_bytes = None,
         do_ocr = true,
         force_full_page_ocr = false,
+        replace_broken_text_layer = false,
         do_table_structure = true,
+        geometric_tables = false,
         no_text_panels = false,
         heading_hierarchy = false,
+        script_positions = false,
         use_web_browser = false,
         do_picture_classification = false,
         do_code_enrichment = false,
@@ -488,6 +555,9 @@ impl PyDocumentConverter {
         picture_ocr_min_side = None,
         picture_ocr_scale = None,
         keep_picture_images = true,
+        do_media_conversion = false,
+        keep_media = false,
+        keep_source = false,
         do_picture_description = false,
         picture_description_endpoint = None,
         picture_description_model = None,
@@ -508,6 +578,9 @@ impl PyDocumentConverter {
         asr_lang = None,
         encoding = None,
         ipynb_outputs = None,
+        mediawiki_references = None,
+        mediawiki_preserve_bold = None,
+        mediawiki_preserve_italic = None,
         metadata = None,
         track_changes = None,
         extract_diagrams = None,
@@ -529,8 +602,10 @@ impl PyDocumentConverter {
         allowed_formats = None,
         images_scale = None,
         generate_page_images = false,
+        use_embedded_picture_images = false,
         text_layer_only = None,
         list_attachments = false,
+        parse_calendar_invitations = true,
         skip_empty_cells = false,
         compact_tables = false,
         picture_alt_text = false,
@@ -558,9 +633,12 @@ impl PyDocumentConverter {
         min_image_bytes: Option<u64>,
         do_ocr: bool,
         force_full_page_ocr: bool,
+        replace_broken_text_layer: bool,
         do_table_structure: bool,
+        geometric_tables: bool,
         no_text_panels: bool,
         heading_hierarchy: bool,
+        script_positions: bool,
         use_web_browser: bool,
         do_picture_classification: bool,
         do_code_enrichment: bool,
@@ -570,6 +648,9 @@ impl PyDocumentConverter {
         picture_ocr_min_side: Option<u32>,
         picture_ocr_scale: Option<f32>,
         keep_picture_images: bool,
+        do_media_conversion: bool,
+        keep_media: bool,
+        keep_source: bool,
         do_picture_description: bool,
         picture_description_endpoint: Option<String>,
         picture_description_model: Option<String>,
@@ -590,6 +671,9 @@ impl PyDocumentConverter {
         asr_lang: Option<String>,
         encoding: Option<String>,
         ipynb_outputs: Option<String>,
+        mediawiki_references: Option<String>,
+        mediawiki_preserve_bold: Option<bool>,
+        mediawiki_preserve_italic: Option<bool>,
         metadata: Option<String>,
         track_changes: Option<String>,
         extract_diagrams: Option<String>,
@@ -611,8 +695,10 @@ impl PyDocumentConverter {
         allowed_formats: Option<Vec<String>>,
         images_scale: Option<f32>,
         generate_page_images: bool,
+        use_embedded_picture_images: bool,
         text_layer_only: Option<Py<PyAny>>,
         list_attachments: bool,
+        parse_calendar_invitations: bool,
         skip_empty_cells: bool,
         compact_tables: bool,
         picture_alt_text: bool,
@@ -653,12 +739,16 @@ impl PyDocumentConverter {
             max_image_total_mb,
             min_image_bytes,
             list_attachments: Some(list_attachments),
+            parse_calendar_invitations: Some(parse_calendar_invitations),
             skip_empty_cells: Some(skip_empty_cells),
             compact_tables: Some(compact_tables),
             picture_alt_text: Some(picture_alt_text),
             ebcdic_layout,
             encoding,
             ipynb_outputs,
+            mediawiki_references,
+            mediawiki_preserve_bold,
+            mediawiki_preserve_italic,
             metadata,
             track_changes,
             extract_diagrams,
@@ -677,9 +767,12 @@ impl PyDocumentConverter {
             no_ocr: Some(!do_ocr),
             password: password.clone(),
             force_full_page_ocr: Some(force_full_page_ocr),
+            replace_broken_text_layer: Some(replace_broken_text_layer),
             no_table_former: Some(!do_table_structure),
+            geometric_tables: Some(geometric_tables),
             no_text_panels: Some(no_text_panels),
             heading_hierarchy: Some(heading_hierarchy),
+            script_positions: Some(script_positions),
             ocr_engine,
             ocr_lang,
             ocr_mode,
@@ -690,6 +783,7 @@ impl PyDocumentConverter {
             ocr_textline_orientation,
             images_scale,
             page_images: Some(generate_page_images),
+            use_embedded_picture_images: Some(use_embedded_picture_images),
             do_picture_classification: Some(do_picture_classification),
             do_code_enrichment: Some(do_code_enrichment),
             do_formula_enrichment: Some(do_formula_enrichment),
@@ -698,6 +792,9 @@ impl PyDocumentConverter {
             picture_ocr_min_side,
             picture_ocr_scale,
             keep_picture_images: Some(keep_picture_images),
+            convert_media: Some(do_media_conversion),
+            keep_media: Some(keep_media),
+            keep_source: Some(keep_source),
             do_picture_description: Some(do_picture_description),
             picture_description_endpoint,
             picture_description_model,
@@ -760,10 +857,14 @@ impl PyDocumentConverter {
             text_layer_auto: text_layer_only == Some(docling::TextLayerOnly::Auto),
             skip_ocr: !do_ocr,
             no_table_former: !do_table_structure,
+            geometric_tables,
             no_text_panels,
             heading_hierarchy,
+            script_positions,
             enrich: opts.enrichments(),
             force_full_page_ocr,
+            replace_broken_text_layer,
+            picture_ocr: do_picture_ocr,
             // The typed values the warm pipeline is primed with in
             // `initialize_pipeline` (the transient `inner` path reads the
             // strings off the converter instead).
@@ -801,13 +902,17 @@ impl PyDocumentConverter {
         }
         let slot = std::sync::Arc::clone(&self.pdf_pipeline);
         let no_table_former = self.no_table_former;
+        let geometric_tables = self.geometric_tables;
         let no_ocr = self.no_ocr;
         let text_layer_auto = self.text_layer_auto;
         let skip_ocr = self.skip_ocr;
         let no_text_panels = self.no_text_panels;
         let heading_hierarchy = self.heading_hierarchy;
+        let script_positions = self.script_positions;
         let enrich = self.enrich;
         let force_full_page_ocr = self.force_full_page_ocr;
+        let replace_broken_text_layer = self.replace_broken_text_layer;
+        let picture_ocr = self.picture_ocr;
         let ocr_lang = self.ocr_lang;
         let ocr_engine = self.ocr_engine;
         let tesseract_lang = self.tesseract_lang.clone();
@@ -825,15 +930,19 @@ impl PyDocumentConverter {
                 let mut pipeline = docling::Pipeline::new()
                     .map_err(|e| ConversionError::new_err(e.to_string()))?
                     .no_table_former(no_table_former)
+                    .geometric_tables(geometric_tables)
                     .no_ocr(no_ocr)
                     .text_layer_auto(text_layer_auto)
                     .skip_ocr(skip_ocr)
                     .no_text_panels(no_text_panels)
                     .heading_hierarchy(docling::HeadingHierarchyOptions::enabled(heading_hierarchy))
+                    .script_positions(script_positions)
                     // The warm path used to drop the converter's OCR knobs and
                     // page window on the floor (#254) — prime it with the full
                     // option set the transient path honors.
                     .force_full_page_ocr(force_full_page_ocr)
+                    .replace_broken_text_layer(replace_broken_text_layer)
+                    .picture_ocr(picture_ocr)
                     .ocr_lang(ocr_lang)
                     .ocr_engine(ocr_engine)
                     .tesseract_lang(tesseract_lang)
@@ -843,6 +952,7 @@ impl PyDocumentConverter {
                     .keep_typography(keep_typography)
                     .images_scale(images.scale)
                     .generate_page_images(images.page_images)
+                    .use_embedded_picture_images(images.embedded_pictures)
                     .pages(page_range)
                     .document_timeout(document_timeout)
                     .enrichments(enrich);
@@ -964,7 +1074,11 @@ impl PyDocumentConverter {
     /// `base_url` is the URL the bytes were fetched from (#681): relative
     /// image references resolve against it, and a YouTube watch URL turns
     /// the page into its title, metadata and caption transcript.
-    #[pyo3(signature = (name, data, page_range = None, format = None, base_url = None, media_type = None, progress_callback = None, document_index = 1))]
+    /// `source_uri` names where the bytes live on disk — a path or a `file:`
+    /// URI (docling's `source_uri`, docling#5017) — so local figures and
+    /// images next to the original resolve under `image_sources="local"`;
+    /// the file need not exist, and `file:///` is refused with a warning.
+    #[pyo3(signature = (name, data, page_range = None, format = None, base_url = None, media_type = None, progress_callback = None, document_index = 1, source_uri = None))]
     #[allow(clippy::too_many_arguments)]
     fn convert_bytes(
         &self,
@@ -977,6 +1091,7 @@ impl PyDocumentConverter {
         media_type: Option<String>,
         progress_callback: Option<Py<PyAny>>,
         document_index: usize,
+        source_uri: Option<String>,
     ) -> PyResult<PyNativeResult> {
         let page_range = check_page_range(page_range)?;
         let bytes = data.as_bytes().to_vec();
@@ -1002,6 +1117,10 @@ impl PyDocumentConverter {
         };
         let source = match base_url {
             Some(url) => source.with_base_url(url),
+            None => source,
+        };
+        let source = match source_uri {
+            Some(uri) => source.with_source_uri(&uri),
             None => source,
         };
         self.convert_source(py, source, page_range, progress_callback, document_index)
@@ -1153,8 +1272,11 @@ impl PyDocumentConverter {
                 reporter.document_started();
                 pipeline.set_pages(window);
                 pipeline.set_progress(reporter.page_hook());
+                // What an earlier conversion that failed half-way left (#1210).
+                let _ = pipeline.take_ocr_status();
                 let outcome = pipeline.convert_outcome(&src.bytes, password.as_deref(), &src.name);
                 pipeline.set_progress(None);
+                reporter.note_ocr_status(pipeline.take_ocr_status());
                 pipeline.set_pages(default_window);
                 // docling's PARTIAL_SUCCESS (#497): a spent budget leaves the
                 // pages done so far and says so in `errors`.
@@ -1188,7 +1310,11 @@ impl PyDocumentConverter {
                 let redaction = converter
                     .redact(&mut c.document)
                     .map_err(conversion_error)?;
+                let (ocr_status, ocr_unavailable_reason) =
+                    ocr_status_fields(reporter.take_ocr_status());
                 Ok(PyNativeResult {
+                    ocr_status,
+                    ocr_unavailable_reason,
                     status: if errors.is_empty() {
                         "success"
                     } else {
@@ -1198,6 +1324,7 @@ impl PyDocumentConverter {
                     input_name: src.name,
                     metadata_json: metadata_json(&c.document),
                     confidence_json: confidence_json(&c.document),
+                    ocr_cells_json: ocr_cells_json(&c.document),
                     document_json: c.document.export_to_json(),
                     errors: error_tuples(errors),
                     redaction: redaction_counts(redaction),
@@ -1302,6 +1429,9 @@ fn parse_format(name: &str) -> Option<docling::InputFormat> {
         "jsonl" => Jsonl,
         "xml" => Xml,
         "ipynb" => Ipynb,
+        "afp" => Afp,
+        "calendar" => Calendar,
+        "mediawiki" => MediaWiki,
         _ => return None,
     })
 }
@@ -1314,11 +1444,15 @@ fn native_result(r: docling::ConversionResult) -> PyNativeResult {
     }
     .to_string();
     let document_json = r.document.export_to_json();
+    let (ocr_status, ocr_unavailable_reason) = ocr_status_fields(r.ocr_status);
     PyNativeResult {
+        ocr_status,
+        ocr_unavailable_reason,
         status,
         input_name: r.input_name,
         metadata_json: metadata_json(&r.document),
         confidence_json: confidence_json(&r.document),
+        ocr_cells_json: ocr_cells_json(&r.document),
         document_json,
         errors: error_tuples(r.errors),
         redaction: redaction_counts(r.redaction),
@@ -1431,6 +1565,7 @@ impl Drop for PyChunkStream {
     size = 256,
     merge_peers = true,
     overlap = 0.05,
+    use_markdown_tables = false,
 ))]
 fn chunk_document(
     document_json: String,
@@ -1439,11 +1574,16 @@ fn chunk_document(
     size: usize,
     merge_peers: bool,
     overlap: f32,
+    use_markdown_tables: bool,
 ) -> PyChunkStream {
     use docling::chunker::{
         contextualize, DocChunk, HierarchicalChunker, HybridChunker, WindowChunker,
     };
 
+    // docling's `use_markdown_tables` (#1269): the table serializer the
+    // chunking serializer is given; the window chunker reads the Markdown
+    // export, whose tables are Markdown already.
+    let tables = docling::chunker::TableFormat::from_markdown_flag(use_markdown_tables);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(CHUNK_CHANNEL_DEPTH);
     let handle = std::thread::spawn(move || {
         let source = SourceDocument::from_bytes(
@@ -1495,6 +1635,7 @@ fn chunk_document(
                 };
                 HybridChunker::new(tok)
                     .with_merge_peers(merge_peers)
+                    .with_table_format(tables)
                     .chunk_with(&result.document, &mut |c| {
                         tx.send(Ok(record(&c, contextualize(&c)))).is_ok()
                     });
@@ -1507,7 +1648,7 @@ fn chunk_document(
                 });
             }
             _ => {
-                HierarchicalChunker.chunk_with(&result.document, &mut |c| {
+                HierarchicalChunker.chunk_with_format(&result.document, tables, &mut |c| {
                     tx.send(Ok(record(&c, contextualize(&c)))).is_ok()
                 });
             }
@@ -1607,6 +1748,60 @@ fn pandoc_from_json<'py>(
         .map(|(path, bytes)| (path, PyBytes::new(py, &bytes)))
         .collect();
     Ok((json, images))
+}
+
+/// Typst body markup (#1226) for a document in docling's JSON wire format —
+/// the Rust serializer behind `docling-rs --to typst`, so Python output
+/// matches the CLI's. `image_mode` is `"placeholder"` (default) |
+/// `"referenced"` (the image files come back as `(path under artifacts_dir,
+/// bytes)` pairs); `"embedded"` is the placeholder too — Typst cannot decode
+/// a `data:` URI.
+#[pyfunction]
+#[pyo3(signature = (
+    document_json,
+    image_mode = "placeholder".to_string(),
+    artifacts_dir = "artifacts".to_string(),
+))]
+fn typst_from_json<'py>(
+    py: Python<'py>,
+    document_json: String,
+    image_mode: String,
+    artifacts_dir: String,
+) -> PyResult<(String, PyArtifacts<'py>)> {
+    use docling::backend::DeclarativeBackend;
+    let image_mode = match image_mode.as_str() {
+        "placeholder" => docling::ImageMode::Placeholder,
+        "embedded" => docling::ImageMode::Embedded,
+        "referenced" => docling::ImageMode::Referenced,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown image_mode {other:?} (expected placeholder, embedded or referenced)"
+            )))
+        }
+    };
+    let (typ, images) = py
+        .detach(|| {
+            let source = SourceDocument::from_bytes(
+                "document.json",
+                docling::InputFormat::JsonDocling,
+                document_json.into_bytes(),
+            );
+            let doc = docling::backend::DoclingJsonBackend
+                .convert(&source)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(
+                doc.export_to_typst_with(&docling::typst::TypstExportOptions {
+                    image_mode,
+                    artifacts_dir,
+                }),
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+    let images = images
+        .into_iter()
+        .map(|(path, bytes)| (path, PyBytes::new(py, &bytes)))
+        .collect();
+    Ok((typ, images))
 }
 
 /// The attachments of an `.eml` / Outlook `.msg` (#561) as
@@ -1714,6 +1909,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyChunkStream>()?;
     m.add_function(pyo3::wrap_pyfunction!(chunk_document, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(pandoc_from_json, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(typst_from_json, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(email_attachments, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(detect_format, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(compiled_providers, m)?)?;

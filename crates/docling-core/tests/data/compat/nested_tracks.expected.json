@@ -1,0 +1,62 @@
+{
+  "version": "1.10.0",
+  "has_tracks": false,
+  "pictures": [
+    {
+      "self_ref": "#/pictures/1",
+      "parent": {
+        "$ref": "#/body"
+      },
+      "children": [],
+      "captions": [
+        {
+          "$ref": "#/texts/1"
+        }
+      ],
+      "prov": []
+    }
+  ],
+  "children": {
+    "#/furniture": [],
+    "#/body": [
+      {
+        "$ref": "#/texts/0"
+      },
+      {
+        "$ref": "#/pictures/1"
+      },
+      {
+        "$ref": "#/texts/1"
+      },
+      {
+        "$ref": "#/texts/2"
+      },
+      {
+        "$ref": "#/texts/3"
+      },
+      {
+        "$ref": "#/pictures/0"
+      },
+      {
+        "$ref": "#/texts/4"
+      }
+    ],
+    "#/texts/0": [],
+    "#/texts/1": [],
+    "#/texts/2": [],
+    "#/texts/3": [],
+    "#/texts/4": [],
+    "#/pictures/0": [],
+    "#/pictures/1": []
+  },
+  "refs": [
+    "#/body",
+    "#/pictures/0",
+    "#/pictures/1",
+    "#/texts/0",
+    "#/texts/1",
+    "#/texts/2",
+    "#/texts/3",
+    "#/texts/4"
+  ]
+}

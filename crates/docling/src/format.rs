@@ -47,6 +47,11 @@ pub enum InputFormat {
     Vtt,
     /// EBCDIC mainframe data + JSON copybook layout (#252, docling 2.118).
     Ebcdic,
+    /// An AFP / MO:DCA print stream (`.afp`, `application/vnd.ibm.modcap`,
+    /// or a nameless input opening with a structured-field introducer): its
+    /// pages and their PTOCA text — docling's `InputFormat.AFP`
+    /// (docling#4177, #1034).
+    Afp,
     Latex,
     Email,
     Epub,
@@ -171,6 +176,22 @@ pub enum InputFormat {
     /// read through the HTML backend — MarkItDown's `_rss_converter`
     /// shape. A docling.rs extension: docling has no feed backend.
     Feed,
+    /// A Box Note (`.boxnote`, `application/vnd.box.boxnote`, #1033): Box's
+    /// ProseMirror JSON document, read as docling's `BoxNoteDocumentBackend`
+    /// does. A `.json` holding one (a top-level `doc` node) takes the same
+    /// route.
+    Boxnote,
+    /// An iCalendar file (`.ics`, `.ical`, `.icalendar`, `.ifb`,
+    /// `text/calendar`, or a nameless input opening with `BEGIN:VCALENDAR`):
+    /// events, tasks, journal entries and free/busy blocks as headings,
+    /// `Field: value` paragraphs and attendee / reminder / attachment lists —
+    /// docling's `InputFormat.CALENDAR` (docling#4880).
+    Calendar,
+    /// MediaWiki (#1301): an XML export (`Special:Export` / a dump — a
+    /// `.xml` whose root is `<mediawiki>`, routed by content) or standalone
+    /// wikitext (`.wiki`, `.wikitext`), either gzip-compressed (`.xml.gz`,
+    /// `.wiki.gz`); docling's `InputFormat.MEDIAWIKI` (docling#5536).
+    MediaWiki,
     /// A format only a backend registered on the converter reads (#680,
     /// [`DocumentConverter::register_backend`](crate::DocumentConverter::register_backend)):
     /// what [`DocumentConverter::load_file`](crate::DocumentConverter::load_file)
@@ -214,6 +235,7 @@ impl InputFormat {
             InputFormat::Video => "video",
             InputFormat::Vtt => "vtt",
             InputFormat::Ebcdic => "ebc",
+            InputFormat::Afp => "afp",
             InputFormat::Latex => "latex",
             InputFormat::Email => "email",
             InputFormat::Epub => "epub",
@@ -246,6 +268,9 @@ impl InputFormat {
             InputFormat::Xml => "xml",
             InputFormat::Ipynb => "ipynb",
             InputFormat::Feed => "feed",
+            InputFormat::Boxnote => "boxnote",
+            InputFormat::Calendar => "calendar",
+            InputFormat::MediaWiki => "mediawiki",
             InputFormat::Plugin => "plugin",
         }
     }
@@ -283,6 +308,7 @@ impl InputFormat {
             "video" => InputFormat::Video,
             "vtt" => InputFormat::Vtt,
             "ebc" => InputFormat::Ebcdic,
+            "afp" => InputFormat::Afp,
             "latex" => InputFormat::Latex,
             "email" => InputFormat::Email,
             "epub" => InputFormat::Epub,
@@ -315,6 +341,9 @@ impl InputFormat {
             "xml" => InputFormat::Xml,
             "ipynb" => InputFormat::Ipynb,
             "feed" => InputFormat::Feed,
+            "boxnote" => InputFormat::Boxnote,
+            "calendar" => InputFormat::Calendar,
+            "mediawiki" => InputFormat::MediaWiki,
             "plugin" => InputFormat::Plugin,
             _ => return None,
         })
@@ -357,12 +386,15 @@ impl InputFormat {
             "text/csv" | "text/tab-separated-values" => InputFormat::Csv,
             "text/x-tex" | "application/x-tex" | "application/x-latex" => InputFormat::Latex,
             "text/vtt" => InputFormat::Vtt,
+            "application/vnd.ibm.modcap" | "application/x-afp" => InputFormat::Afp,
+            "text/calendar" => InputFormat::Calendar,
             "application/json" => InputFormat::JsonDocling,
             "application/x-ndjson" | "application/jsonl" | "application/x-jsonlines" => {
                 InputFormat::Jsonl
             }
             "application/xml" | "text/xml" => InputFormat::Xml,
             "application/x-ipynb+json" => InputFormat::Ipynb,
+            "application/vnd.box.boxnote" => InputFormat::Boxnote,
             "application/rss+xml" | "application/atom+xml" | "application/rdf+xml" => {
                 InputFormat::Feed
             }
@@ -431,7 +463,8 @@ impl InputFormat {
     /// binary instead of hard-coding a list that drifts from it. Formats the
     /// build lacks ([`is_compiled_in`](Self::is_compiled_in)) are left out,
     /// and so are two extensions that only route: `.heic`/`.heif` without the
-    /// `heif` feature (libheif — the image pipeline cannot decode them) and
+    /// `heif` feature (in the default set; without it the image pipeline cannot
+    /// decode them) and
     /// StarCalc's `.sdc`, which reaches the StarOffice backend for its
     /// targeted "save as .ods" error, never a document.
     /// The format `bytes` evidently are, from their content alone (#672) —
@@ -479,7 +512,7 @@ impl InputFormat {
 /// so the validation, the error messages and `--list-output-formats` (#603)
 /// cannot drift apart.
 pub const OUTPUT_FORMATS: &[&str] = &[
-    "md", "json", "html", "text", "dclx", "chunks", "images", "latex", "pandoc", "vtt",
+    "md", "json", "html", "text", "dclx", "chunks", "images", "latex", "pandoc", "typst", "vtt",
 ];
 
 /// File extension → format, the table behind
@@ -518,7 +551,8 @@ const EXTENSIONS: &[(&str, InputFormat)] = {
         ("dclx", Dclx),
         // `.gif` decodes through the same content-sniffing `image` path as
         // the rest (first frame of an animation), issue #208. `.heic`/`.heif`
-        // decode behind the opt-in `heif` cargo feature (#211).
+        // decode through heifer behind the `heif` cargo feature (#211, #1249;
+        // in the default set).
         ("jpg", Image),
         ("jpeg", Image),
         ("png", Image),
@@ -583,6 +617,11 @@ const EXTENSIONS: &[(&str, InputFormat)] = {
         ("rss", Feed),
         ("atom", Feed),
         ("rdf", Feed),
+        ("boxnote", Boxnote),
+        ("ics", Calendar),
+        ("ical", Calendar),
+        ("icalendar", Calendar),
+        ("ifb", Calendar),
         // `.mpga` *is* MPEG audio (an mp3 stream) — symphonia probes the
         // codec from the bytes, the extension is just the alias (#208).
         ("wav", Audio),
@@ -613,6 +652,7 @@ const EXTENSIONS: &[(&str, InputFormat)] = {
         // backend sniffs the magic and projects it onto RFC 822.
         ("msg", Email),
         ("ebc", Ebcdic),
+        ("afp", Afp),
         // Plain text and source code (#671): the extensions MarkItDown's
         // plain-text converter would take by `text/*` media type, each as
         // one code block in its language (`crate::backend::text::code_language`)
@@ -790,6 +830,10 @@ const EXTENSIONS: &[(&str, InputFormat)] = {
         // DjVu (#434): docling.rs extension, pure-Rust decode via `djvu-rs`.
         ("djvu", Djvu),
         ("djv", Djvu),
+        // MediaWiki wikitext (#1301, docling#5536); `.xml` exports and the
+        // gzip-compressed forms route by content (`source::refine_format`).
+        ("wiki", MediaWiki),
+        ("wikitext", MediaWiki),
         // METS/Google Books scan packages ship as `*.tar.gz`.
         ("gz", MetsGbs),
         ("targz", MetsGbs),

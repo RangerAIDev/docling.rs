@@ -81,10 +81,10 @@ wins). The output options belong to serve; every conversion option is a
 | Option | Values | Meaning |
 |---|---|---|
 | `to` | `md` (default) \| `json` \| `html` \| `text` \| `dclx` \| `latex` \| `pandoc` \| `vtt` \| `chunks` \| `images` | the output. `images` skips conversion and rasterizes a PDF's pages to PNG — `{"pages": [{"page", "width", "height", "png_base64"}]}` — honouring `pages` and `scale` (0.1–4.0 px/pt, default 2.0), at most 100 pages per request (`DOCLING_RS_MAX_RASTER_PAGES`) |
-| `images` | `placeholder` \| `embedded` | pictures in the Markdown: `<!-- image -->` or `data:` URIs |
+| `images` | `placeholder` \| `embedded` | pictures in the Markdown: `<!-- image -->` or `data:` URIs; `to=json` defaults to `embedded`, and `placeholder` leaves each picture's `image` out (#1258, as docling-serve's `image_export_mode=placeholder`) |
 | `pandoc_api_version` | `1.23`, … | the Pandoc API a `to=pandoc` caller expects |
 | `pandoc_heading_depth` | `docling` (default) \| `source` | the `Header` depth a section heading gets in the `to=pandoc` AST (#848): docling's title-reserving `n + 1`, or the source's own `n` (a DOCX `Heading 1` is `Header 1`, as `pandoc -f docx` reads it) |
-| `chunker` · `chunk_tokenizer` · `chunk_max_tokens` · `chunk_merge_peers` | `hierarchical` \| `hybrid` · a server-local path · int · bool | `to=chunks` configuration (#256) |
+| `chunker` · `chunk_tokenizer` · `chunk_max_tokens` · `chunk_merge_peers` · `chunk_markdown_tables` | `hierarchical` \| `hybrid` · a server-local path · int · bool · bool | `to=chunks` configuration (#256; Markdown tables instead of triplets, #1269) |
 | `url` · `sources` · `target` | JSON body | a URL input (`--allow-url-fetch`), or docling's service shape (#139): `file` (base64) and `http` sources, `s3` / `azure_blob` / `google_cloud_storage` sources and targets with the `cloud` cargo feature, and the jobkit targets `zip` (one archive of the rendered outputs, nothing outbound) and `put` (HTTP-PUT each output to a pre-signed URL, behind `--allow-url-fetch`) — the `s3_pipeline` example in `/openapi.yaml` |
 | every `ConvertOptions` field | its wire name | `strict`, `pages`, `no_ocr`, `password`, `ocr_*`, `heading_hierarchy`, the `do_*_enrichment` and `redact_*` switches, `document_timeout`, `image_sources`, `pipeline=vlm` + `vlm_*`, … — values and defaults in [`docs/OPTIONS.md`](../../docs/OPTIONS.md) |
 
@@ -96,6 +96,12 @@ conversion cut by `document_timeout` answers `X-Docling-Status:
 partial_success` + `X-Docling-Errors` (batch and async items carry `status`
 and `errors`); `redact_pii` reports its counts in `X-Docling-Redaction`.
 
+PDF and image conversions take turns on the one warm pipeline, so a long PDF
+holds every PDF request queued behind it. A sync request whose client
+disconnects is cancelled at its next page (#1260) and frees the pipeline;
+callers with a read timeout should still send `document_timeout` (the
+pages that fit come back as `partial_success`) or use the async routes.
+
 
 ## Server flags
 
@@ -106,12 +112,13 @@ and `errors`); `redact_pii` reports its counts in `X-Docling-Redaction`.
 | `--max-body-mb N` | 256 | upload cap |
 | `--queue-size N` · `--result-ttl SECS` | 16 · 600 | async jobs queued or unfetched at once (429 beyond) · how long a finished result stays fetchable |
 | `--warmup` | off | load the PDF/image models at startup; `/ready` is 503 until they are |
-| `--idle-unload-secs N` | 0 = never (`DOCLING_RS_IDLE_UNLOAD_SECS`) | drop the warm PDF/image pipeline — its ONNX sessions and, on a GPU, their device memory — after N seconds without a PDF/image conversion (#842); the next one reloads it (~1 s on a GPU), `/ready` says `models: lazy` meanwhile |
+| `--idle-unload-secs N` | 0 = never (`DOCLING_RS_IDLE_UNLOAD_SECS`, then docling-serve's fractional `DOCLING_SERVE_IDLE_UNLOAD_SECONDS`) | drop the warm PDF/image pipeline — its ONNX sessions and, on a GPU, their device memory — after N seconds without a PDF/image conversion (#842); the next one reloads it (~1 s on a GPU), `/ready` says `models: lazy` meanwhile |
 | `--allow-url-fetch` | off | URL inputs, remote images, caller-supplied VLM endpoints, `put` targets. Private/loopback targets stay blocked (`DOCLING_RS_ALLOW_PRIVATE_IP_FETCH=1` opts out) and downloads are capped (`DOCLING_RS_MAX_FETCH_BYTES`) |
 | `--allow-local-images` | off | accept `image_sources=local` (#646) |
 | `--strict` | off | strict Markdown for requests that don't say |
 | `--no-ui` · `--enable-ui` | on (`DOCLING_RS_ENABLE_UI`, else `DOCLING_SERVE_ENABLE_UI`) | serve the API only — `/` answers 404, no page or logo; `/v1`, `/openapi.yaml`, the probes and `/metrics` stay (#892). `--enable-ui` is docling-serve's flag (its default is off, ours on) |
-| `--api-key KEY` | unset | `X-Api-Key` on every `/v1` route (#615); `DOCLING_SERVE_API_KEY` when the flag is absent — prefer it, a flag shows in the process list |
+| `--api-key KEY` | unset | `X-Api-Key` on every `/v1` route (#615); `DOCLING_SERVE_API_KEY` when the flag is absent — prefer it, a flag shows in the process list. The web UI page has a field for it |
+| `--allowed-pipelines LIST` · `--default-pipeline NAME` | `standard,vlm` · `standard` | the pipelines a request may select (comma-separated or a JSON array; another one answers 422) and the one an unnamed request gets — docling-serve's `DOCLING_SERVE_ALLOWED_PIPELINES` / `DOCLING_SERVE_DEFAULT_PIPELINE` when absent (#1304). A default that is not allowed stops the server from starting. Drop `vlm` to keep clients off the operator's `DOCLING_RS_VLM_ENDPOINT` |
 | `--max-memory-mb N` | the cgroup limit (`DOCLING_RS_MAX_MEMORY_MB`) | admission control (#263): above 85 % of it (`DOCLING_RS_MEMORY_WATERMARK_PCT`) new conversions get 503 + Retry-After instead of an OOM kill; `0` disables |
 
 ## Resources and observability
@@ -140,7 +147,10 @@ unchanged (#615). It serves upstream's routes next to its own `/v1/convert`:
 | `POST /v1/convert/file` | multipart `files` (repeatable) + option fields | docling's `ConvertDocumentResponse` |
 | `POST /v1/convert/source` | JSON `{"sources": [{"kind": "file"\|"http", …}], "options": {…}, "target": {"kind": "inbody"\|"zip"}}` (also 0.x `file_sources` / `http_sources`) | the same |
 | `POST /v1/convert/{file,source}/async` | the same | `TaskStatusResponse` (`task_id`, `task_status`, …) |
-| `GET /v1/status/poll/{task_id}` · `GET /v1/result/{task_id}` | — | the task's status · its `ConvertDocumentResponse` |
+| `POST /v1/chunk/{hybrid,hierarchical}/file` | multipart `files` + `convert_*` / `chunking_*` fields, `include_converted_doc` (#1259) | docling's `ChunkDocumentResponse` (`chunks`, `documents`, `processing_time`) |
+| `POST /v1/chunk/{hybrid,hierarchical}/source` | JSON `{"sources", "convert_options", "chunking_options", "include_converted_doc", "target"}` | the same |
+| `POST /v1/chunk/{hybrid,hierarchical}/{file,source}/async` | the same | `TaskStatusResponse` (`task_type: chunk`) |
+| `GET /v1/status/poll/{task_id}` · `GET /v1/result/{task_id}` | — | the task's status · its `ConvertDocumentResponse` (or `ChunkDocumentResponse`) |
 | `/v1alpha/…` | aliases of the above for docling-serve 0.x clients | |
 
 One document answers `{"document": {"filename", "md_content", "json_content",
@@ -163,7 +173,22 @@ conversion. This server's own option names (`strict`, `password`, …) work
 there too. `doctags_content` stays `null`: there is no DocTags writer
 (`doclang_content` carries its successor). `--api-key KEY`, or upstream's
 `DOCLING_SERVE_API_KEY`, requires `X-Api-Key` on every `/v1` route; `/health`,
-`/ready`, `/metrics` and the docs page stay open.
+`/ready`, `/metrics` and the docs page stay open. A zip answer of one
+document is named `<stem>.zip`, of several `converted_docs.zip`, and
+`to_formats=dclx` adds a `<stem>.dclx` entry. A request registering
+`callbacks` gets upstream's 422 `Callbacks are disabled by server policy.`:
+this server sends none.
+
+The chunk routes (#1259) run the same chunkers as `/v1/convert?to=chunks`.
+`chunking_tokenizer` names a server-local `tokenizer.json`: upstream's
+default (`sentence-transformers/all-MiniLM-L6-v2`) is the server's default
+tokenizer (`.models/chunk/tokenizer.json` / `DOCLING_CHUNK_TOKENIZER`),
+another model id reads `.models/chunk/<id>/tokenizer.json`, and an id with
+no file there is a 400 — this server downloads nothing. `chunking_max_tokens`,
+`chunking_merge_peers`, `chunking_use_markdown_tables` (#1269: Markdown
+tables instead of triplets, a split table repeating its header row) and
+`chunking_include_raw_text` apply; `use_markdown_images` and
+`image_placeholder` are accepted and ignored.
 
 ### Open WebUI
 
@@ -190,7 +215,8 @@ curl -H 'content-type: application/json' localhost:5001/v1/convert/source \
 | `cloud` | off | S3 / Azure Blob / GCS request sources and output targets (`object_store`) |
 | `otel` | off | OpenTelemetry trace export over OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `cuda` · `tensorrt` · `directml` · `coreml` · `xnnpack` · `ort-load-dynamic` | off | ONNX Runtime execution providers for the ML pipeline, selected at runtime with `DOCLING_RS_EP` |
-| `pdfium` · `heif` | off | pdfium as an opt-in PDF renderer · HEIC/HEIF input (links libheif) |
+| `heif` | on | HEIC/HEIF input (pure-Rust heifer, no native library) |
+| `pdfium` | off | pdfium as an opt-in PDF renderer |
 
 PDF, image, audio and video conversion need the ONNX models — fetch them with
 `scripts/install/download_dependencies.sh` from the repository, or use the

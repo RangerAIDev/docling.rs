@@ -15,6 +15,7 @@ use crate::backend::markdown::escape_text;
 use crate::backend::DeclarativeBackend;
 use crate::error::ConversionError;
 use crate::source::SourceDocument;
+use docling_core::tree::{Formatting, ItemTree, ListMeta, TreeKind, TreeTrack};
 use docling_core::{CaptionParent, DoclingDocument, Node, PictureImage, Table};
 
 pub struct DoclingJsonBackend;
@@ -22,7 +23,7 @@ pub struct DoclingJsonBackend;
 impl DeclarativeBackend for DoclingJsonBackend {
     fn convert(&self, source: &SourceDocument) -> Result<DoclingDocument, ConversionError> {
         let text = source.text()?;
-        let mut root: Value = match serde_json::from_str(&text) {
+        let root: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             // Not JSON at all — but not a docling document either (its
             // schema name is nowhere in the text): the bytes as a json
@@ -38,43 +39,69 @@ impl DeclarativeBackend for DoclingJsonBackend {
         if !crate::backend::text::is_docling_document(&root) {
             return crate::backend::text::convert_json_text(source);
         }
-        check_table_budget(&root)?;
-        // Referenced images resolve against the JSON file's directory (#403).
-        inline_referenced_images(
-            &mut root,
+        read_document(
+            root,
+            &source.name,
             source.path.as_deref().and_then(std::path::Path::parent),
-        );
-        let root = root;
-        let name = root["name"].as_str().unwrap_or(&source.name).to_string();
-        let mut doc = DoclingDocument::new(name);
-        // The `metadata` object (#679) a docling.rs export carried.
-        if root["metadata"].is_object() {
-            doc.metadata = docling_core::DocumentMetadata::from_json(&root["metadata"]);
-        }
-        let mut guard = WalkGuard {
-            pages: page_sizes(&root),
-            ..WalkGuard::default()
-        };
-        if let Some(children) = root["body"]["children"].as_array() {
-            for c in children {
-                walk(c, &root, 0, &mut doc, &mut guard);
-            }
-        }
-        // A page no body item sits on (a blank page, a furniture-only one)
-        // is still a page of the document: its marker keeps it in the
-        // exported `pages` map. Trailing markers render nothing — Markdown's
-        // page break goes only between two rendered blocks.
-        for (&page_no, &(width, height)) in &guard.pages {
-            if !guard.seen_pages.contains(&page_no) {
-                doc.push(Node::PageInfo {
-                    page_no,
-                    width,
-                    height,
-                });
-            }
-        }
-        Ok(doc)
+        )
     }
+}
+
+/// Read a parsed `DoclingDocument` JSON value into the flat [`Node`] model —
+/// the walk behind [`DoclingJsonBackend`], shared with backends that build
+/// docling's item tree and take their Markdown nodes from that tree's own
+/// JSON (the Box Note backend, #1033), so both read the same structure the
+/// way docling-core's serializers do. `base` resolves referenced images;
+/// `fallback_name` names a document whose JSON has no `name`.
+pub(crate) fn read_document(
+    mut root: Value,
+    fallback_name: &str,
+    base: Option<&std::path::Path>,
+) -> Result<DoclingDocument, ConversionError> {
+    // docling-core's `RefItem` reads a reference under either key
+    // (`populate_by_name`): upstream fixtures written with `cref`
+    // (`table_footnotes_496.json`) read like `$ref` ones (#1014).
+    normalize_crefs(&mut root);
+    check_table_budget(&root)?;
+    // A document saved before schema 1.11.0 has trimmed inline runs its
+    // producer expected joined with `" "`; put that join back in the
+    // runs, as docling-core does on load (#997), before the faithful join.
+    docling_core::inline::migrate_legacy_json(&mut root);
+    // Referenced images resolve against the JSON file's directory (#403).
+    inline_referenced_images(&mut root, base);
+    let root = root;
+    let name = root["name"].as_str().unwrap_or(fallback_name).to_string();
+    let mut doc = DoclingDocument::new(name);
+    // The `metadata` object (#679) a docling.rs export carried.
+    if root["metadata"].is_object() {
+        doc.metadata = docling_core::DocumentMetadata::from_json(&root["metadata"]);
+    }
+    let mut guard = WalkGuard {
+        pages: page_sizes(&root),
+        claimed_footnotes: claimed_footnotes(&root),
+        ..WalkGuard::default()
+    };
+    if let Some(children) = root["body"]["children"].as_array() {
+        for c in children {
+            walk(c, &root, 0, &mut doc, &mut guard);
+        }
+    }
+    // A transcript keeps its item tree (C9): see [`transcript_tree`].
+    doc.tree = transcript_tree(&root);
+    // A page no body item sits on (a blank page, a furniture-only one)
+    // is still a page of the document: its marker keeps it in the
+    // exported `pages` map. Trailing markers render nothing — Markdown's
+    // page break goes only between two rendered blocks.
+    for (&page_no, &(width, height)) in &guard.pages {
+        if !guard.seen_pages.contains(&page_no) {
+            doc.push(Node::PageInfo {
+                page_no,
+                width,
+                height,
+            });
+        }
+    }
+    Ok(doc)
 }
 
 /// Every table of the file against the cell budget (#861; docling-core
@@ -104,28 +131,257 @@ fn check_table_budget(root: &Value) -> Result<(), ConversionError> {
     Ok(())
 }
 
+/// The JSON pointer of a reference: `$ref`, or `cref` — docling-core's
+/// `RefItem` is `cref` with the `$ref` alias and `populate_by_name`, so a
+/// document written by field name (`{"cref": "#/texts/3"}`, upstream's
+/// `table_footnotes_496.json` and docling-core's own test files) is the
+/// same document (#1014).
+fn ref_str(reference: &Value) -> Option<&str> {
+    reference["$ref"]
+        .as_str()
+        .or_else(|| reference["cref"].as_str())
+}
+
 /// Resolve a `{"$ref": "#/texts/3"}` reference into its array element.
 fn resolve<'a>(reference: &Value, root: &'a Value) -> Option<&'a Value> {
-    let path = reference["$ref"].as_str()?.strip_prefix("#/")?;
+    let path = ref_str(reference)?.strip_prefix("#/")?;
     let (kind, idx) = path.rsplit_once('/')?;
     root.get(kind)?.get(idx.parse::<usize>().ok()?)
 }
 
 fn ref_kind(reference: &Value) -> &str {
-    reference["$ref"].as_str().unwrap_or("")
+    ref_str(reference).unwrap_or("")
 }
 
+/// An inline group child's Markdown: a run's formatted text, a nested
+/// inline group's runs concatenated (docling-core's `_collect_subtree_text`
+/// joins an inline group with `""`), anything else empty.
 fn text_of(reference: &Value, root: &Value) -> String {
-    resolve(reference, root)
-        .map(formatted_text)
-        .unwrap_or_default()
+    inline_text(reference, root, 0)
+}
+
+fn inline_text(reference: &Value, root: &Value, depth: usize) -> String {
+    let Some(item) = resolve(reference, root) else {
+        return String::new();
+    };
+    if ref_kind(reference).starts_with("#/groups/") {
+        if item["label"].as_str() != Some("inline") || depth >= MAX_DEPTH {
+            return String::new();
+        }
+        let empty = Vec::new();
+        return item["children"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .map(|c| inline_text(c, root, depth + 1))
+            .collect();
+    }
+    run_text(item)
+}
+
+/// An inline run's Markdown: a `code` run as a code span and a `formula`
+/// run as `$…$`, both unescaped as docling-core's inline serializer writes
+/// them (``Energy $E=mc^2$ and `a_b` ``); any other run its
+/// [`formatted_text`]. Plain text used to be all a run could be, so code and
+/// formulas lost their markup (C9, found in the 2026-11 sync).
+fn run_text(item: &Value) -> String {
+    let text = item["text"].as_str().unwrap_or("");
+    match item["label"].as_str() {
+        Some("code") if !text.is_empty() => docling_core::code_span(text),
+        Some("formula") if !text.is_empty() => format!("${text}$"),
+        _ => formatted_text(item),
+    }
+}
+
+/// The labels a [`transcript_tree`] carries over: docling's plain text items.
+const TRANSCRIPT_LABELS: &[&str] = &[
+    "title",
+    "section_header",
+    "text",
+    "paragraph",
+    "list_item",
+    "caption",
+    "footnote",
+    "page_header",
+    "page_footer",
+];
+
+/// The item tree of a *transcript*: a document whose body holds only text
+/// items and groups (no table, picture, form or key-value item) and at least
+/// one text item with a track `source` — a WebVTT, a YouTube transcript, an
+/// ASR conversion — or an inline group holding a `code` or `formula` run,
+/// whose HTML needs the run as `<code>` / MathML, not the Markdown the flat
+/// path writes. The flat nodes cannot carry a run's timing, voice and
+/// formatting, so the reader dropped every `source`: `--to vtt` of a
+/// docling-JSON transcript was a bare `WEBVTT` and `--to json` lost the
+/// cues (C9). The tree mirrors the file item for item — texts with their
+/// formatting, link, heading level, list fields, layer and track; groups
+/// with their label and name — so the JSON and the WebVTT exports come out
+/// as docling-core writes them from the same file. `None` for any other
+/// document, which keeps the flat path.
+fn transcript_tree(root: &Value) -> Option<ItemTree> {
+    let texts = root["texts"].as_array()?;
+    let has_track = texts.iter().any(|t| {
+        t["source"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|x| x["kind"] == "track"))
+    });
+    let inline_code = texts.iter().any(|t| {
+        matches!(t["label"].as_str(), Some("code" | "formula"))
+            && resolve(&t["parent"], root).is_some_and(|p| p["label"] == "inline")
+    });
+    if !has_track && !inline_code {
+        return None;
+    }
+    let mut tree = ItemTree {
+        inline_whitespace: true,
+        ..ItemTree::default()
+    };
+    let mut seen = std::collections::HashSet::new();
+    for child in root["body"]["children"].as_array()? {
+        add_transcript_item(child, root, None, 0, &mut tree, &mut seen)?;
+    }
+    Some(tree)
+}
+
+fn add_transcript_item(
+    reference: &Value,
+    root: &Value,
+    parent: Option<usize>,
+    depth: usize,
+    tree: &mut ItemTree,
+    seen: &mut std::collections::HashSet<String>,
+) -> Option<()> {
+    let r = ref_str(reference)?;
+    if depth >= MAX_DEPTH || !seen.insert(r.to_string()) {
+        return None;
+    }
+    let item = resolve(reference, root)?;
+    let layer = match item["content_layer"].as_str() {
+        None | Some("body") => None,
+        Some("furniture") => Some(docling_core::ContentLayer::Furniture),
+        Some("notes") => Some(docling_core::ContentLayer::Notes),
+        Some("invisible") => Some(docling_core::ContentLayer::Invisible),
+        Some("background") => Some(docling_core::ContentLayer::Background),
+        Some(_) => return None,
+    };
+    let id = if r.starts_with("#/groups/") {
+        tree.add(
+            parent,
+            layer,
+            TreeKind::Group {
+                label: item["label"].as_str().unwrap_or("unspecified").into(),
+                name: item["name"].as_str().unwrap_or("group").into(),
+            },
+        )
+    } else if r.starts_with("#/tracks/") {
+        // The track the cues sit in (schema 1.12); its captions are among
+        // its children, read like the rest.
+        tree.add(
+            parent,
+            layer,
+            TreeKind::Track {
+                captions: Vec::new(),
+                image: picture_image(item),
+                dpi: None,
+                audio: None,
+                video: None,
+            },
+        )
+    } else if r.starts_with("#/texts/") {
+        let label = item["label"].as_str().unwrap_or("text");
+        if label == "code" || label == "formula" {
+            // Runs of an inline group only: a block code item carries a
+            // caption and footnotes the flat path renders.
+            if !resolve(&item["parent"], root).is_some_and(|p| p["label"] == "inline") {
+                return None;
+            }
+        } else if !TRANSCRIPT_LABELS.contains(&label) {
+            return None;
+        }
+        let f = &item["formatting"];
+        let formatting = f.is_object().then(|| Formatting {
+            bold: f["bold"].as_bool() == Some(true),
+            italic: f["italic"].as_bool() == Some(true),
+            underline: f["underline"].as_bool() == Some(true),
+            strikethrough: f["strikethrough"].as_bool() == Some(true),
+            script: match f["script"].as_str() {
+                Some("sub") => docling_core::Script::Sub,
+                Some("super") => docling_core::Script::Super,
+                _ => docling_core::Script::Baseline,
+            },
+        });
+        let text = item["text"].as_str().unwrap_or("");
+        let orig = item["orig"]
+            .as_str()
+            .filter(|o| *o != text)
+            .map(str::to_string);
+        let id = if label == "code" {
+            tree.add(
+                parent,
+                layer,
+                TreeKind::Code {
+                    text: text.into(),
+                    orig,
+                    language: item["code_language"]
+                        .as_str()
+                        .filter(|l| !l.is_empty() && *l != "unknown")
+                        .map(str::to_string),
+                    formatting,
+                    hyperlink: item["hyperlink"].as_str().map(str::to_string),
+                    captions: Vec::new(),
+                },
+            )
+        } else {
+            tree.add(
+                parent,
+                layer,
+                TreeKind::Text {
+                    label: label.into(),
+                    text: text.into(),
+                    orig,
+                    formatting,
+                    hyperlink: item["hyperlink"].as_str().map(str::to_string),
+                    level: (label == "section_header")
+                        .then(|| item["level"].as_u64().unwrap_or(1).min(100) as u8),
+                    list: (label == "list_item").then(|| ListMeta {
+                        enumerated: item["enumerated"].as_bool().unwrap_or(false),
+                        marker: item["marker"].as_str().unwrap_or("").to_string(),
+                    }),
+                },
+            )
+        };
+        tree.items[id].source = item["source"]
+            .as_array()
+            .and_then(|s| s.iter().find(|x| x["kind"] == "track"))
+            .map(|t| TreeTrack {
+                start_time: t["start_time"].as_f64().unwrap_or(0.0),
+                end_time: t["end_time"].as_f64().unwrap_or(0.0),
+                identifier: t["identifier"].as_str().map(str::to_string),
+                voice: t["voice"].as_str().map(str::to_string),
+            });
+        id
+    } else {
+        return None;
+    };
+    for child in item["children"].as_array().into_iter().flatten() {
+        add_transcript_item(child, root, Some(id), depth + 1, tree, seen)?;
+    }
+    Some(())
 }
 
 /// Escaped item text with docling-core's inline markers applied in order:
 /// bold → italic → strikethrough → hyperlink (underline/script are no-ops in
-/// Markdown).
+/// Markdown), the run's edge whitespace hoisted outside them all and a
+/// whitespace-only run left undecorated (`hoist_decoration_whitespace`, #997).
 fn formatted_text(item: &Value) -> String {
-    let mut res = escape_text(item["text"].as_str().unwrap_or(""));
+    docling_core::inline::hoist(item["text"].as_str().unwrap_or(""), |core| {
+        decorate(core, item)
+    })
+}
+
+fn decorate(text: &str, item: &Value) -> String {
+    let mut res = escape_text(text);
     let fmt = &item["formatting"];
     if fmt["bold"].as_bool() == Some(true) {
         res = format!("**{res}**");
@@ -133,9 +389,20 @@ fn formatted_text(item: &Value) -> String {
     if fmt["italic"].as_bool() == Some(true) {
         res = format!("*{res}*");
     }
+    // The Markdown formatting fallback (#1205): `<u>`, then strikethrough,
+    // then `<sub>`/`<sup>`, docling-core's order.
+    res = docling_core::fallback::underline(res, fmt["underline"].as_bool() == Some(true));
     if fmt["strikethrough"].as_bool() == Some(true) {
         res = format!("~~{res}~~");
     }
+    res = docling_core::fallback::script(
+        res,
+        match fmt["script"].as_str() {
+            Some("sub") => docling_core::Script::Sub,
+            Some("super") => docling_core::Script::Super,
+            _ => docling_core::Script::Baseline,
+        },
+    );
     if let Some(url) = item["hyperlink"].as_str() {
         res = docling_core::hyperlink::markdown_link(&res, url);
     }
@@ -159,6 +426,107 @@ struct WalkGuard {
     cur_page: usize,
     /// Pages a [`Node::PageInfo`] marker was emitted for.
     seen_pages: std::collections::BTreeSet<usize>,
+    /// Refs some table, picture or code item lists in its `footnotes`
+    /// (docling-core#675): rendered by that item, skipped by the walk.
+    claimed_footnotes: std::collections::HashSet<String>,
+    /// Walking a `RichTableCell`'s group (#1231): a table met here is
+    /// flattened to its cells' text, as docling-core's Markdown serializer
+    /// does under `_nested_in_table`, instead of rendered as a padded
+    /// Markdown table — the outer table would pad every row to that already
+    /// padded width again, growing the output ~4× per nesting level.
+    in_table_cell: bool,
+}
+
+/// Rewrite every `{"cref": …}` reference object to `{"$ref": …}`.
+/// serde_json's own recursion limit (128) bounds the depth.
+fn normalize_crefs(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(r) = map.remove("cref") {
+                    map.insert("$ref".into(), r);
+                    return;
+                }
+            }
+            for child in map.values_mut() {
+                normalize_crefs(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_crefs),
+        _ => {}
+    }
+}
+
+/// Every ref a floating item (table, picture, code) lists as a footnote.
+fn claimed_footnotes(root: &Value) -> std::collections::HashSet<String> {
+    ["tables", "pictures", "texts"]
+        .iter()
+        .filter_map(|bucket| root[bucket].as_array())
+        .flatten()
+        .filter_map(|it| it["footnotes"].as_array())
+        .flatten()
+        .filter_map(|r| r["$ref"].as_str().map(String::from))
+        .collect()
+}
+
+/// An item's `footnotes`, each footnote item's plain text escaped (the flat
+/// nodes' convention) — docling-core#675's `serialize_footnotes` prints
+/// `it.text` without the run's formatting. A note whose text lives in its
+/// inline runs — an empty item holding an inline group, JATS's table notes
+/// (docling#4818, #1010) — reads as those runs' Markdown, which docling's
+/// walk prints after the table.
+fn footnotes_of(item: &Value, root: &Value) -> Vec<String> {
+    item["footnotes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| resolve(r, root))
+        .filter(|it| it["content_layer"].as_str() != Some("furniture"))
+        .filter_map(|it| match it["text"].as_str() {
+            Some(t) if !t.is_empty() => Some(escape_text(t)),
+            _ => {
+                let empty = Vec::new();
+                let runs: String = it["children"]
+                    .as_array()
+                    .unwrap_or(&empty)
+                    .iter()
+                    .map(|c| text_of(c, root))
+                    .collect();
+                let runs = runs.trim();
+                (!runs.is_empty()).then(|| runs.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Whether every footnote of `item` is an empty item holding runs (see
+/// [`Table::footnotes_as_runs`]); `false` for a table without notes.
+fn footnotes_are_runs(item: &Value, root: &Value) -> bool {
+    let notes: Vec<&Value> = item["footnotes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| resolve(r, root))
+        .collect();
+    !notes.is_empty()
+        && notes
+            .iter()
+            .all(|n| n["text"].as_str().unwrap_or("").is_empty())
+}
+
+/// A picture's or code item's footnotes as standalone `footnote` items
+/// after it: the flat [`Node::Picture`] / [`Node::Code`] carry no list of
+/// their own, so the Markdown matches docling's (one paragraph each, after
+/// the element) while the JSON re-export loses the item's `footnotes` link —
+/// see `docs/MIGRATION.md`.
+fn push_footnotes(item: &Value, root: &Value, doc: &mut DoclingDocument) {
+    for text in footnotes_of(item, root) {
+        doc.push(Node::LabeledText {
+            label: "footnote".into(),
+            text,
+            href: None,
+        });
+    }
 }
 
 /// The document's `pages` map: `{"1": {"size": {"width", "height"}, …}}`.
@@ -196,7 +564,18 @@ struct Prov {
 }
 
 fn prov_of(item: &Value) -> Option<Prov> {
-    let p = item["prov"].as_array()?.first()?;
+    prov_entry(item["prov"].as_array()?.first()?)
+}
+
+/// Every `prov` entry of an item that reads as one.
+fn provs_of(item: &Value) -> Vec<Prov> {
+    item["prov"]
+        .as_array()
+        .map(|a| a.iter().filter_map(prov_entry).collect())
+        .unwrap_or_default()
+}
+
+fn prov_entry(p: &Value) -> Option<Prov> {
     let page_no = p["page_no"].as_u64()? as usize;
     let b = &p["bbox"];
     let coord = |k: &str| b[k].as_f64().map(|v| v as f32);
@@ -310,7 +689,7 @@ fn grid_location(prov: &Prov, g: &WalkGuard) -> Option<[u16; 4]> {
 const MAX_DEPTH: usize = 256;
 
 fn walk(reference: &Value, root: &Value, level: u8, doc: &mut DoclingDocument, g: &mut WalkGuard) {
-    let key = reference["$ref"].as_str().unwrap_or("");
+    let key = ref_kind(reference);
     if g.depth >= MAX_DEPTH || !g.seen.insert(key.to_string()) {
         return;
     }
@@ -329,12 +708,51 @@ fn walk_inner(
     let Some(item) = resolve(reference, root) else {
         return;
     };
+    let kind = ref_kind(reference);
     if item["content_layer"].as_str() == Some("furniture") {
+        // A furniture text item (a PDF page header / footer, which docling's
+        // PDF pipeline parents to the body) is kept as the furniture
+        // paragraph it is (#1280): Markdown and the chunker leave it out as
+        // before, but the JSON export keeps it — docling round-trips every
+        // item — and with it the input's `#/texts/N` numbering, which the
+        // chunks' `doc_items` refs are mapped onto. Other furniture items
+        // (groups, pictures, tables) are still left out.
+        if kind.starts_with("#/texts/") {
+            let text = item["text"].as_str().unwrap_or("").to_string();
+            let label = item["label"].as_str().unwrap_or("text").to_string();
+            with_prov(item, doc, g, |doc, _| {
+                doc.push(Node::FurnitureText { label, text })
+            });
+        }
         return;
     }
-    let kind = ref_kind(reference);
+    if g.claimed_footnotes.contains(kind) {
+        // A footnote renders with the floating item listing it.
+        return;
+    }
     if kind.starts_with("#/texts/") {
-        text_item(item, root, level, doc, g);
+        // A heading without text of its own over an inline group alone —
+        // docling-core's shape for a heading whose runs carry links or
+        // formatting (docling-core#1019) — is a heading of those runs, as its
+        // Markdown serializer prints it; the group would otherwise land as a
+        // paragraph after an empty (dropped) heading.
+        if let Some(runs) = heading_runs(item, root) {
+            if let Some(first) = item["children"].as_array().and_then(|c| c.first()) {
+                g.seen.insert(ref_kind(first).to_string());
+            }
+            let lvl = match item["label"].as_str() {
+                Some("title") => 1,
+                _ => item["level"].as_u64().unwrap_or(1) as u8 + 1,
+            };
+            with_prov(item, doc, g, |doc, _| {
+                doc.push(Node::Heading {
+                    level: lvl,
+                    text: runs,
+                })
+            });
+        } else {
+            text_item(item, root, level, doc, g);
+        }
         // docling nests a section's content under its heading (and a list
         // item's sub-list under the item), so a text item's `children` are
         // body content too — without this walk a document collapses to its
@@ -348,10 +766,60 @@ fn walk_inner(
     } else if kind.starts_with("#/groups/") {
         group_item(item, root, level, doc, g);
     } else if kind.starts_with("#/tables/") {
+        if g.in_table_cell {
+            // docling-core's `_collect_subtree_text`: the nested table's grid
+            // as one run of text, its rich cells' subtrees included.
+            let text = subtree_text(item, root, &mut g.seen, 0);
+            if !text.is_empty() {
+                doc.push(Node::TextDump(text));
+            }
+            return;
+        }
         with_prov(item, doc, g, |doc, _| table_item(item, root, doc));
     } else if kind.starts_with("#/pictures/") {
         with_prov(item, doc, g, |doc, _| picture_item(item, root, doc));
+    } else if kind.starts_with("#/tracks/") {
+        // A `TrackItem` (schema 1.12, docling-core#940): its cues, read as
+        // the body items they were before it, kept under one track node so
+        // the JSON export writes the track back.
+        let start = doc.nodes.len();
+        for c in item["children"].as_array().into_iter().flatten() {
+            walk(c, root, level, doc, g);
+        }
+        let children = doc.nodes.split_off(start);
+        doc.push(Node::TrackItem {
+            caption: caption_of(item, root),
+            cover: None,
+            audio: None,
+            video: None,
+            children,
+        });
     }
+}
+
+/// The Markdown of the inline group that is the first child of a title or
+/// section header with no text of its own — docling-core's
+/// `get_inline_content_group`; since 2.109 (docling-core#933) the group may
+/// be followed by the section's body children, which stay ordinary content —
+/// or `None` for any other item. A heading line cannot hold a break, so the
+/// runs' (hard) newlines collapse to spaces, as upstream's
+/// `_heading_line_breaks`.
+fn heading_runs(item: &Value, root: &Value) -> Option<String> {
+    if !matches!(item["label"].as_str(), Some("title" | "section_header"))
+        || !item["text"].as_str().unwrap_or("").is_empty()
+    {
+        return None;
+    }
+    let first = item["children"].as_array()?.first()?;
+    if !leading_inline(first, root) {
+        return None;
+    }
+    let runs = inline_text(first, root, 0)
+        .replace("  \n", "\n")
+        .replace('\n', " ")
+        .trim()
+        .to_string();
+    (!runs.is_empty()).then_some(runs)
 }
 
 /// Run `push` for an item and attach the item's provenance (#899) to the
@@ -378,9 +846,36 @@ fn with_prov(
 }
 
 fn text_item(item: &Value, root: &Value, level: u8, doc: &mut DoclingDocument, g: &mut WalkGuard) {
+    let start = doc.nodes.len();
     with_prov(item, doc, g, |doc, location| {
         text_node(item, root, level, doc, location)
     });
+    if doc.nodes.len() > start && item["label"].as_str() != Some("list_item") {
+        push_continuations(item, doc, g);
+    }
+}
+
+/// A text item's further `prov` entries — docling's merged paragraph, one
+/// per fragment, each with its `charspan` (#1207) — as continuation markers
+/// right after the item: the JSON export writes them back as read, and
+/// DocLang splits the item into threaded fragments. A list item's are left
+/// out (docling-core threads a list, not its items).
+fn push_continuations(item: &Value, doc: &mut DoclingDocument, g: &WalkGuard) {
+    let provs = provs_of(item);
+    for pair in provs.windows(2) {
+        let (prev, p) = (&pair[0], &pair[1]);
+        doc.push(Node::ProvContinuation {
+            location: grid_location(p, g).unwrap_or([0; 4]),
+            prev_end: prev.charspan[1],
+            span: p.charspan,
+            page_skip: 0,
+            exact: Some(docling_core::ContinuationProv {
+                page_no: p.page_no,
+                bbox: p.bbox,
+                bottom_left: p.bottom_left,
+            }),
+        });
+    }
 }
 
 fn text_node(
@@ -392,11 +887,15 @@ fn text_node(
 ) {
     let label = item["label"].as_str().unwrap_or("text");
     // docling does not serialize empty text items (an undecoded formula is the
-    // one exception — it becomes a placeholder comment).
+    // one exception — its Markdown prints a placeholder; the node stays a
+    // formula with its `orig` and place, #1120, so a JSON read back writes
+    // the item it read).
     if item["text"].as_str().unwrap_or("").is_empty() {
         if label == "formula" {
-            doc.push(Node::Paragraph {
-                text: "<!-- formula-not-decoded -->".into(),
+            doc.push(Node::Formula {
+                latex: String::new(),
+                orig: item["orig"].as_str().unwrap_or("").to_string(),
+                location,
             });
         }
         return;
@@ -425,6 +924,9 @@ fn text_node(
                 orig: None,
                 pretty: None,
             });
+            // docling-core#675: the footnotes come right after the code,
+            // ahead of its trailing captions.
+            push_footnotes(item, root, doc);
             // A `CodeItem` is docling's only *floating* text item, and the
             // text serializer appends a floating item's captions **after** its
             // own text — the opposite of a picture or a table, which lead with
@@ -441,6 +943,7 @@ fn text_node(
             level,
             marker: None,
             location,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
@@ -468,8 +971,29 @@ fn text_node(
                 doc.push(Node::Caption { text, href: None });
             }
         }
-        _ => doc.push(Node::Paragraph { text }), // text, paragraph, footnote, …
+        // text, paragraph, footnote, … A linked one keeps its link as the
+        // item's `hyperlink` (#1014), not as `[x](url)` baked into its text —
+        // which the HTML export then printed literally. The Markdown is the
+        // same `[x](url)` either way (`Node::labeled_as_paragraph`). A
+        // formatted link stays a paragraph: the node has no formatting.
+        _ => match item["hyperlink"].as_str() {
+            Some(url) if !has_formatting(item) => doc.push(Node::LabeledText {
+                label: label.to_string(),
+                text: escape_text(item["text"].as_str().unwrap_or("")),
+                href: Some(url.to_string()),
+            }),
+            _ => doc.push(Node::Paragraph { text }),
+        },
     }
+}
+
+/// Whether bold, italic or strikethrough — what [`formatted_text`] marks
+/// up — is set on the item.
+fn has_formatting(item: &Value) -> bool {
+    let fmt = &item["formatting"];
+    ["bold", "italic", "strikethrough"]
+        .iter()
+        .any(|k| fmt[*k].as_bool() == Some(true))
 }
 
 fn group_item(item: &Value, root: &Value, level: u8, doc: &mut DoclingDocument, g: &mut WalkGuard) {
@@ -479,12 +1003,11 @@ fn group_item(item: &Value, root: &Value, level: u8, doc: &mut DoclingDocument, 
     match label {
         "list" | "ordered_list" => list_group(children, root, level, doc, g),
         "inline" => {
-            // An inline group is one line: serialize each child and join with " ".
-            let joined = children
-                .iter()
-                .map(|c| text_of(c, root))
-                .collect::<Vec<_>>()
-                .join(" ");
+            // An inline group is one line: its runs carry their own
+            // whitespace (schema 1.11.0, #997) and are concatenated as they
+            // are; an older document's were migrated on load.
+            let joined: String = children.iter().map(|c| text_of(c, root)).collect();
+            let joined = joined.trim().to_string();
             if !joined.is_empty() {
                 doc.push(Node::Paragraph { text: joined });
             }
@@ -571,11 +1094,73 @@ fn list_group(
         let Some(item) = resolve(c, root) else {
             continue;
         };
+        let checkbox = match item["label"].as_str() {
+            Some("checkbox_selected") => Some("[x]"),
+            Some("checkbox_unselected") => Some("[ ]"),
+            _ => None,
+        };
+        if let Some(mark) = checkbox {
+            // A checkbox in a list group (a Box Note check list, #1033) is a
+            // line of the list: `- [x] text`, the next item right below it.
+            if !g.seen.insert(kind.to_string()) {
+                continue;
+            }
+            let body = formatted_text(item);
+            doc.push(Node::ListItem {
+                ordered: false,
+                number: pos as u64 + 1,
+                first_in_list: first,
+                text: format!("{mark} {body}"),
+                level,
+                marker: None,
+                location: None,
+                split: None,
+                dclx: None,
+                href: None,
+                layer: None,
+            });
+            first = false;
+            if let Some(sub) = item["children"].as_array() {
+                for s in sub {
+                    walk(s, root, level + 1, doc, g);
+                }
+            }
+            continue;
+        }
         if item["label"].as_str() != Some("list_item") {
+            // Not a list line: an ordinary body item that sits in the group.
+            // docling's DOCX backend does not close a list for a heading
+            // (`_handle_text_elements` excludes Title/Heading from the close
+            // branch), so a Word-numbered heading right after a list lands
+            // in the list group — its subheadings and body under it — and
+            // docling-core's serializer still prints it. Dropping it lost
+            // the section in the JSON round trip (#1090). A list item after
+            // it opens a new list.
+            walk(c, root, level, doc, g);
+            first = true;
             continue;
         }
         let position = pos as u64 + 1;
-        let body = formatted_text(item);
+        let sub = item["children"].as_array().map_or(&[][..], Vec::as_slice);
+        // The item's leading inline content — the inline groups opening its
+        // children (a Box Note list item's second paragraph,
+        // #1033) — continues the item's own line, as docling-core's list
+        // serializer prints it (`- Intro more **x** y`).
+        let lead = sub.iter().take_while(|s| leading_inline(s, root)).count();
+        let mut body = formatted_text(item);
+        for s in &sub[..lead] {
+            if !g.seen.insert(ref_kind(s).to_string()) {
+                continue;
+            }
+            let more = text_of(s, root);
+            let more = more.trim();
+            if !more.is_empty() {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(more);
+            }
+        }
         let (ordered, number, text) = match marker_of(item) {
             Marker::Verbatim(Some(n)) => (true, n, body),
             Marker::Verbatim(None) => (false, position, body),
@@ -589,8 +1174,17 @@ fn list_group(
             }
             Marker::FromGroup => (enumerated_group, position, body),
         };
+        // Only an item that *continues* a list holds back the page marker
+        // (`enter_page`): the first item of a list group — a list after
+        // another one ending the previous page (#1280), with or without
+        // furniture between them — opens its own list either way, so its
+        // page and box are kept. The first item of a nested list stays held
+        // back: a marker between it and its parent item would cut the
+        // nesting.
+        let continues = !first
+            || matches!(doc.nodes.last(), Some(Node::ListItem { level: l, .. }) if *l < level);
         let location = prov_of(item)
-            .filter(|p| enter_page(p.page_no, true, doc, g))
+            .filter(|p| enter_page(p.page_no, continues, doc, g))
             .and_then(|p| grid_location(&p, g));
         doc.push(Node::ListItem {
             ordered,
@@ -600,17 +1194,129 @@ fn list_group(
             level,
             marker: None,
             location,
+            split: None,
             dclx: None,
             href: None,
             layer: None,
         });
         first = false;
-        if let Some(sub) = item["children"].as_array() {
-            for s in sub {
-                walk(s, root, level + 1, doc, g);
-            }
+        for s in &sub[lead..] {
+            walk(s, root, level + 1, doc, g);
         }
     }
+}
+
+/// Whether a list item's child is inline content its line takes in: an
+/// `inline` group (upstream's `test_list_item_text_keeps_boundary_before_rich_paragraph`).
+fn leading_inline(reference: &Value, root: &Value) -> bool {
+    ref_kind(reference).starts_with("#/groups/")
+        && resolve(reference, root).is_some_and(|c| c["label"].as_str() == Some("inline"))
+}
+
+/// A `RichTableCell`'s Markdown: docling-core serializes the group its `ref`
+/// points at — the cell's blocks, blank-line separated — and a table cell
+/// holds one line, so each newline becomes a space (`1\n\n*primary*` →
+/// `1  *primary*`, a Box Note cell, #1033). `None` for a plain cell, or a
+/// rich one whose group renders nothing.
+fn rich_cell_markdown(cell: &Value, root: &Value) -> Option<String> {
+    let group = cell
+        .get("ref")
+        .filter(|r| ref_kind(r).starts_with("#/groups/"))?;
+    let mut sub = DoclingDocument::new("cell");
+    let mut guard = WalkGuard {
+        in_table_cell: true,
+        ..WalkGuard::default()
+    };
+    walk(group, root, 0, &mut sub, &mut guard);
+    let md = sub.export_to_markdown();
+    let md = md.trim();
+    (!md.is_empty()).then(|| md.replace('\n', " "))
+}
+
+/// A table's `RichTableCell`s keyed by their anchor: the `ref` sits on
+/// `table_cells` only (the derived `grid` shows plain cells).
+fn rich_cells(item: &Value) -> std::collections::HashMap<(u64, u64), &Value> {
+    item["data"]["table_cells"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|c| c.get("ref").is_some())
+        .filter_map(|c| {
+            Some((
+                (
+                    c["start_row_offset_idx"].as_u64()?,
+                    c["start_col_offset_idx"].as_u64()?,
+                ),
+                c,
+            ))
+        })
+        .collect()
+}
+
+/// docling-core's `_collect_subtree_text` (#1231): every text of an item's
+/// subtree joined with spaces (an inline group's runs concatenated as they
+/// are), a table contributing its grid cells — a rich cell's group once per
+/// anchor, not once per spanned slot. `seen` is the walk's visited set, so
+/// the flattened items are neither rendered again nor followed round a cycle;
+/// [`MAX_DEPTH`] bounds the recursion.
+fn subtree_text(
+    item: &Value,
+    root: &Value,
+    seen: &mut std::collections::HashSet<String>,
+    depth: usize,
+) -> String {
+    if depth >= MAX_DEPTH || item["content_layer"].as_str() == Some("furniture") {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let child = |reference: &Value, seen: &mut std::collections::HashSet<String>| {
+        let key = ref_kind(reference);
+        if !seen.insert(key.to_string()) {
+            return String::new();
+        }
+        resolve(reference, root)
+            .map_or_else(String::new, |c| subtree_text(c, root, seen, depth + 1))
+    };
+    let is_table = item["self_ref"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("#/tables/"))
+        || item["data"]["grid"].is_array();
+    if is_table {
+        let rich = rich_cells(item);
+        let mut done = std::collections::HashSet::new();
+        for row in item["data"]["grid"].as_array().into_iter().flatten() {
+            for cell in row.as_array().into_iter().flatten() {
+                let anchor = (
+                    cell["start_row_offset_idx"].as_u64().unwrap_or(u64::MAX),
+                    cell["start_col_offset_idx"].as_u64().unwrap_or(u64::MAX),
+                );
+                let text = match rich.get(&anchor).and_then(|rc| rc.get("ref")) {
+                    Some(r) if done.insert(anchor) => child(r, seen),
+                    Some(_) => continue,
+                    None => cell["text"].as_str().unwrap_or("").to_string(),
+                };
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+        }
+        return parts.join(" ");
+    }
+    if let Some(text) = item["text"].as_str().filter(|t| !t.is_empty()) {
+        parts.push(text.to_string());
+    }
+    for c in item["children"].as_array().into_iter().flatten() {
+        let text = child(c, seen);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    let sep = if item["label"].as_str() == Some("inline") {
+        ""
+    } else {
+        " "
+    };
+    parts.join(sep)
 }
 
 fn table_item(item: &Value, root: &Value, doc: &mut DoclingDocument) {
@@ -619,6 +1325,15 @@ fn table_item(item: &Value, root: &Value, doc: &mut DoclingDocument) {
     // triplet serialization see docling's header/span structure, not just the
     // flattened text grid.
     let mut structure = docling_core::TableStructure::default();
+    // Whether the file states the header flags at all — docling's export
+    // writes `column_header` on every cell, so all-`false` means "no header"
+    // (#1042), not "unknown".
+    let mut declares_headers = false;
+    let rich = rich_cells(item);
+    // A spanning rich cell repeats in every grid slot it covers: render its
+    // group once per anchor (docling-core's `rich_texts`), not once per slot.
+    let mut rich_md: std::collections::HashMap<(u64, u64), Option<String>> =
+        std::collections::HashMap::new();
     if let Some(grid) = item["data"]["grid"].as_array() {
         for (r, row) in grid.iter().enumerate() {
             let Some(cells) = row.as_array() else {
@@ -627,7 +1342,20 @@ fn table_item(item: &Value, root: &Value, doc: &mut DoclingDocument) {
             rows.push(
                 cells
                     .iter()
-                    .map(|cell| cell["text"].as_str().unwrap_or("").to_string())
+                    .map(|cell| {
+                        let anchor = (
+                            cell["start_row_offset_idx"].as_u64().unwrap_or(u64::MAX),
+                            cell["start_col_offset_idx"].as_u64().unwrap_or(u64::MAX),
+                        );
+                        rich.get(&anchor)
+                            .and_then(|rc| {
+                                rich_md
+                                    .entry(anchor)
+                                    .or_insert_with(|| rich_cell_markdown(rc, root))
+                                    .clone()
+                            })
+                            .unwrap_or_else(|| cell["text"].as_str().unwrap_or("").to_string())
+                    })
                     .collect::<Vec<_>>(),
             );
             // A spanning cell is repeated at each grid position it covers; its
@@ -635,6 +1363,7 @@ fn table_item(item: &Value, root: &Value, doc: &mut DoclingDocument) {
             let past = |cell: &Value, key: &str, idx: usize| {
                 cell[key].as_u64().is_some_and(|v| (v as usize) < idx)
             };
+            declares_headers |= cells.iter().any(|c| c["column_header"].is_boolean());
             structure
                 .col_header
                 .push(flags(cells, |c| c["column_header"].as_bool() == Some(true)));
@@ -654,7 +1383,13 @@ fn table_item(item: &Value, root: &Value, doc: &mut DoclingDocument) {
                 .push(flags(cells, |c| past(c, "start_row_offset_idx", r)));
         }
     }
-    if !rows.is_empty() {
+    // A table without cells is still kept for its caption or its notes
+    // (docling-core#897's `test_table_with_only_footnotes`: the LaTeX float
+    // and the Markdown carry them); one with neither renders nothing.
+    let keep = !rows.is_empty()
+        || caption_of(item, root).is_some()
+        || !footnotes_of(item, root).is_empty();
+    if keep {
         let has_structure = structure.col_header.iter().flatten().any(|&b| b)
             || structure.row_header.iter().flatten().any(|&b| b)
             || structure.col_continuation.iter().flatten().any(|&b| b)
@@ -662,12 +1397,24 @@ fn table_item(item: &Value, root: &Value, doc: &mut DoclingDocument) {
         doc.push(Node::Table(Table {
             rows,
             location: None,
-            structure: has_structure.then_some(structure),
+            // Stated flags are kept even when every one is `false`: `None`
+            // makes `Table::derive_cells` promote row 0 to the header the
+            // file says it is not, and the reloaded document chunks
+            // differently from the one exported (#1042). A JSON without the
+            // keys keeps `None` and the row-0 default.
+            structure: (has_structure || declares_headers).then_some(structure),
             cell_blocks: None,
             cells: None,
             caption: caption_of(item, root),
             caption_parent: caption_parent_of(item, root),
             caption_location: None,
+            footnotes: footnotes_of(item, root),
+            // Notes that are empty items over inline groups (a JATS table's,
+            // docling#4818) are written after the table in LaTeX, as
+            // docling-core's walk does; a note with text goes in the float.
+            footnotes_as_runs: footnotes_are_runs(item, root),
+            // A table of contents keeps its label through the round trip.
+            document_index: item["label"].as_str() == Some("document_index"),
         }));
     }
 }
@@ -687,6 +1434,7 @@ fn picture_item(item: &Value, root: &Value, doc: &mut DoclingDocument) {
         classification: picture_classification(item),
         description: picture_description(item),
     });
+    push_footnotes(item, root, doc);
 }
 
 /// The picture's description (#975): docling's `meta.description`
@@ -754,11 +1502,11 @@ fn picture_classification(item: &Value) -> Option<Vec<docling_core::PictureClass
 /// order — or, anywhere else, docling's `add_text` default, the body.
 fn caption_parent_of(item: &Value, root: &Value) -> CaptionParent {
     let cap = &item["captions"][0];
-    let Some(cap_ref) = cap["$ref"].as_str() else {
+    let Some(cap_ref) = ref_str(cap) else {
         return CaptionParent::Body;
     };
     let cap_parent = resolve(cap, root)
-        .and_then(|c| c["parent"]["$ref"].as_str())
+        .and_then(|c| ref_str(&c["parent"]))
         .unwrap_or("#/body");
     let self_ref = item["self_ref"].as_str().unwrap_or("");
     let item_parent = &item["parent"];
@@ -770,7 +1518,7 @@ fn caption_parent_of(item: &Value, root: &Value) -> CaptionParent {
                 .get("children")?
                 .as_array()?
                 .iter()
-                .position(|c| c["$ref"] == r)
+                .position(|c| ref_str(c) == Some(r))
         };
         match (pos(cap_ref), pos(self_ref)) {
             (Some(c), Some(i)) if c > i => CaptionParent::ContainerAfter,
@@ -895,15 +1643,17 @@ fn caption_is_claimed(item: &Value, root: &Value) -> bool {
     let Some(me) = item["self_ref"].as_str() else {
         return false;
     };
-    ["tables", "pictures", "texts"].iter().any(|bucket| {
-        root[bucket].as_array().is_some_and(|items| {
-            items.iter().any(|it| {
-                it["captions"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|c| c["$ref"].as_str() == Some(me)))
+    ["tables", "pictures", "texts", "tracks"]
+        .iter()
+        .any(|bucket| {
+            root[bucket].as_array().is_some_and(|items| {
+                items.iter().any(|it| {
+                    it["captions"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|c| ref_str(c) == Some(me)))
+                })
             })
         })
-    })
 }
 
 /// An item's `captions` (refs into `texts`), joined as docling-core joins them
@@ -925,6 +1675,81 @@ mod tests {
     use super::*;
     use crate::format::InputFormat;
 
+    /// #1231: tables nested in rich table cells read back flattened, as
+    /// docling-core's Markdown serializer does (`_collect_subtree_text`),
+    /// not as padded Markdown tables re-padded by every enclosing table — the
+    /// read-back grew ~4× per level (2 MB of Markdown for seven 3×3 levels)
+    /// and the hybrid chunker stalled on the giant cell.
+    #[test]
+    fn nested_rich_cell_tables_read_back_flattened() {
+        fn nested_html(depth: usize) -> String {
+            let mut inner = "<p>Leaf cell text.</p>".to_string();
+            for d in 1..=depth {
+                inner = format!(
+                    "<table><tr><td>L{d}A</td><td>{inner}</td><td>L{d}C</td></tr>\
+                     <tr><td>R{d}1</td><td>R{d}2</td><td>R{d}3</td></tr></table>"
+                );
+            }
+            format!("<!doctype html><html><body>{inner}</body></html>")
+        }
+        let html = nested_html(8);
+        let src = SourceDocument::from_bytes("n.html", InputFormat::Html, html.into_bytes());
+        let json = crate::backend::HtmlBackend
+            .convert(&src)
+            .unwrap()
+            .export_to_json();
+        assert!(
+            json.contains("\"ref\""),
+            "the HTML table must carry rich cells"
+        );
+        let out = md(&json);
+        assert!(out.len() < 2_000, "read-back grew to {} bytes", out.len());
+        // The outer table stays a table; the nested ones are one text run
+        // inside its middle cell, every level's cells in grid order.
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(
+            out.starts_with(
+                "| L8A   | L7A L6A L5A L4A L3A L2A L1A Leaf cell text. L1C R11 R12 R13 L2C \
+                 R21 R22 R23 L3C R31 R32 R33 L4C R41 R42 R43 L5C R51 R52 R53 L6C R61 R62 \
+                 R63 L7C R71 R72 R73   | L8C   |\n"
+            ),
+            "{out}"
+        );
+    }
+
+    /// #1289 K11 (docling-core#933, 2.109): a section header with no text
+    /// whose first child is an inline group is a rich heading even when its
+    /// section body follows the group — it used to print an empty heading
+    /// and the runs as a paragraph. Expected Markdown and chunk heading are
+    /// docling-core 2.109's for the same document.
+    #[test]
+    fn rich_heading_with_section_children() {
+        let json = r##"{"schema_name":"DoclingDocument","version":"1.12.0","name":"t",
+            "body":{"self_ref":"#/body","children":[{"$ref":"#/texts/0"}],"content_layer":"body","label":"unspecified"},
+            "groups":[{"self_ref":"#/groups/0","parent":{"$ref":"#/texts/0"},"children":[{"$ref":"#/texts/1"},{"$ref":"#/texts/2"}],"content_layer":"body","label":"inline","name":"group"}],
+            "texts":[
+              {"self_ref":"#/texts/0","parent":{"$ref":"#/body"},"children":[{"$ref":"#/groups/0"},{"$ref":"#/texts/3"}],"content_layer":"body","label":"section_header","level":1,"text":"","orig":"","prov":[]},
+              {"self_ref":"#/texts/1","parent":{"$ref":"#/groups/0"},"children":[],"content_layer":"body","label":"text","text":"Rich","orig":"Rich","prov":[],"formatting":{"bold":true,"italic":false,"underline":false,"strikethrough":false,"script":"baseline"}},
+              {"self_ref":"#/texts/2","parent":{"$ref":"#/groups/0"},"children":[],"content_layer":"body","label":"text","text":"heading","orig":"heading","prov":[]},
+              {"self_ref":"#/texts/3","parent":{"$ref":"#/texts/0"},"children":[],"content_layer":"body","label":"text","text":"Body.","orig":"Body.","prov":[]}],
+            "pictures":[],"tables":[],"key_value_items":[],"form_items":[],"pages":{}}"##;
+        assert_eq!(md(json).trim_end(), "## **Rich**heading\n\nBody.");
+        let doc = DoclingJsonBackend
+            .convert(&SourceDocument::from_bytes(
+                "t.json",
+                InputFormat::JsonDocling,
+                json.as_bytes().to_vec(),
+            ))
+            .unwrap();
+        let chunks = docling_core::chunker::HierarchicalChunker.chunk(&doc);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            chunks[0].headings,
+            Some(vec!["**Rich**heading".to_string()])
+        );
+        assert_eq!(chunks[0].text, "Body.");
+    }
+
     fn md(json: &str) -> String {
         DoclingJsonBackend
             .convert(&SourceDocument::from_bytes(
@@ -934,6 +1759,143 @@ mod tests {
             ))
             .unwrap()
             .export_to_markdown()
+    }
+
+    /// #1120: an undecoded formula item (`text` empty, `orig` the raw glyph
+    /// text) read from docling JSON stays a formula — the Markdown prints the
+    /// placeholder, and a JSON written back has the item with its label,
+    /// `orig` and `prov`, not a `text` item holding the placeholder.
+    #[test]
+    fn an_undecoded_formula_item_survives_a_json_round_trip() {
+        let json = r##"{"schema_name":"DoclingDocument","version":"1.10.0","name":"t",
+          "body":{"self_ref":"#/body","children":[{"$ref":"#/texts/0"},{"$ref":"#/texts/1"}],
+                  "content_layer":"body","name":"_root_","label":"unspecified"},
+          "groups":[],"pictures":[],"tables":[],"key_value_items":[],"form_items":[],
+          "texts":[
+            {"self_ref":"#/texts/0","parent":{"$ref":"#/body"},"children":[],"content_layer":"body",
+             "label":"text","prov":[],"orig":"Before.","text":"Before."},
+            {"self_ref":"#/texts/1","parent":{"$ref":"#/body"},"children":[],"content_layer":"body",
+             "label":"formula","orig":"mf (y) = ∫ U p(y | u)f(u) dµ(u)","text":"",
+             "prov":[{"page_no":1,"bbox":{"l":193.0,"t":416.0,"r":523.0,"b":388.0,
+                      "coord_origin":"BOTTOMLEFT"},"charspan":[0,31]}]}],
+          "pages":{"1":{"size":{"width":612.0,"height":792.0},"page_no":1}}}"##;
+        assert_eq!(md(json).trim(), "Before.\n\n<!-- formula-not-decoded -->");
+        let doc = DoclingJsonBackend
+            .convert(&SourceDocument::from_bytes(
+                "t.json",
+                InputFormat::JsonDocling,
+                json.as_bytes().to_vec(),
+            ))
+            .unwrap();
+        let out = doc.export_to_json_value();
+        let item = out["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["label"] == "formula")
+            .expect("the formula item");
+        assert_eq!(item["text"], "");
+        assert_eq!(item["orig"], "mf (y) = ∫ U p(y | u)f(u) dµ(u)");
+        assert_eq!(item["prov"][0]["page_no"], 1);
+        assert!(out["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| !t["text"].as_str().unwrap().contains("formula-not-decoded")));
+    }
+
+    /// #1009 / #1014: upstream's `table_footnotes_496.json` shape — `cref`
+    /// references, a table whose two `footnote` texts it lists in
+    /// `footnotes`. Expected output is docling-core 2.106's
+    /// `export_to_markdown()` / `export_to_html()` / `HierarchicalChunker`.
+    #[test]
+    fn table_footnotes_read_from_cref_references() {
+        let json = r##"{"schema_name":"DoclingDocument","version":"1.10.0","name":"t",
+          "body":{"self_ref":"#/body","children":[{"cref":"#/texts/0"},{"cref":"#/tables/0"},{"cref":"#/texts/3"}],
+                  "content_layer":"body","name":"_root_","label":"unspecified"},
+          "groups":[],"pictures":[],
+          "texts":[
+            {"self_ref":"#/texts/0","parent":{"cref":"#/body"},"children":[],"content_layer":"body","label":"text","prov":[],"orig":"Before.","text":"Before."},
+            {"self_ref":"#/texts/1","parent":{"cref":"#/tables/0"},"children":[],"content_layer":"body","label":"footnote","prov":[],"orig":"*Note: 'Pending' awaits review.","text":"*Note: 'Pending' awaits review."},
+            {"self_ref":"#/texts/2","parent":{"cref":"#/tables/0"},"children":[],"content_layer":"body","label":"footnote","prov":[],"orig":"**Note: a_b.","text":"**Note: a_b."},
+            {"self_ref":"#/texts/3","parent":{"cref":"#/body"},"children":[],"content_layer":"body","label":"text","prov":[],"orig":"After.","text":"After."}],
+          "tables":[{"self_ref":"#/tables/0","parent":{"cref":"#/body"},"children":[{"cref":"#/texts/1"},{"cref":"#/texts/2"}],
+            "content_layer":"body","label":"table","prov":[],"captions":[],"references":[],
+            "footnotes":[{"cref":"#/texts/1"},{"cref":"#/texts/2"}],
+            "data":{"num_rows":2,"num_cols":2,"table_cells":[
+              {"text":"ID","row_span":1,"col_span":1,"start_row_offset_idx":0,"end_row_offset_idx":1,"start_col_offset_idx":0,"end_col_offset_idx":1,"column_header":true,"row_header":false},
+              {"text":"Status","row_span":1,"col_span":1,"start_row_offset_idx":0,"end_row_offset_idx":1,"start_col_offset_idx":1,"end_col_offset_idx":2,"column_header":true,"row_header":false},
+              {"text":"1","row_span":1,"col_span":1,"start_row_offset_idx":1,"end_row_offset_idx":2,"start_col_offset_idx":0,"end_col_offset_idx":1,"column_header":false,"row_header":false},
+              {"text":"Pending*","row_span":1,"col_span":1,"start_row_offset_idx":1,"end_row_offset_idx":2,"start_col_offset_idx":1,"end_col_offset_idx":2,"column_header":false,"row_header":false}],"grid":[
+              [{"text":"ID","start_row_offset_idx":0,"end_row_offset_idx":1,"start_col_offset_idx":0,"end_col_offset_idx":1,"column_header":true,"row_header":false},
+               {"text":"Status","start_row_offset_idx":0,"end_row_offset_idx":1,"start_col_offset_idx":1,"end_col_offset_idx":2,"column_header":true,"row_header":false}],
+              [{"text":"1","start_row_offset_idx":1,"end_row_offset_idx":2,"start_col_offset_idx":0,"end_col_offset_idx":1,"column_header":false,"row_header":false},
+               {"text":"Pending*","start_row_offset_idx":1,"end_row_offset_idx":2,"start_col_offset_idx":1,"end_col_offset_idx":2,"column_header":false,"row_header":false}]]}}],
+          "key_value_items":[],"form_items":[],"pages":{}}"##;
+        let doc = DoclingJsonBackend
+            .convert(&SourceDocument::from_bytes(
+                "t.json",
+                InputFormat::JsonDocling,
+                json.as_bytes().to_vec(),
+            ))
+            .unwrap();
+        assert_eq!(
+            doc.export_to_markdown(),
+            "Before.\n\n|   ID | Status   |\n|------|----------|\n|    1 | Pending* |\n\n\
+             *Note: 'Pending' awaits review.\n\n**Note: a\\_b.\n\nAfter.\n"
+        );
+        let html = doc.export_to_html();
+        assert!(
+            html.contains(
+                "</table><div class=\"footnote\">*Note: &#x27;Pending&#x27; awaits review.</div>\
+                 <div class=\"footnote\">**Note: a_b.</div>\n<p>After.</p>"
+            ),
+            "{html}"
+        );
+        // The JSON re-export keeps the footnotes on the table.
+        let v: Value = serde_json::from_str(&doc.export_to_json()).unwrap();
+        assert_eq!(v["tables"][0]["footnotes"][1]["$ref"], "#/texts/2");
+        assert_eq!(v["texts"][2]["label"], "footnote");
+        assert_eq!(v["texts"][2]["parent"]["$ref"], "#/tables/0");
+        // The table's chunk ends with its notes and lists them.
+        let chunks = docling_core::chunker::HierarchicalChunker.chunk(&doc);
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        assert_eq!(
+            chunks[1].text,
+            "1, Status = Pending*\n\n*Note: 'Pending' awaits review.\n\n**Note: a_b."
+        );
+        let refs: Vec<&str> = chunks[1]
+            .doc_items
+            .iter()
+            .map(|i| i.self_ref.as_str())
+            .collect();
+        assert_eq!(refs, ["#/tables/0", "#/texts/1", "#/texts/2"]);
+        assert_eq!(chunks[2].doc_items[0].self_ref, "#/texts/3");
+    }
+
+    /// #1009: a picture's and a code item's footnotes print after the
+    /// element (and before the code's trailing caption) — docling-core
+    /// 2.106's Markdown; a footnote some item lists is not printed again
+    /// where the body walk meets it.
+    #[test]
+    fn picture_and_code_footnotes_follow_the_element() {
+        let json = r##"{"schema_name":"DoclingDocument","name":"t",
+          "body":{"self_ref":"#/body","children":[{"$ref":"#/pictures/0"},{"$ref":"#/texts/1"},{"$ref":"#/texts/2"},{"$ref":"#/texts/0"}],"label":"unspecified"},
+          "groups":[],"tables":[],
+          "texts":[
+            {"self_ref":"#/texts/0","parent":{"$ref":"#/body"},"children":[],"content_layer":"body","label":"footnote","text":"Source: a & b"},
+            {"self_ref":"#/texts/1","parent":{"$ref":"#/body"},"children":[],"content_layer":"body","label":"caption","text":"Figure 1"},
+            {"self_ref":"#/texts/2","parent":{"$ref":"#/body"},"children":[{"$ref":"#/texts/3"},{"$ref":"#/texts/4"}],"content_layer":"body","label":"code","text":"x = 1",
+             "captions":[{"$ref":"#/texts/3"}],"footnotes":[{"$ref":"#/texts/4"}],"code_language":"unknown"},
+            {"self_ref":"#/texts/3","parent":{"$ref":"#/texts/2"},"children":[],"content_layer":"body","label":"caption","text":"Listing 1"},
+            {"self_ref":"#/texts/4","parent":{"$ref":"#/texts/2"},"children":[],"content_layer":"body","label":"footnote","text":"Runs in O(1)."}],
+          "pictures":[{"self_ref":"#/pictures/0","parent":{"$ref":"#/body"},"children":[],"content_layer":"body","label":"picture",
+             "captions":[{"$ref":"#/texts/1"}],"footnotes":[{"$ref":"#/texts/0"}],"annotations":[]}]}"##;
+        assert_eq!(
+            md(json),
+            "Figure 1\n\n<!-- image -->\n\nSource: a &amp; b\n\n```\nx = 1\n```\n\n\
+             Runs in O(1).\n\nListing 1\n"
+        );
     }
 
     /// A `children` reference back to an ancestor, a chain of thousands of
@@ -1517,6 +2479,119 @@ mod tests {
         );
     }
 
+    /// #1090: docling's DOCX export of a Word-numbered heading right after a
+    /// bullet list — the heading (and its subheading) inside the list group,
+    /// exactly as docling 2.150 writes it. Read back, the section survives
+    /// and a list item after it opens a new list.
+    #[test]
+    fn a_heading_inside_a_list_group_is_kept() {
+        let json = r##"{
+          "name": "n",
+          "body": {"children": [{"$ref":"#/groups/0"},{"$ref":"#/texts/1"},
+                                {"$ref":"#/groups/1"},{"$ref":"#/texts/5"}]},
+          "groups": [
+            {"self_ref":"#/groups/0","parent":{"$ref":"#/body"},"label":"section","name":"header-0",
+             "children":[{"$ref":"#/texts/0"}]},
+            {"self_ref":"#/groups/1","parent":{"$ref":"#/body"},"label":"list","name":"list",
+             "children":[{"$ref":"#/texts/2"},{"$ref":"#/texts/3"},{"$ref":"#/texts/6"}]}
+          ],
+          "texts": [
+            {"self_ref":"#/texts/0","label":"section_header","level":1,"text":"1 First","children":[]},
+            {"self_ref":"#/texts/1","label":"text","text":"Body.","children":[]},
+            {"self_ref":"#/texts/2","label":"list_item","text":"A bullet item.","marker":"","enumerated":false,"children":[]},
+            {"self_ref":"#/texts/3","label":"section_header","level":1,"text":"2 Second",
+             "children":[{"$ref":"#/texts/4"}]},
+            {"self_ref":"#/texts/4","label":"section_header","level":2,"text":"2.1 Sub","children":[]},
+            {"self_ref":"#/texts/5","label":"text","text":"Body of sub.","children":[]},
+            {"self_ref":"#/texts/6","label":"list_item","text":"Later item.","marker":"","enumerated":false,"children":[]}
+          ],
+          "tables": [], "pictures": []
+        }"##;
+        assert_eq!(
+            md(json),
+            "## 1 First\n\nBody.\n\n- A bullet item.\n\n## 2 Second\n\n### 2.1 Sub\n\n\
+             - Later item.\n\nBody of sub.\n"
+        );
+    }
+
+    /// #1090, end to end: a DOCX whose numbered heading follows a bullet
+    /// list reads back from its own docling JSON with the same Markdown —
+    /// and so the same heading path for the chunker — as converted directly.
+    #[test]
+    fn docx_numbered_heading_after_list_survives_the_json_round_trip() {
+        use std::io::Write;
+        const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let p = |text: &str, style: Option<&str>, num: Option<(u8, u8)>| {
+            let mut ppr = String::new();
+            if let Some(s) = style {
+                ppr.push_str(&format!(r#"<w:pStyle w:val="{s}"/>"#));
+            }
+            if let Some((id, lvl)) = num {
+                ppr.push_str(&format!(
+                    r#"<w:numPr><w:ilvl w:val="{lvl}"/><w:numId w:val="{id}"/></w:numPr>"#
+                ));
+            }
+            format!(r#"<w:p><w:pPr>{ppr}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
+        };
+        let body = [
+            p("First", Some("Heading1"), Some((1, 0))),
+            p("Body.", None, None),
+            p("A bullet item.", None, Some((2, 0))),
+            p("Second", Some("Heading1"), Some((1, 0))),
+            p("Sub", Some("Heading2"), Some((1, 1))),
+            p("Body of sub.", None, None),
+        ]
+        .concat();
+        let parts = [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_string(),
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_string(),
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>"#.to_string(),
+            ),
+            (
+                "word/document.xml",
+                format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:document {W}><w:body>{body}</w:body></w:document>"#),
+            ),
+            (
+                "word/styles.xml",
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><w:styles {W}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style></w:styles>"#
+                ),
+            ),
+            (
+                "word/numbering.xml",
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><w:numbering {W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+                ),
+            ),
+        ];
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, xml) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        let docx = zip.finish().unwrap().into_inner();
+        let direct = crate::DocumentConverter::new()
+            .convert(SourceDocument::from_bytes(
+                "list-then-heading.docx",
+                InputFormat::Docx,
+                docx,
+            ))
+            .unwrap()
+            .document;
+        let expected = "## 1 First\n\nBody.\n\n- A bullet item.\n\n## 2 Second\n\n### 2.1 Sub\n\nBody of sub.\n";
+        assert_eq!(direct.export_to_markdown(), expected);
+        assert_eq!(md(&direct.export_to_json()), expected);
+    }
+
     #[test]
     fn walks_body_tree_with_formatting_and_lists() {
         let json = r##"{
@@ -1542,6 +2617,394 @@ mod tests {
         assert!(
             md.starts_with("# Doc\n\n## [Sec](http://x)\n\n- one\n- **two**"),
             "got:\n{md}"
+        );
+    }
+
+    fn convert(json: &str) -> DoclingDocument {
+        DoclingJsonBackend
+            .convert(&SourceDocument::from_bytes(
+                "t.json",
+                InputFormat::JsonDocling,
+                json.as_bytes().to_vec(),
+            ))
+            .unwrap()
+    }
+
+    /// #1014: docling-core's `RefItem` is `cref` with the `$ref` alias, so a
+    /// file written by field name reads like a `$ref` one — it converted to
+    /// an empty document.
+    #[test]
+    fn cref_references_read_like_dollar_ref() {
+        let doc = |key: &str| {
+            format!(
+                r##"{{"schema_name":"DoclingDocument","name":"n",
+                "body":{{"children":[{{"{key}":"#/texts/0"}},{{"{key}":"#/tables/0"}},{{"{key}":"#/groups/0"}}]}},
+                "texts":[
+                  {{"self_ref":"#/texts/0","label":"section_header","level":1,"text":"Head","children":[{{"{key}":"#/texts/1"}}]}},
+                  {{"self_ref":"#/texts/1","label":"text","text":"Under the head","parent":{{"{key}":"#/texts/0"}}}},
+                  {{"self_ref":"#/texts/2","label":"caption","text":"Table 1","parent":{{"{key}":"#/tables/0"}}}},
+                  {{"self_ref":"#/texts/3","label":"list_item","text":"item","marker":"-"}}],
+                "groups":[{{"self_ref":"#/groups/0","label":"list","name":"list","children":[{{"{key}":"#/texts/3"}}]}}],
+                "tables":[{{"self_ref":"#/tables/0","label":"table","captions":[{{"{key}":"#/texts/2"}}],
+                  "data":{{"num_rows":1,"num_cols":1,"grid":[[{{"text":"c","column_header":false}}]]}}}}]}}"##
+            )
+        };
+        let with_dollar = md(&doc("$ref"));
+        assert!(with_dollar.contains("Under the head") && with_dollar.contains("Table 1"));
+        assert!(with_dollar.contains("- item"), "{with_dollar}");
+        assert_eq!(md(&doc("cref")), with_dollar);
+        assert_eq!(
+            convert(&doc("cref")).export_to_json(),
+            convert(&doc("$ref")).export_to_json()
+        );
+    }
+
+    /// #1014: a linked text item's HTML export is an `<a href>`, not the
+    /// Markdown link spelled out; the JSON keeps the `hyperlink` and the
+    /// Markdown is unchanged.
+    #[test]
+    fn hyperlinked_text_exports_an_anchor() {
+        let d = convert(
+            r##"{"schema_name":"DoclingDocument","name":"n",
+            "body":{"children":[{"$ref":"#/texts/0"},{"$ref":"#/texts/1"}]},
+            "texts":[{"self_ref":"#/texts/0","label":"text","text":"x","hyperlink":"https://x.org/plain"},
+                     {"self_ref":"#/texts/1","label":"text","text":"b","hyperlink":"https://x.org/b",
+                      "formatting":{"bold":true}}]}"##,
+        );
+        let html = d.export_to_html();
+        assert!(
+            html.contains("<p><a href=\"https://x.org/plain\">x</a></p>"),
+            "{html}"
+        );
+        assert!(!html.contains("[x](https://x.org/plain)"), "{html}");
+        let json: Value = serde_json::from_str(&d.export_to_json()).unwrap();
+        assert_eq!(json["texts"][0]["text"], "x");
+        assert_eq!(json["texts"][0]["hyperlink"], "https://x.org/plain");
+        assert_eq!(
+            d.export_to_markdown(),
+            "[x](https://x.org/plain)\n\n[**b**](https://x.org/b)\n"
+        );
+    }
+
+    /// #1042: a table whose cells all say `column_header: false` reloads
+    /// without a header — row 0 used to be promoted to one, changing the
+    /// triplet chunks and the re-export. Without the keys the row-0
+    /// default stays.
+    #[test]
+    fn all_false_header_flags_survive_a_round_trip() {
+        use crate::chunker::HierarchicalChunker;
+        let html = "<table><tr><td>Year</td><td>Revenue</td></tr><tr><td>2024</td><td>10</td></tr></table>";
+        let original = crate::DocumentConverter::new()
+            .convert(SourceDocument::from_bytes(
+                "t.html",
+                InputFormat::Html,
+                html.as_bytes().to_vec(),
+            ))
+            .unwrap()
+            .document;
+        let json = original.export_to_json();
+        let reloaded = convert(&json);
+        let row0 = |d: &DoclingDocument| -> Vec<bool> {
+            let v: Value = serde_json::from_str(&d.export_to_json()).unwrap();
+            v["tables"][0]["data"]["grid"][0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["column_header"].as_bool().unwrap())
+                .collect()
+        };
+        assert_eq!(row0(&original), [false, false]);
+        assert_eq!(row0(&reloaded), [false, false]);
+        let chunk = |d: &DoclingDocument| HierarchicalChunker.chunk(d)[0].text.clone();
+        assert_eq!(chunk(&original), "Year, 1 = Revenue. 2024, 1 = 10");
+        assert_eq!(chunk(&reloaded), chunk(&original));
+
+        // The same JSON without any `column_header` key: row 0 is the header.
+        let mut v: Value = serde_json::from_str(&json).unwrap();
+        for row in v["tables"][0]["data"]["grid"].as_array_mut().unwrap() {
+            for cell in row.as_array_mut().unwrap() {
+                cell.as_object_mut().unwrap().remove("column_header");
+            }
+        }
+        let keyless = convert(&v.to_string());
+        assert_eq!(chunk(&keyless), "2024, Revenue = 10");
+    }
+
+    /// #1280: a PDF document's JSON — a list ending page 1, the page footer
+    /// and header (furniture, parented to the body), a list opening page 2 —
+    /// re-exports every text item under its input ref with its page, and
+    /// the chunks' `doc_items` point at the input's refs. The second list's
+    /// items lost their `prov` (the page marker was held back as if they
+    /// continued the first list), and the dropped furniture renumbered every
+    /// later text.
+    #[test]
+    fn furniture_and_a_list_opening_the_next_page_keep_refs_and_pages() {
+        use crate::chunker::HierarchicalChunker;
+        let prov = |page: u32, top: u32| {
+            format!(
+                r#"[{{"page_no":{page},"bbox":{{"l":60,"t":{top},"r":500,"b":{},"coord_origin":"BOTTOMLEFT"}},"charspan":[0,3]}}]"#,
+                top - 20
+            )
+        };
+        let text = |i: usize, parent: &str, layer: &str, label: &str, t: &str, p: String| {
+            format!(
+                r##"{{"self_ref":"#/texts/{i}","parent":{{"$ref":"{parent}"}},"children":[],"content_layer":"{layer}","label":"{label}","prov":{p},"orig":"{t}","text":"{t}","enumerated":false,"marker":""}}"##
+            )
+        };
+        let texts = [
+            text(
+                0,
+                "#/body",
+                "body",
+                "section_header",
+                "Open questions",
+                prov(1, 700),
+            ),
+            text(
+                1,
+                "#/groups/0",
+                "body",
+                "list_item",
+                "First a.",
+                prov(1, 660),
+            ),
+            text(
+                2,
+                "#/groups/0",
+                "body",
+                "list_item",
+                "First b.",
+                prov(1, 620),
+            ),
+            text(3, "#/body", "furniture", "page_footer", "1/2", prov(1, 580)),
+            text(
+                4,
+                "#/body",
+                "furniture",
+                "page_header",
+                "Style guide",
+                prov(2, 540),
+            ),
+            text(
+                5,
+                "#/groups/1",
+                "body",
+                "list_item",
+                "Second a.",
+                prov(2, 500),
+            ),
+            text(
+                6,
+                "#/groups/1",
+                "body",
+                "list_item",
+                "Second b.",
+                prov(2, 460),
+            ),
+            text(
+                7,
+                "#/body",
+                "body",
+                "text",
+                "Thanks for reading.",
+                prov(2, 420),
+            ),
+        ]
+        .join(",");
+        let json = format!(
+            r##"{{"schema_name":"DoclingDocument","version":"1.11.0","name":"lists",
+            "body":{{"self_ref":"#/body","children":[{{"$ref":"#/texts/0"}},{{"$ref":"#/groups/0"}},{{"$ref":"#/texts/3"}},{{"$ref":"#/texts/4"}},{{"$ref":"#/groups/1"}},{{"$ref":"#/texts/7"}}]}},
+            "groups":[
+             {{"self_ref":"#/groups/0","parent":{{"$ref":"#/body"}},"children":[{{"$ref":"#/texts/1"}},{{"$ref":"#/texts/2"}}],"content_layer":"body","name":"list","label":"list"}},
+             {{"self_ref":"#/groups/1","parent":{{"$ref":"#/body"}},"children":[{{"$ref":"#/texts/5"}},{{"$ref":"#/texts/6"}}],"content_layer":"body","name":"list","label":"list"}}],
+            "texts":[{texts}],
+            "pages":{{"1":{{"size":{{"width":612,"height":792}},"page_no":1}},"2":{{"size":{{"width":612,"height":792}},"page_no":2}}}}}}"##
+        );
+        let d = convert(&json);
+        let out: Value = serde_json::from_str(&d.export_to_json()).unwrap();
+        let texts: Vec<(String, String, Vec<u64>)> = out["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["self_ref"].as_str().unwrap().to_string(),
+                    t["text"].as_str().unwrap().to_string(),
+                    t["prov"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| p["page_no"].as_u64().unwrap())
+                        .collect(),
+                )
+            })
+            .collect();
+        let expect = [
+            ("Open questions", 1),
+            ("First a.", 1),
+            ("First b.", 1),
+            ("1/2", 1),
+            ("Style guide", 2),
+            ("Second a.", 2),
+            ("Second b.", 2),
+            ("Thanks for reading.", 2),
+        ];
+        assert_eq!(texts.len(), expect.len(), "{texts:?}");
+        for (i, ((r, t, pages), (et, ep))) in texts.iter().zip(expect).enumerate() {
+            assert_eq!(
+                (r.as_str(), t.as_str()),
+                (format!("#/texts/{i}").as_str(), et)
+            );
+            assert_eq!(pages, &[ep], "{t}");
+        }
+        assert_eq!(out["texts"][3]["content_layer"], "furniture");
+        assert_eq!(out["texts"][3]["label"], "page_footer");
+        // Two lists still: furniture and the page change split nothing more.
+        assert_eq!(out["groups"].as_array().unwrap().len(), 2);
+        // Markdown leaves the furniture out, as before.
+        assert_eq!(
+            d.export_to_markdown(),
+            "## Open questions\n\n- First a.\n- First b.\n\n- Second a.\n- Second b.\n\nThanks for reading.\n"
+        );
+        let refs: Vec<Vec<String>> = HierarchicalChunker
+            .chunk(&d)
+            .iter()
+            .map(|c| c.doc_items.iter().map(|i| i.self_ref.clone()).collect())
+            .collect();
+        let all: Vec<&str> = refs.iter().flatten().map(String::as_str).collect();
+        for r in [
+            "#/texts/1",
+            "#/texts/2",
+            "#/texts/5",
+            "#/texts/6",
+            "#/texts/7",
+        ] {
+            assert!(all.contains(&r), "{refs:?}");
+        }
+        assert!(
+            !all.contains(&"#/texts/3") && !all.contains(&"#/texts/4"),
+            "{refs:?}"
+        );
+    }
+
+    /// #1091: a `document_index` table (docling's TOC label) reads back as
+    /// one and is written out with the same label; a plain table stays
+    /// `table`.
+    #[test]
+    fn a_document_index_table_keeps_its_label_through_the_round_trip() {
+        let html = "<table><tr><td>Intro</td><td>1</td></tr></table>";
+        let original = crate::DocumentConverter::new()
+            .convert(SourceDocument::from_bytes(
+                "t.html",
+                InputFormat::Html,
+                html.as_bytes().to_vec(),
+            ))
+            .unwrap()
+            .document;
+        let mut v: Value = serde_json::from_str(&original.export_to_json()).unwrap();
+        assert_eq!(v["tables"][0]["label"], "table");
+        v["tables"][0]["label"] = "document_index".into();
+        let reloaded = convert(&v.to_string());
+        assert!(matches!(
+            reloaded.nodes.iter().find(|n| matches!(n, Node::Table(_))),
+            Some(Node::Table(t)) if t.document_index
+        ));
+        let out: Value = serde_json::from_str(&reloaded.export_to_json()).unwrap();
+        assert_eq!(out["tables"][0]["label"], "document_index");
+        assert_eq!(
+            reloaded.export_to_markdown(),
+            original.export_to_markdown(),
+            "a table of contents renders as a table"
+        );
+    }
+
+    fn root_file(rel: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel);
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// C9: a docling-JSON transcript keeps its track sources, so `--to vtt`
+    /// writes the cues docling-core's `export_to_vtt` writes from the same
+    /// file (upstream's own WebVTT groundtruth; the lone voice span's `</v>`
+    /// omitted, as our CLI and docling's do), and `--to json` keeps `source`.
+    #[test]
+    fn transcript_json_keeps_its_cues() {
+        let doc = convert(&root_file(
+            "tests/data/webvtt/groundtruth/webvtt_example_01.vtt.json",
+        ));
+        let vtt = doc.export_to_vtt();
+        assert!(
+            vtt.starts_with(
+                "WEBVTT\n\n00:00:11.000 --> 00:00:13.000\n<v Roger Bingham>We are in New York City\n"
+            ),
+            "{vtt}"
+        );
+        let json = doc.export_to_json_value();
+        assert_eq!(json["texts"][0]["source"][0]["kind"], "track");
+        assert_eq!(json["texts"][0]["source"][0]["voice"], "Roger Bingham");
+        // Formatting and inline groups (webvtt_example_04): the cue's runs.
+        let doc = convert(&root_file(
+            "tests/data/webvtt/groundtruth/webvtt_example_04.vtt.json",
+        ));
+        assert!(
+            doc.export_to_vtt().contains(
+                "The dessert’s <i><b>unexpected</b> <u>arcobaleno</u> of flavors</i> left everyone in awe."
+            ),
+            "{}",
+            doc.export_to_vtt()
+        );
+    }
+
+    /// C2 (docling-core#1014) end to end: a sub-millisecond cue read from
+    /// docling JSON keeps a 1 ms span.
+    #[test]
+    fn sub_millisecond_cue_from_json() {
+        let doc = convert(
+            r##"{"schema_name":"DoclingDocument","version":"1.11.0","name":"c",
+            "body":{"self_ref":"#/body","children":[{"$ref":"#/texts/0"},{"$ref":"#/texts/1"}],"content_layer":"body","name":"_root_","label":"unspecified"},
+            "groups":[],
+            "texts":[
+              {"self_ref":"#/texts/0","parent":{"$ref":"#/body"},"children":[],"content_layer":"body","label":"text","prov":[],
+               "source":[{"kind":"track","start_time":11.00001,"end_time":11.00002}],"orig":"short cue","text":"short cue"},
+              {"self_ref":"#/texts/1","parent":{"$ref":"#/body"},"children":[],"content_layer":"body","label":"text","prov":[],
+               "source":[{"kind":"track","start_time":12.0,"end_time":13.5}],"orig":"normal cue","text":"normal cue"}],
+            "pictures":[],"tables":[],"key_value_items":[],"form_items":[],"pages":{}}"##,
+        );
+        assert_eq!(
+            doc.export_to_vtt(),
+            "WEBVTT\n\n00:00:11.000 --> 00:00:11.001\nshort cue\n\n00:00:12.000 --> 00:00:13.500\nnormal cue"
+        );
+    }
+
+    /// C9: an inline group's `code` and `formula` runs keep their markup —
+    /// Markdown ``Energy $E=mc^2$ and `a_b` ``, HTML MathML and `<code>`, as
+    /// docling-core 2.107.1 writes them (they printed `Energy E=mc^2 and
+    /// a\_b`).
+    #[test]
+    fn inline_code_and_formula_runs_keep_their_markup() {
+        let doc = convert(
+            r##"{"schema_name":"DoclingDocument","version":"1.11.0","name":"ig",
+            "body":{"self_ref":"#/body","children":[{"$ref":"#/texts/0"}],"content_layer":"body","name":"_root_","label":"unspecified"},
+            "groups":[{"self_ref":"#/groups/0","parent":{"$ref":"#/texts/0"},"children":[{"$ref":"#/texts/1"},{"$ref":"#/texts/2"},{"$ref":"#/texts/3"},{"$ref":"#/texts/4"}],"content_layer":"body","name":"group","label":"inline"}],
+            "texts":[
+              {"self_ref":"#/texts/0","parent":{"$ref":"#/body"},"children":[{"$ref":"#/groups/0"}],"content_layer":"body","label":"text","prov":[],"orig":"","text":""},
+              {"self_ref":"#/texts/1","parent":{"$ref":"#/groups/0"},"children":[],"content_layer":"body","label":"text","prov":[],"orig":"Energy ","text":"Energy "},
+              {"self_ref":"#/texts/2","parent":{"$ref":"#/groups/0"},"children":[],"content_layer":"body","label":"formula","prov":[],"orig":"E=mc^2","text":"E=mc^2"},
+              {"self_ref":"#/texts/3","parent":{"$ref":"#/groups/0"},"children":[],"content_layer":"body","label":"text","prov":[],"orig":" and ","text":" and "},
+              {"self_ref":"#/texts/4","parent":{"$ref":"#/groups/0"},"children":[],"content_layer":"body","label":"code","prov":[],"orig":"a_b","text":"a_b","code_language":"unknown"}],
+            "pictures":[],"tables":[],"key_value_items":[],"form_items":[],"pages":{}}"##,
+        );
+        assert_eq!(
+            doc.export_to_markdown().trim_end(),
+            "Energy $E=mc^2$ and `a_b`"
+        );
+        let html = doc.export_to_html();
+        assert!(html.contains("<code>a_b</code>"), "{html}");
+        assert!(
+            html.contains("<annotation encoding=\"TeX\">E=mc^2</annotation>"),
+            "{html}"
         );
     }
 }

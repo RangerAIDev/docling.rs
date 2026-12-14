@@ -20,7 +20,10 @@
 //! tables (cell/row marks), and embedded pictures — both inline (`0x01`
 //! anchor → `sprmCPicLocation` → PICF in the Data stream) and floating
 //! (`0x08` anchor → PlcfSpa → the drawing's shape → BLIP store, with
-//! delay-stream data in `WordDocument`), decoded via [`officeart`].
+//! delay-stream data in `WordDocument`), decoded via [`officeart`]. A
+//! picture anchored in a table cell makes the cell rich (#1119): its
+//! paragraphs and pictures become [`docling_core::rich_cell_group`] blocks,
+//! the DOCX backend's `rich_cell_group_*` in the JSON.
 //!
 //! The other **stories** (#535) follow the main text in the same CP space —
 //! footnotes (`ccpFtn`), headers/footers (`ccpHdd`), comments, endnotes,
@@ -255,6 +258,9 @@ impl DeclarativeBackend for DocBackend {
 
         // Walk the main-document text paragraph by paragraph, assembling nodes.
         let mut doc = DoclingDocument::new(&source.name);
+        // Mixed-format paragraphs are docling's inline groups of formatted
+        // text items in the JSON (#1347), as the `.docx` save reads.
+        doc.inline_run_items = true;
         story.walk(&mut chpx_cache, 0, ccp_text, true, &mut doc);
         // A text box no anchor in the main text placed (its shape lives in a
         // header, or the drawing tables disagree) still reaches the document:
@@ -523,6 +529,15 @@ impl Story<'_> {
         if hidden && !matches!(ch, '\u{0013}' | '\u{0014}' | '\u{0015}') {
             return;
         }
+        // Hidden text (#1348) is kept with its run marked, as far as the
+        // run and its character style say; the paragraph's end settles the
+        // rest against its style and drops or layers it ([`ParaAccum::finish`]).
+        // The operands themselves are cleared so runs differing only in
+        // how they came to their Hidden still merge.
+        let mut fmt = fmt;
+        fmt.hidden = resolve_run_hidden(self.stis, fmt.vanish, fmt.cistd);
+        fmt.vanish = None;
+        fmt.cistd = None;
         let font = |ftc: u16| {
             self.fonts
                 .get(ftc as usize)
@@ -1379,6 +1394,7 @@ fn convert_word6(
     };
     let mut cache = ChpxCache::default();
     let mut doc = DoclingDocument::new(name);
+    doc.inline_run_items = true;
     story.walk(&mut cache, 0, ccp_text, false, &mut doc);
 
     // Headers / footers (furniture, after the body): a section's stories in
@@ -1564,6 +1580,7 @@ fn convert_word2(name: &str, data: &[u8]) -> Result<DoclingDocument, ConversionE
     let styles = word2_styles(data);
 
     let mut doc = DoclingDocument::new(name);
+    doc.inline_run_items = true;
     let mut builder = NodeBuilder::new(ListTables::default());
     let mut para = ParaAccum::default();
     let mut i = 0usize;
@@ -2218,6 +2235,13 @@ fn apply_word6_chp_sprms(sprms: &[u8], fmt: &mut CharFmt) {
             v => fmt.italic = v == 1,
         },
         93 => fmt.ftc_ascii = Some(u16::from_le_bytes([operand[0], operand[1]])),
+        // sprmCFVanish / sprmCIstd (#1348).
+        92 => fmt.vanish = Some(operand[0]),
+        80 => {
+            if let Some(b) = operand.get(..2) {
+                fmt.cistd = Some(u16::from_le_bytes([b[0], b[1]]));
+            }
+        }
         // sprmCFRMarkDel / sprmCFRMark (#851).
         65 => fmt.deleted = operand[0] == 1,
         66 => fmt.inserted = operand[0] == 1,
@@ -2314,6 +2338,9 @@ struct StyleDef {
     /// `None` = not set (the base style's). A run's 0x81 toggles *this*.
     bold: Option<u8>,
     italic: Option<u8>,
+    /// The style's own `sprmCFVanish` operand (#1348), the same encoding;
+    /// read from a paragraph style's CHPX UPX and a character style's.
+    vanish: Option<u8>,
     /// A Word 6/95 style's autonumber (#828): the `sprmPAnld` / `sprmPNLvlAnm`
     /// of its PAPX UPX — "List Bullet" and the like carry the list here,
     /// their paragraphs only the `istd`.
@@ -2330,6 +2357,7 @@ impl StyleDef {
         base: 0x0FFF,
         bold: None,
         italic: None,
+        vanish: None,
         anld: None,
         anld_level: None,
     };
@@ -2402,6 +2430,49 @@ fn style_chain_bold(stis: &[StyleDef], istd: u16) -> bool {
         cur = style.base;
     }
     false
+}
+
+/// The Hidden a style's `basedOn` chain sets (#1348): the first style with
+/// an absolute `sprmCFVanish` (0 / 1) wins, a 0x81 on the way toggles what
+/// the ancestors set; `None` when no style on the chain says — python-docx's
+/// `font.hidden` climb in docling's `_is_hidden_run`.
+fn style_chain_hidden(stis: &[StyleDef], istd: u16) -> Option<bool> {
+    let mut cur = istd;
+    let mut flip = false;
+    let mut said = false;
+    for _ in 0..MAX_STYLE_CHAIN {
+        let Some(style) = stis.get(cur as usize) else {
+            break;
+        };
+        match style.vanish {
+            Some(0) => return Some(flip),
+            Some(1) => return Some(!flip),
+            Some(0x81) => {
+                flip = !flip;
+                said = true;
+            }
+            _ => {}
+        }
+        if style.base == 0x0FFF || style.base == cur {
+            break;
+        }
+        cur = style.base;
+    }
+    said.then_some(flip)
+}
+
+/// A run's Hidden as far as the run itself can tell (#1348): its own
+/// `sprmCFVanish`, else its character style's chain. 0x80 defers to the
+/// style; 0x81 is the opposite of the character style's (off when it says
+/// nothing). `None` leaves it to the paragraph style.
+fn resolve_run_hidden(stis: &[StyleDef], vanish: Option<u8>, cistd: Option<u16>) -> Option<bool> {
+    let style = cistd.and_then(|i| style_chain_hidden(stis, i));
+    match vanish {
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        Some(0x81) => Some(!style.unwrap_or(false)),
+        _ => style,
+    }
 }
 
 /// Ancestors a based-on walk follows before giving up on a malformed or
@@ -2553,6 +2624,20 @@ fn parse_stsh(stsh: &[u8], format: DocFormat) -> Vec<StyleDef> {
             // fixed STDF part comes the 2-byte-counted UTF-16 name (plus its
             // null), then the 2-byte-aligned UPX array — UPX[0] is `istd +
             // grpprl`, the same sprm stream the paragraph walker reads.
+            // A character style (sgc 2) has its CHPX UPX alone; a paragraph
+            // style's CHPX is its UPX[1] — the style's Hidden (#1348).
+            if sgc == 2 && format == DocFormat::Word97 {
+                if let Some(cch) = u16_at(std, cb_std_base) {
+                    let mut upx = cb_std_base + 2 + (cch as usize + 1) * 2;
+                    upx += upx & 1;
+                    if let Some(cb_upx) = u16_at(std, upx) {
+                        let g = std.get(upx + 2..upx + 2 + cb_upx as usize).unwrap_or(&[]);
+                        let mut chp = CharFmt::default();
+                        apply_chp_sprms(g, &mut chp);
+                        def.vanish = chp.vanish;
+                    }
+                }
+            }
             if sgc == 1 {
                 match format {
                     DocFormat::Word97 => {
@@ -2567,6 +2652,16 @@ fn parse_stsh(stsh: &[u8], format: DocFormat) -> Vec<StyleDef> {
                                     def.outline = props.outline;
                                     def.ilfo = props.ilfo;
                                     def.ilvl = props.ilvl;
+                                }
+                                let mut chpx = upx + 2 + cb_upx as usize;
+                                chpx += chpx & 1;
+                                if let Some(cb_chpx) = u16_at(std, chpx) {
+                                    let g = std
+                                        .get(chpx + 2..chpx + 2 + cb_chpx as usize)
+                                        .unwrap_or(&[]);
+                                    let mut chp = CharFmt::default();
+                                    apply_chp_sprms(g, &mut chp);
+                                    def.vanish = chp.vanish;
                                 }
                             }
                         }
@@ -2612,6 +2707,7 @@ fn parse_stsh(stsh: &[u8], format: DocFormat) -> Vec<StyleDef> {
                                     walk_word6_sprms(g, |op, operand| match op {
                                         85 => def.bold = Some(operand[0]),
                                         86 => def.italic = Some(operand[0]),
+                                        92 => def.vanish = Some(operand[0]),
                                         _ => {}
                                     });
                                 }
@@ -2662,6 +2758,16 @@ struct CharFmt {
     /// Word also sets `sprmCFSpec` on such a run, but not in every CHPX of
     /// a document that shares them, so the placeholder alone is the cue.
     symbol: Option<(u16, u16)>,
+    /// `sprmCFVanish` (#1348): the run's own Hidden operand — 0 off, 1 on,
+    /// 0x80 the style's, 0x81 its opposite; `None` = not set.
+    vanish: Option<u8>,
+    /// `sprmCIstd`: the run's character style, whose `basedOn` chain may
+    /// set Hidden (#1348).
+    cistd: Option<u16>,
+    /// The run is Hidden (#1348) by its own operand or its character
+    /// style — settled as the character is kept ([`resolve_run_hidden`]);
+    /// `None` = neither says, the paragraph style decides at its end.
+    hidden: Option<bool>,
 }
 
 /// FC → [`CharFmt`] through the PlcfBteChpx and CHPX FKPs, memoizing the last
@@ -2752,6 +2858,8 @@ fn apply_chp_sprms(mut sprms: &[u8], fmt: &mut CharFmt) {
             0x0836 => fmt.italic = sprms[0] == 1 || sprms[0] == 0x81, // sprmCFItalic
             0x0800 => fmt.deleted = sprms[0] == 1,                  // sprmCFRMarkDel
             0x0801 => fmt.inserted = sprms[0] == 1,                 // sprmCFRMark
+            0x083C => fmt.vanish = Some(sprms[0]),                  // sprmCFVanish
+            0x4A30 => fmt.cistd = Some(u16::from_le_bytes([sprms[0], sprms[1]])), // sprmCIstd
             0x4A4F => fmt.ftc_ascii = Some(u16::from_le_bytes([sprms[0], sprms[1]])), // sprmCRgFtc0
             0x4A51 => fmt.ftc_other = Some(u16::from_le_bytes([sprms[0], sprms[1]])), // sprmCRgFtc2
             // sprmCSymbol: the font and the glyph code of an inserted symbol.
@@ -3351,9 +3459,52 @@ impl ParaAccum {
         }
     }
 
-    /// Flat text, formatting ignored (headings, table-structure decisions).
+    /// Flat text, formatting ignored (headings, table-structure decisions,
+    /// header/footer and note bodies) — a Hidden run's left out (#1348).
     fn plain(&self) -> String {
-        self.segments.iter().map(|(t, _)| t.as_str()).collect()
+        self.segments
+            .iter()
+            .filter(|(_, f)| f.hidden != Some(true))
+            .map(|(t, _)| t.as_str())
+            .collect()
+    }
+
+    /// Settle the paragraph's Hidden text (#1348), docling's
+    /// `_is_hidden_run` / `_is_hidden_paragraph` (docling#4958, the DOCX
+    /// backend's `docx_hidden`): a run its own operand and character style
+    /// say nothing about takes the paragraph style's chain. A paragraph
+    /// whose every text run is hidden is kept whole and `true` returned —
+    /// the caller layers it `invisible`; otherwise its hidden runs go.
+    fn settle_hidden(&mut self, stis: &[StyleDef], istd: u16) -> bool {
+        let para = style_chain_hidden(stis, istd).unwrap_or(false);
+        for (_, fmt) in self.segments.iter_mut() {
+            fmt.hidden = Some(fmt.hidden.unwrap_or(para));
+        }
+        let text = |hidden: bool| {
+            self.segments
+                .iter()
+                .any(|(t, f)| f.hidden == Some(hidden) && !t.trim().is_empty())
+        };
+        let fully = text(true) && !text(false);
+        if fully {
+            for (_, fmt) in self.segments.iter_mut() {
+                fmt.hidden = Some(false);
+            }
+        } else {
+            self.segments.retain(|(_, f)| f.hidden != Some(true));
+        }
+        // One merged run per visible formatting again.
+        for (_, fmt) in self.segments.iter_mut() {
+            fmt.hidden = None;
+        }
+        self.segments.dedup_by(|next, prev| {
+            let same = next.1 == prev.1;
+            if same {
+                prev.0.push_str(&next.0);
+            }
+            same
+        });
+        fully
     }
 
     /// Markdown text with `**bold**` / `*italic*` markers per run, whitespace
@@ -3395,6 +3546,45 @@ impl ParaAccum {
         out
     }
 
+    /// The paragraph's runs as docling's `.docx` read gives its text items
+    /// (#1347): raw text, one per change of bold / italic / link, the
+    /// paragraph's outer whitespace trimmed and empty runs dropped. A link
+    /// the Markdown would not print (#860) is no hyperlink here either.
+    fn runs(&self) -> Vec<docling_core::InlineRun> {
+        let mut runs: Vec<docling_core::InlineRun> = Vec::new();
+        for (text, fmt) in &self.segments {
+            let hyperlink = fmt
+                .link
+                .and_then(|i| self.links.get(i as usize))
+                .filter(|u| docling_core::hyperlink::is_safe_hyperlink(u))
+                .cloned();
+            match runs.last_mut() {
+                Some(last)
+                    if last.bold == fmt.bold
+                        && last.italic == fmt.italic
+                        && last.hyperlink == hyperlink =>
+                {
+                    last.text.push_str(text);
+                }
+                _ => runs.push(docling_core::InlineRun {
+                    text: text.clone(),
+                    bold: fmt.bold,
+                    italic: fmt.italic,
+                    hyperlink,
+                    ..Default::default()
+                }),
+            }
+        }
+        if let Some(first) = runs.first_mut() {
+            first.text = first.text.trim_start().to_string();
+        }
+        if let Some(last) = runs.last_mut() {
+            last.text = last.text.trim_end().to_string();
+        }
+        runs.retain(|r| !r.text.is_empty());
+        runs
+    }
+
     fn finish(
         &mut self,
         mark: char,
@@ -3430,8 +3620,16 @@ impl ParaAccum {
                 same
             });
         }
+        let hidden = self.settle_hidden(stis, props.istd);
+        if hidden && props.in_table {
+            // A fully hidden paragraph of a cell is cut out (docling's rich
+            // cell has no layer per paragraph); its mark still closes the
+            // cell.
+            self.segments.clear();
+        }
         let plain = self.plain();
         let markdown = self.markdown();
+        let runs = self.runs();
         let pictures = std::mem::take(&mut self.pictures);
         let textboxes = std::mem::take(&mut self.textboxes);
         let comments = std::mem::take(&mut self.comments);
@@ -3439,9 +3637,42 @@ impl ParaAccum {
         self.segments.clear();
         self.field_stack.clear();
         self.links.clear();
+        let layered = hidden && !props.in_table;
+        if layered {
+            // What came before (a pending table) stays on the body.
+            builder.flush(doc);
+        }
+        let start = doc.nodes.len();
         builder.paragraph(
-            plain, markdown, pictures, textboxes, comments, anchors, mark, props, stis, doc,
+            plain, markdown, runs, pictures, textboxes, comments, anchors, mark, props, stis, doc,
         );
+        if layered {
+            hide_nodes(&mut doc.nodes[start..]);
+        }
+    }
+}
+
+/// Put a fully hidden paragraph's nodes on the `invisible` layer (#1348) —
+/// kept, out of the default exports, as the DOCX and ODT backends do: a list
+/// item through its own layer (so its list stays one list), a bookmark
+/// anchor left as it is, any other node wrapped.
+fn hide_nodes(nodes: &mut [Node]) {
+    for node in nodes {
+        match node {
+            Node::Furniture { .. } | Node::Anchor { .. } => {}
+            Node::ListItem { layer, .. } => {
+                if layer.is_none() {
+                    *layer = Some(docling_core::ContentLayer::Invisible);
+                }
+            }
+            _ => {
+                let inner = std::mem::replace(node, Node::PageBreak);
+                *node = Node::Furniture {
+                    layer: docling_core::ContentLayer::Invisible,
+                    inner: Box::new(inner),
+                };
+            }
+        }
     }
 }
 
@@ -3453,11 +3684,16 @@ impl ParaAccum {
 /// continue the cell to their left (the OTSL `lcel` overlay the DOCX
 /// backend writes for a `gridSpan`). `None` when a row lacks boundaries for
 /// its cells; the caller then pads the ragged rows.
+///
+/// Generic over the cell payload: the rich-cell blocks (#1119) go through
+/// the same mapping with `repeat` off, landing at each cell's first
+/// position only, as the DOCX backend places a spanned rich cell's.
 #[allow(clippy::type_complexity)]
-fn spanned_rows(
-    rows: &[Vec<String>],
+fn spanned_rows<T: Clone + Default>(
+    rows: &[Vec<T>],
     bounds: &[Option<Vec<i16>>],
-) -> Option<(Vec<Vec<String>>, Vec<Vec<bool>>)> {
+    repeat: bool,
+) -> Option<(Vec<Vec<T>>, Vec<Vec<bool>>)> {
     if bounds.len() != rows.len() {
         return None;
     }
@@ -3477,12 +3713,14 @@ fn spanned_rows(
     let mut cont = Vec::with_capacity(rows.len());
     for (row, b) in rows.iter().zip(bounds) {
         let b = b.as_ref().expect("checked above");
-        let mut out = vec![String::new(); width];
+        let mut out = vec![T::default(); width];
         let mut continues = vec![false; width];
         for (k, text) in row.iter().enumerate() {
             let (first, end) = (col(b[k]), col(b[k + 1]).min(width));
             for c in first..end {
-                out[c] = text.clone();
+                if repeat || c == first {
+                    out[c] = text.clone();
+                }
                 continues[c] = c > first;
             }
         }
@@ -3490,6 +3728,19 @@ fn spanned_rows(
         cont.push(continues);
     }
     Some((grid, cont))
+}
+
+/// An anchored picture's node.
+fn picture_node(image: Option<PictureImage>) -> Node {
+    Node::Picture {
+        caption: None,
+        caption_href: None,
+        image,
+        classification: None,
+        description: None,
+        caption_parent: Default::default(),
+        caption_location: None,
+    }
 }
 
 /// Turns the classified paragraph stream into nodes, assembling table runs.
@@ -3502,6 +3753,16 @@ struct NodeBuilder {
     row_bounds: Vec<Option<Vec<i16>>>,
     cells: Vec<String>,
     cell_text: String,
+    /// The rich-cell blocks of each finished row, parallel to `rows`, of the
+    /// current row, parallel to `cells`, and of the current cell (#1119): a
+    /// cell holding a picture keeps its paragraphs and pictures as blocks —
+    /// the DOCX backend's rich cell — which the JSON writes as docling's
+    /// `rich_cell_group_*` group; any other cell's are empty.
+    row_blocks: Vec<Vec<Vec<Node>>>,
+    cell_blocks: Vec<Vec<Node>>,
+    cell_nodes: Vec<Node>,
+    /// Whether the current cell holds a picture, which makes it rich.
+    cell_has_picture: bool,
     /// The `ilfo` of the most recent list item — a new item starts a new list
     /// (`first_in_list`) when its `ilfo` differs. Empty paragraphs between
     /// items do NOT break a list (docling's DOCX behavior: numbering and
@@ -3544,6 +3805,7 @@ impl NodeBuilder {
         &mut self,
         plain: String,
         markdown: String,
+        runs: Vec<docling_core::InlineRun>,
         pictures: Vec<(bool, Option<PictureImage>)>,
         textboxes: Vec<Vec<Node>>,
         comments: Vec<usize>,
@@ -3556,10 +3818,10 @@ impl NodeBuilder {
         if props.ttp {
             // Row terminator: close the row.
             if !self.cell_text.is_empty() {
-                self.cells.push(std::mem::take(&mut self.cell_text));
+                self.close_cell();
             }
             if !self.cells.is_empty() {
-                self.rows.push(std::mem::take(&mut self.cells));
+                self.close_row();
                 self.row_bounds.push(props.cell_bounds.clone());
             }
             return;
@@ -3584,6 +3846,15 @@ impl NodeBuilder {
         self.in_anld_run = anld_marker.is_some();
         self.last_anld_kind = anld_kind;
         if props.in_table {
+            // Pictures anchored in the cell (#1119) surround the paragraph's
+            // text by anchor position, as a body paragraph's do: a block
+            // each, printed `<!-- image -->` in the cell's text the way the
+            // DOCX backend's rich cell prints them.
+            let (before, after): (Vec<_>, Vec<_>) =
+                pictures.into_iter().partition(|(before, _)| *before);
+            for (_, image) in before {
+                self.cell_picture(image);
+            }
             let text = markdown.trim_end_matches('\u{0007}');
             let text = match &anld_marker {
                 Some((marker, _)) if !text.trim().is_empty() => format!("{marker} {text}"),
@@ -3606,6 +3877,9 @@ impl NodeBuilder {
             }
             if !text.trim().is_empty() {
                 self.cell_prev_list = anld_marker.is_some();
+                self.cell_nodes.push(Node::Paragraph {
+                    text: escape_text(text.trim()),
+                });
             }
             self.cell_text.push_str(&text);
             // A text box anchored in the cell: its paragraphs are more of the
@@ -3616,8 +3890,12 @@ impl NodeBuilder {
                 }
                 self.cell_text.push_str(&text);
             }
+            self.cell_nodes.extend(textboxes.into_iter().flatten());
+            for (_, image) in after {
+                self.cell_picture(image);
+            }
             if mark == '\u{0007}' {
-                self.cells.push(std::mem::take(&mut self.cell_text));
+                self.close_cell();
                 self.cell_prev_list = false;
             }
             return;
@@ -3636,15 +3914,6 @@ impl NodeBuilder {
             self.run_base = None;
         }
 
-        let picture_node = |image: Option<PictureImage>| Node::Picture {
-            caption: None,
-            caption_href: None,
-            image,
-            classification: None,
-            description: None,
-            caption_parent: Default::default(),
-            caption_location: None,
-        };
         // The bookmarks starting here (#852), the destinations of the
         // document's internal links, in front of the paragraph's node — a
         // cell's are not placed (the flat table has no inline anchors).
@@ -3756,6 +4025,7 @@ impl NodeBuilder {
                         level,
                         marker: Some(marker),
                         location: None,
+                        split: None,
                         dclx: None,
                         href: None,
                         layer: None,
@@ -3778,6 +4048,7 @@ impl NodeBuilder {
                         level,
                         marker: None,
                         location: None,
+                        split: None,
                         dclx,
                         href: None,
                         layer: None,
@@ -3792,6 +4063,7 @@ impl NodeBuilder {
                     level,
                     marker: None,
                     location: None,
+                    split: None,
                     dclx: None,
                     href: None,
                     layer: None,
@@ -3815,6 +4087,7 @@ impl NodeBuilder {
                     level,
                     marker: None,
                     location: None,
+                    split: None,
                     dclx: None,
                     href: None,
                     layer: None,
@@ -3828,6 +4101,7 @@ impl NodeBuilder {
                     level,
                     marker: Some(marker),
                     location: None,
+                    split: None,
                     dclx: None,
                     href: None,
                     layer: None,
@@ -3847,6 +4121,7 @@ impl NodeBuilder {
                     level,
                     marker: None,
                     location: None,
+                    split: None,
                     dclx,
                     href: None,
                     layer: None,
@@ -3854,7 +4129,23 @@ impl NodeBuilder {
             }
             self.last_ilfo = None;
         } else {
-            doc.push(Node::Paragraph { text });
+            // A body paragraph of mixed formatting or with a link is
+            // docling's inline group of formatted text items (#1347) — the
+            // JSON writes its runs ([`DoclingDocument::inline_run_items`]);
+            // the Markdown prints the same `text` either way.
+            let structured = runs.len() > 1
+                || runs
+                    .iter()
+                    .any(|r| r.bold || r.italic || r.hyperlink.is_some());
+            if structured {
+                doc.push(Node::InlineGroup {
+                    unwrapped: false,
+                    runs,
+                    md_text: text,
+                });
+            } else {
+                doc.push(Node::Paragraph { text });
+            }
             self.last_ilfo = None;
             self.run_base = None;
         }
@@ -3876,17 +4167,19 @@ impl NodeBuilder {
     /// Emit any table under construction.
     fn flush(&mut self, doc: &mut DoclingDocument) {
         if !self.cell_text.is_empty() {
-            self.cells.push(std::mem::take(&mut self.cell_text));
+            self.close_cell();
         }
         if !self.cells.is_empty() {
-            self.rows.push(std::mem::take(&mut self.cells));
+            self.close_row();
         }
         if self.rows.is_empty() {
             return;
         }
         let rows = std::mem::take(&mut self.rows);
         let bounds = std::mem::take(&mut self.row_bounds);
-        let (rows, structure) = match spanned_rows(&rows, &bounds) {
+        let blocks = std::mem::take(&mut self.row_blocks);
+        let any_rich = blocks.iter().flatten().any(|b| !b.is_empty());
+        let (rows, cell_blocks, structure) = match spanned_rows(&rows, &bounds, true) {
             Some((rows, col_continuation)) => {
                 // A span is marked the way the DOCX backend marks a
                 // `gridSpan`, so the JSON carries one spanning cell.
@@ -3903,7 +4196,12 @@ impl NodeBuilder {
                         col_header: Vec::new(),
                     }
                 });
-                (rows, structure)
+                // A spanned cell's blocks sit at its first position only, as
+                // the DOCX backend's do: the continuations are `lcel`s.
+                let cell_blocks = any_rich
+                    .then(|| spanned_rows(&blocks, &bounds, false).map(|(b, _)| b))
+                    .flatten();
+                (rows, cell_blocks, structure)
             }
             None => {
                 // Rectangularize (rows may have ragged cell counts).
@@ -3915,21 +4213,63 @@ impl NodeBuilder {
                         r
                     })
                     .collect();
-                (rows, None)
+                let cell_blocks = any_rich.then(|| {
+                    blocks
+                        .into_iter()
+                        .map(|mut r| {
+                            r.resize(width, Vec::new());
+                            r
+                        })
+                        .collect()
+                });
+                (rows, cell_blocks, None)
             }
         };
         doc.push(Node::Table(Table {
+            footnotes: Vec::new(),
+            footnotes_as_runs: false,
             rows,
             location: None,
             structure,
-            cell_blocks: None,
+            cell_blocks,
             cells: None,
             caption: None,
             caption_parent: Default::default(),
             caption_location: None,
+            document_index: false,
         }));
         self.last_ilfo = None;
         self.run_base = None;
+    }
+
+    /// A picture anchored in the current cell (#1119): a block of the cell
+    /// and an `<!-- image -->` piece of its text, a paragraph of its own.
+    fn cell_picture(&mut self, image: Option<PictureImage>) {
+        if !self.cell_text.is_empty() {
+            self.cell_text.push_str("\n\n");
+        }
+        self.cell_text.push_str("<!-- image -->");
+        self.cell_prev_list = false;
+        self.cell_nodes.push(picture_node(image));
+        self.cell_has_picture = true;
+    }
+
+    /// Close the current cell: its text, and its blocks when it is rich.
+    fn close_cell(&mut self) {
+        self.cells.push(std::mem::take(&mut self.cell_text));
+        let nodes = std::mem::take(&mut self.cell_nodes);
+        self.cell_blocks
+            .push(if std::mem::take(&mut self.cell_has_picture) {
+                vec![docling_core::rich_cell_group(nodes)]
+            } else {
+                Vec::new()
+            });
+    }
+
+    /// Close the current row.
+    fn close_row(&mut self) {
+        self.rows.push(std::mem::take(&mut self.cells));
+        self.row_blocks.push(std::mem::take(&mut self.cell_blocks));
     }
 
     /// A Word 6/95 autonumber's marker (#700) and number: `-` for a
@@ -4313,6 +4653,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 '\r',
                 props,
                 &stis,
@@ -4338,6 +4679,118 @@ mod tests {
         assert_eq!(anld_number(2, 4), "iv");
         assert_eq!(anld_number(3, 28), "AB");
         assert_eq!(anld_number(1, 1994), "MCMXCIV");
+    }
+
+    /// #1119: a picture anchored in a table cell makes the cell rich — its
+    /// paragraphs and pictures as blocks in a `rich_cell_group`, printed
+    /// `<!-- image -->` in the cell's text, and a spanned cell's blocks at
+    /// its first position only — where it used to be dropped; a table
+    /// without pictures keeps no blocks at all.
+    #[test]
+    fn a_picture_in_a_table_cell_makes_it_rich() {
+        let stis = vec![StyleDef::NONE; 16];
+        let image = PictureImage {
+            mimetype: "image/png".into(),
+            width: 4,
+            height: 4,
+            data: vec![0x89, b'P', b'N', b'G'],
+            dpi: PictureImage::DEFAULT_DPI,
+            display_size: None,
+        };
+        let cell = ParaProps {
+            in_table: true,
+            ..ParaProps::default()
+        };
+        let row_end = |bounds: Vec<i16>| ParaProps {
+            in_table: true,
+            ttp: true,
+            cell_bounds: Some(bounds),
+            ..ParaProps::default()
+        };
+        let build = |with_picture: bool| {
+            let mut builder = NodeBuilder::new(ListTables::default());
+            let mut doc = DoclingDocument::new("cells");
+            let mut para = |text: &str,
+                            pictures: Vec<(bool, Option<PictureImage>)>,
+                            mark: char,
+                            props: ParaProps,
+                            doc: &mut DoclingDocument| {
+                builder.paragraph(
+                    text.into(),
+                    text.into(),
+                    Vec::new(),
+                    pictures,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    mark,
+                    props,
+                    &stis,
+                    doc,
+                );
+            };
+            para("Icon", Vec::new(), '\u{0007}', cell.clone(), &mut doc);
+            para("Meaning", Vec::new(), '\u{0007}', cell.clone(), &mut doc);
+            para(
+                "",
+                Vec::new(),
+                '\u{0007}',
+                row_end(vec![0, 100, 200]),
+                &mut doc,
+            );
+            let pictures = if with_picture {
+                vec![(true, Some(image.clone()))]
+            } else {
+                Vec::new()
+            };
+            para("Wide", pictures, '\u{0007}', cell.clone(), &mut doc);
+            para("", Vec::new(), '\u{0007}', row_end(vec![0, 200]), &mut doc);
+            para("After", Vec::new(), '\r', ParaProps::default(), &mut doc);
+            doc
+        };
+        let table = |doc: &DoclingDocument| match &doc.nodes[0] {
+            Node::Table(t) => t.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        let plain = table(&build(false));
+        assert!(plain.cell_blocks.is_none(), "{:?}", plain.cell_blocks);
+        assert_eq!(plain.rows[1], ["Wide", "Wide"]);
+
+        let doc = build(true);
+        let t = table(&doc);
+        assert_eq!(
+            t.rows[1],
+            ["<!-- image -->\n\nWide", "<!-- image -->\n\nWide"]
+        );
+        let blocks = t.cell_blocks.as_ref().expect("a rich cell");
+        assert!(blocks[0].iter().all(Vec::is_empty));
+        assert!(blocks[1][1].is_empty(), "the span's continuation");
+        let [Node::Group { children, .. }] = blocks[1][0].as_slice() else {
+            panic!("{:?}", blocks[1][0]);
+        };
+        assert!(matches!(
+            children.as_slice(),
+            [Node::Picture { image: Some(_), .. }, Node::Paragraph { text }] if text == "Wide"
+        ));
+        assert!(doc
+            .export_to_markdown()
+            .contains("| <!-- image -->  Wide |"));
+        let json: serde_json::Value = serde_json::from_str(&doc.export_to_json()).unwrap();
+        let group = &json["groups"][0];
+        assert_eq!(group["name"], "rich_cell_group_1_0_1");
+        assert_eq!(group["parent"]["$ref"], "#/tables/0");
+        assert_eq!(json["pictures"][0]["parent"]["$ref"], "#/groups/0");
+        let wide = json["tables"][0]["data"]["table_cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["start_row_offset_idx"] == 1)
+            .unwrap()
+            .clone();
+        assert_eq!(wide["text"], "Wide");
+        assert_eq!(wide["ref"]["$ref"], "#/groups/0");
+        assert_eq!(wide["col_span"], 2);
     }
 
     /// #700: the ticket's fixtures — a numbered and a bulleted list inside
@@ -4932,6 +5385,7 @@ mod tests {
                 builder.paragraph(
                     text.into(),
                     text.into(),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),

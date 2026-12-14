@@ -28,6 +28,24 @@
 //! and those two JSON references are 2.142.1's. `edge_comments_in_blocks_and_lists`
 //! is docling `main`'s at 90234a7: its `/////` comment block closes only on
 //! an identical line since docling#4394, so it runs to the end.
+//! Every `.expected.md` was re-serialized from its reference JSON by
+//! docling-core 2.109.0 (`DoclingDocument.export_to_markdown()`, docling
+//! 2.156's serializer, #1288): only `edge_unterminated_list` moved — its code
+//! block is the list item's child, now at the item's content column
+//! (docling-core#830).
+//!
+//! The documents whose output the inline whitespace contract moves (#997:
+//! `**bold**,` with no invented space, `**st**rong`) are docling 2.148.0's.
+//! All 56 were re-run through docling 2.149.0 for #1024/#1025: four moved,
+//! and those references are 2.149.0's — a block title is one line
+//! (docling#4391: `block_title_without_floating_target_keeps_content`,
+//! `text_before_block_title_is_not_merged_with_text_after`) and a span takes
+//! its grid positions (docling#5010: `incomplete_table_does_not_emit_an_empty_table_2`,
+//! `rowspan_only_cell_specifier_keeps_the_row`).
+//!
+//! #1288 (K6): `source_listing_block_becomes_code_item.expected.md` is
+//! docling-core 2.109's `export_to_markdown()` of its committed JSON — the
+//! fence names the language (docling-core#1039, ```` ```python ````).
 use std::fs;
 use std::path::{Path, PathBuf};
 

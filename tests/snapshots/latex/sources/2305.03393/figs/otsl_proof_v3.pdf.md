@@ -4,34 +4,48 @@
 
 2
 
+2
+
 A
 
 B
+
+1
+
+C
+
+D
+
+NL
+
+NL
+
+NL
+
+NL
+
+NL
 
 E
 
 1
 
+C
+
 3
 
+C L L L
+
 C
+
+U
+
+U
 
 4
 
 C
 
-1
-
-C
-
-U
-
-C L L L 2
-
-U
-
-C
-
 U
 
 U
@@ -41,30 +55,6 @@ L L L
 X X X
 
 X X X
-
-L L L
-
-C C D
-
-U
-
-C C C
-
-X
-
-C C
-
-U
-
-C C C
-
-C
-
-C C C
-
-U
-
-C C C C
 
 1 - simple cells: "C"
 
@@ -74,12 +64,26 @@ C C C C
 
 4 - 2d merges: "C", "L", "U", "X"
 
-NL
+C C
 
-NL
+L L L
 
-NL
+C C C
 
-NL
+U
 
-NL
+X
+
+C C
+
+C C C
+
+C
+
+C C C
+
+C C C C
+
+U
+
+U

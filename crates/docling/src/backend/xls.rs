@@ -56,10 +56,15 @@ impl DeclarativeBackend for XlsBackend {
 
         let mut doc = DoclingDocument::new(&source.name);
         let mut prev_item_page = false;
+        // The workbook's merge and table fill budgets, in sheet order (#1167).
+        let mut merge_budget = super::xlsx::MergeBudget::default();
+        let mut fill_budget = super::xlsx::FillBudget::default();
         for (name, typ, visible) in &metas {
             let formats = SheetFormats {
                 xfs: xfs.clone(),
                 cells: sheet_cells.next().unwrap_or_default(),
+                // BIFF has no rich values.
+                images: Default::default(),
             };
             if !matches!(typ, calamine::SheetType::WorkSheet) {
                 continue;
@@ -67,7 +72,7 @@ impl DeclarativeBackend for XlsBackend {
             let Ok(range) = workbook.worksheet_range(name) else {
                 continue;
             };
-            let merges: Merges = workbook
+            let mut merges: Merges = workbook
                 .merge_cells_by_sheet_name(name)
                 .unwrap_or_default()
                 .iter()
@@ -76,11 +81,19 @@ impl DeclarativeBackend for XlsBackend {
 
             // Same shaping as the XLSX backend: absolute cell coordinates, a
             // merge-covered cell counts as content and renders its top-left.
+            merge_budget.fit_sheet(&mut merges, &range);
             let frame = sheet_frame(&range, &merges);
             let (or, oc) = frame.origin;
 
             let mut items: Vec<((usize, usize, usize, usize), Node)> = Vec::new();
-            for t in find_tables(&range, &frame, self.skip_empty, &formats, is_1904) {
+            for t in find_tables(
+                &range,
+                &frame,
+                self.skip_empty,
+                &formats,
+                is_1904,
+                &mut fill_budget,
+            ) {
                 if let Some(label) = t.label {
                     items.push((
                         (
@@ -193,5 +206,49 @@ mod tests {
             let r = std::panic::catch_unwind(|| XlsBackend::default().convert(&src).is_err());
             assert_eq!(r.ok(), Some(true), "crafted OLE2 must be a plain error");
         }
+    }
+
+    /// One BIFF record: type, length, payload.
+    fn biff(typ: u16, data: &[u8]) -> Vec<u8> {
+        let mut r = typ.to_le_bytes().to_vec();
+        r.extend((data.len() as u16).to_le_bytes());
+        r.extend_from_slice(data);
+        r
+    }
+
+    /// RUSTSEC-2026-0628 (#1271, calamine < 0.39): a well-formed OLE2
+    /// container whose `Workbook` stream's BoundSheet8 points its sheet's
+    /// substream (`lbPlyPos`) past the stream's end. calamine 0.38 sliced
+    /// `&stream[pos..]` unchecked and panicked in `Xls::new`; 0.39 bounds
+    /// the offset. A crafted upload must be a plain error, not a crash.
+    #[test]
+    fn boundsheet_offset_past_stream_is_an_error_not_a_panic() {
+        use std::io::Write;
+        // BOF: BIFF8, workbook globals.
+        let mut bof = vec![0u8; 16];
+        bof[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        // BoundSheet8: lbPlyPos = i32::MAX, visible worksheet, name "S".
+        let mut sheet = 0x7FFF_FFFFu32.to_le_bytes().to_vec();
+        sheet.extend([0, 0, 1, 0, b'S']);
+        let mut stream = biff(0x0809, &bof);
+        stream.extend(biff(0x0085, &sheet));
+        stream.extend(biff(0x000A, &[]));
+
+        let mut comp = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+        comp.create_stream("/Workbook")
+            .unwrap()
+            .write_all(&stream)
+            .unwrap();
+        comp.flush().unwrap();
+        let bytes = comp.into_inner().into_inner();
+
+        let src = SourceDocument::from_bytes("x.xls", InputFormat::Xls, bytes);
+        let r = std::panic::catch_unwind(|| XlsBackend::default().convert(&src).is_err());
+        assert_eq!(
+            r.ok(),
+            Some(true),
+            "crafted BoundSheet8 must be a plain error"
+        );
     }
 }

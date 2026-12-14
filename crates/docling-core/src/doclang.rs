@@ -1,15 +1,17 @@
-//! DocLang XML serialization (`export_to_doclang`) — the markup inside a
-//! `.dclx` archive, mirroring docling-core's `DocLangDocSerializer` with
-//! `DocLangParams()` defaults (version 0.7, 2-space pretty indent, AUTO
-//! CDATA/content wrapping, placeholder image mode → no `<src>` data).
+//! DocLang XML serialization of the flat nodes (`export_to_doclang`) — the
+//! markup inside a `.dclx` archive, mirroring docling-core's
+//! `DocLangDocSerializer` with `DocLangParams()` defaults (version 0.10,
+//! 2-space pretty indent, AUTO CDATA/content wrapping, placeholder image
+//! mode → no `<src>` data). A document with an item tree the tree port
+//! covers is serialized from the tree instead (`doclang_tree.rs`); this is
+//! the path of the located documents (PDF, the spreadsheet and slide
+//! backends) and the ones without a tree.
 //!
-//! The Python reference builds a minified string, round-trips it through
-//! `xml.dom.minidom.toprettyxml`, filters empty lines and re-expands
-//! self-closing forms of non-self-closing tags. For the subset our `Node`
-//! model produces, that pipeline's output is reproduced *directly*: an
-//! element whose content is a single text/CDATA run renders inline
-//! (`<text>abc</text>`), anything with element children renders as an
-//! indented block. See docs in the .dclx conformance PR for the full spec.
+//! The elements are laid out as fragments, every text block body one
+//! fragment — its runs concatenated as they are, as docling-core's inline
+//! serializer does; DocLang 0.9 reads a line break inside a body as a space
+//! — and docling-core's post-processing (`doclang_xml.rs`) then unwraps the
+//! redundant `<content>` and pretty-prints the tree as upstream does.
 //!
 //! Inline formatting: our model bakes bold/italic/code/links into the text as
 //! docling-legacy Markdown markers; [`inline_runs`] re-parses those into the
@@ -20,12 +22,10 @@ use std::borrow::Cow;
 
 const INDENT: &str = "  ";
 
-/// Rendered fragments: (indent depth, content, newline-after). minidom writes
-/// a CDATA child with no indent and no trailing newline, so the next fragment
-/// (usually the parent's closing tag, at its own indent) lands on the same
-/// line — `newline` false reproduces that glue.
+/// Rendered fragments, one per line: (indent depth, content). A text block
+/// body is always one fragment; the layout is redone by the post-processing.
 struct Out {
-    lines: Vec<(i32, String, bool)>,
+    lines: Vec<(i32, String)>,
     /// Running index for exported image assets (`assets/image_{NNNNNN}_…`),
     /// incremented per body picture in document order.
     pic_index: usize,
@@ -37,6 +37,156 @@ struct Out {
     /// The referenced assets' digests and PNG bytes, decoded up front in
     /// parallel (#898); empty for the other modes, which decode as they go.
     digests: crate::pixel_digest::Assets,
+    /// The last `thread_id` handed out (#1207): document-scoped, in reading
+    /// order, from 1.
+    threads: usize,
+    /// The pages a threaded item's fragments already broke onto: the
+    /// document's own page break to each is not written again
+    /// (`_suppress_document_page_break`).
+    broken_onto: Vec<usize>,
+    /// Page breaks from the page markers ([`PageBreaks`]); `None` for a
+    /// stream that carries its own `Node::PageBreak`s.
+    pages: Option<PageBreaks>,
+    /// How many `<page_break/>`s a transition writes, and the document's
+    /// leading and trailing ones ([`Paging`]).
+    paging: Paging,
+    /// The `<track>`s written so far: a track's position, which names its
+    /// recordings in the archive.
+    tracks: usize,
+}
+
+/// docling-core's document-level page breaks (`_iterate_items(…,
+/// add_page_breaks=True)`) for a node stream that marks its pages with
+/// [`Node::PageInfo`] alone — the PDF and image pipelines' (#1155
+/// follow-up): `<page_break/>`s before the first element of a page greater
+/// than the page of the element before it — one per page from the one after
+/// it up to this one, so an empty page in between keeps its place
+/// ([`Paging`], docling-core#993) — and none before the first element but
+/// the document's leading ones. A
+/// stream with explicit [`Node::PageBreak`]s (the docling-JSON reader, the
+/// slides, sheets and DjVu pages) keeps writing exactly those. Pages count
+/// in markers, as [`Node::ProvContinuation`]'s `page_skip` does.
+#[derive(Default)]
+struct PageBreaks {
+    /// The page marker the walk is on (1 = the first).
+    page: usize,
+    /// The page of the last element written, `None` before the first.
+    written: Option<usize>,
+}
+
+/// docling-core#993's page arithmetic (`_align_page_breaks`): a transition
+/// from page `prev` to page `next` writes one `<page_break/>` per *declared*
+/// page in `(prev, next]` — at least one — so an empty page in between keeps
+/// its place; and the whole document also gets one leading break per
+/// declared page before the first content page and one trailing break per
+/// declared page after the last. The declared pages are the stream's page
+/// markers: a PDF/image stream's, one per page (numbered by their
+/// `page_no`, by their position while unnumbered), or a page-tied stream's
+/// with explicit breaks — every [`Node::PageBreak`] followed by the
+/// [`Node::PageInfo`] of the page it opens (the docling-JSON reader's, which
+/// also marks the pages no body item sits on). A stream whose breaks are not
+/// tied to page markers (slides, sheets, DOCX page breaks) keeps writing one
+/// per break, and no leading or trailing ones.
+#[derive(Default)]
+struct Paging {
+    /// The declared page numbers, ascending; empty = not page-tied.
+    declared: Vec<usize>,
+    /// The page number of each page marker of a [`PageBreaks`] stream, in
+    /// stream order; empty = the markers are numbered by position.
+    numbers: Vec<usize>,
+    /// The page of the last [`Node::PageInfo`] walked (explicit breaks).
+    current: Option<usize>,
+    /// The first content page: the page before the first break, or the first
+    /// page content was written on.
+    first: Option<usize>,
+    /// The last page a break led to (or content was written on).
+    last: Option<usize>,
+}
+
+impl Paging {
+    /// The pages of `nodes`' top-level markers when the stream is page-tied,
+    /// numbered as described on [`Paging`].
+    fn new(nodes: &[Node], markers_only: bool) -> Self {
+        let pages: Vec<usize> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::PageInfo { page_no, .. } => Some(*page_no),
+                _ => None,
+            })
+            .collect();
+        let mut sorted = pages.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let numbered = !pages.is_empty() && !pages.contains(&0) && sorted.len() == pages.len();
+        if markers_only {
+            if numbered {
+                return Self {
+                    declared: sorted,
+                    numbers: pages,
+                    ..Self::default()
+                };
+            }
+            return Self {
+                declared: (1..=pages.len()).collect(),
+                ..Self::default()
+            };
+        }
+        let tied = numbered
+            && nodes.iter().enumerate().all(|(k, n)| {
+                !matches!(n, Node::PageBreak)
+                    || matches!(nodes.get(k + 1), Some(Node::PageInfo { .. }))
+            });
+        Self {
+            declared: if tied { sorted } else { Vec::new() },
+            ..Self::default()
+        }
+    }
+
+    /// The page number of the `marker`-th page marker (1 = the first).
+    fn number(&self, marker: usize) -> usize {
+        self.numbers
+            .get(marker.wrapping_sub(1))
+            .copied()
+            .unwrap_or(marker)
+    }
+
+    /// Content written on `page`.
+    fn content_on(&mut self, page: usize) {
+        self.first.get_or_insert(page);
+        self.last = Some(self.last.map_or(page, |l| l.max(page)));
+    }
+
+    /// How many `<page_break/>`s the transition from `prev` to `next`
+    /// writes: the declared pages in `(prev, next]`, at least one.
+    fn breaks(&mut self, prev: Option<usize>, next: Option<usize>) -> usize {
+        let (Some(prev), Some(next)) = (prev, next) else {
+            return 1;
+        };
+        if self.declared.is_empty() {
+            return 1;
+        }
+        self.first.get_or_insert(prev);
+        self.last = Some(self.last.map_or(next, |l| l.max(next)));
+        let skipped = self
+            .declared
+            .iter()
+            .filter(|&&d| d > prev && d <= next)
+            .count();
+        skipped.max(1)
+    }
+
+    /// The document's leading and trailing breaks: one per declared page
+    /// before the first content page, one per declared page after the last.
+    fn edges(&self) -> (usize, usize) {
+        let Some(&lowest) = self.declared.first() else {
+            return (0, 0);
+        };
+        let first = self.first.unwrap_or(lowest);
+        let last = self.last.unwrap_or(first).max(first);
+        let leading = self.declared.iter().filter(|&&d| d < first).count();
+        let trailing = self.declared.iter().filter(|&&d| d > last).count();
+        (leading, trailing)
+    }
 }
 
 /// docling's `image_mode` for DocLang: where a picture's `<src>` points.
@@ -53,38 +203,149 @@ pub(crate) enum Pictures {
 
 impl Out {
     fn push(&mut self, depth: i32, s: impl Into<String>) {
-        self.lines.push((depth, s.into(), true));
-    }
-
-    /// A fragment with no indent and no trailing newline (CDATA glue).
-    fn push_glue(&mut self, s: impl Into<String>) {
-        self.lines.push((0, s.into(), false));
+        self.lines.push((depth, s.into()));
     }
 
     fn finish(self) -> String {
         let mut s = String::new();
-        for (d, line, nl) in self.lines {
-            // minidom writes every node's indentation prefix; only a glued
-            // fragment (CDATA/plain text child) suppresses the *newline*, so
-            // the following node's indent lands on the same line. Emitting the
-            // indent unconditionally reproduces that (glue fragments carry
-            // depth 0, contributing none).
+        for (d, line) in self.lines {
             for _ in 0..d {
                 s.push_str(INDENT);
             }
             s.push_str(&line);
-            if nl {
-                s.push('\n');
-            }
+            s.push('\n');
         }
-        // The reference's empty-line filter drops the trailing blank, so the
-        // serialized text carries no final newline; the archive writer adds
-        // exactly one back.
-        if s.ends_with('\n') {
-            s.pop();
-        }
-        s
+        // The fragments are laid out by element; every text block body is one
+        // fragment, so the whitespace between them is only ever whitespace
+        // between blocks (or at a block's edge), which DocLang 0.9 ignores.
+        // docling-core's own post-processing then lays the tree out.
+        crate::doclang_xml::finish(&s)
     }
+}
+
+/// A transcript turn of a `<track>` (docling-core#940's `_TrackTurn`): its
+/// text and its voice.
+pub(crate) struct TrackTurn {
+    pub text: String,
+    pub voice: Option<String>,
+}
+
+/// One cue of a `<track>`: a turn, or a frame (`F`: whatever the writer
+/// needs to write it) — each with its start and end in milliseconds.
+pub(crate) enum TrackCue<F> {
+    Turn(TrackTurn),
+    Frame(F),
+}
+
+/// Python's `round(seconds * 1000)` — half to even, as upstream rounds a
+/// `TrackSource` time to the milliseconds a timestamp run writes.
+pub(crate) fn track_msecs(seconds: f64) -> u64 {
+    (seconds * 1000.0).round_ties_even().max(0.0) as u64
+}
+
+/// `_create_timestamp_tokens`: `<seconds>` plus the other non-zero units
+/// (DocLang 0.10's `hours`, `minutes`, `seconds`, `msecs`).
+fn timestamp_tokens(msecs: u64) -> String {
+    let (hours, rest) = (msecs / 3_600_000, msecs % 3_600_000);
+    let (minutes, rest) = (rest / 60_000, rest % 60_000);
+    let (seconds, millis) = (rest / 1000, rest % 1000);
+    let mut s = String::new();
+    for (token, value) in [
+        ("hours", hours),
+        ("minutes", minutes),
+        ("seconds", seconds),
+        ("msecs", millis),
+    ] {
+        if value != 0 || token == "seconds" {
+            s.push_str(&format!("<{token} value=\"{value}\"/>"));
+        }
+    }
+    s
+}
+
+/// The cue blocks of a `<track>` (docling-core#940's `_track_cue_blocks`
+/// and the body `_serialize_track_cues` writes), minified: consecutive turns
+/// with the same start and end share a block; a frame is the still at its
+/// start, so it joins the first block that starts then and has no frame
+/// yet, else gets a block of its own; the blocks in start order. Each block
+/// is `<bdiv/>`, its start, its end when later than the start (an instant
+/// has none), its `<frame>` (`frame` writes the element's inside), then
+/// each turn — after its `<voice>`, or an empty one ending the previous
+/// turn's when it has none.
+pub(crate) fn track_cues_markup<F>(
+    mut cues: Vec<(u64, u64, TrackCue<F>)>,
+    mut frame: impl FnMut(F) -> String,
+) -> String {
+    struct Block<F> {
+        start: u64,
+        end: u64,
+        frame: Option<F>,
+        turns: Vec<TrackTurn>,
+    }
+    // `sorted(cues, key=start)`: stable, as Rust's sort is.
+    cues.sort_by_key(|c| c.0);
+    let mut blocks: Vec<Block<F>> = Vec::new();
+    let mut frames = Vec::new();
+    for (start, end, cue) in cues {
+        match cue {
+            TrackCue::Turn(turn) => {
+                if blocks
+                    .last()
+                    .is_none_or(|b| (b.start, b.end) != (start, end))
+                {
+                    blocks.push(Block {
+                        start,
+                        end,
+                        frame: None,
+                        turns: Vec::new(),
+                    });
+                }
+                if let Some(b) = blocks.last_mut() {
+                    b.turns.push(turn);
+                }
+            }
+            TrackCue::Frame(f) => frames.push((start, f)),
+        }
+    }
+    for (start, f) in frames {
+        match blocks
+            .iter_mut()
+            .find(|b| b.start == start && b.frame.is_none())
+        {
+            Some(b) => b.frame = Some(f),
+            None => blocks.push(Block {
+                start,
+                end: start,
+                frame: Some(f),
+                turns: Vec::new(),
+            }),
+        }
+    }
+    blocks.sort_by_key(|b| b.start);
+    let mut body = String::new();
+    for block in blocks {
+        body.push_str("<bdiv/>");
+        body.push_str(&timestamp_tokens(block.start));
+        if block.end > block.start {
+            body.push_str(&timestamp_tokens(block.end));
+        }
+        if let Some(f) = block.frame {
+            body.push_str(&format!("<frame>{}</frame>", frame(f)));
+        }
+        for (i, turn) in block.turns.into_iter().enumerate() {
+            match &turn.voice {
+                Some(v) => body.push_str(&format!(
+                    "<voice>{}</voice>",
+                    crate::doclang_xml::escape_text(v, true)
+                )),
+                // An empty voice ends the previous turn's.
+                None if i > 0 => body.push_str("<voice></voice>"),
+                None => {}
+            }
+            body.push_str(&crate::doclang_xml::escape_text(&turn.text, true));
+        }
+    }
+    body
 }
 
 /// Reverse the Markdown-oriented escaping backends bake into node text
@@ -133,19 +394,7 @@ fn unescape_stored(text: &str) -> Cow<'_, str> {
 /// closing delimiter).
 fn escape_text(text: &str) -> String {
     let raw = unescape_stored(text);
-    let text = sanitize_xml_illegal(raw.as_ref());
-    let text = text.as_ref();
-    let needs_cdata = text.contains(['"', '\'', '&', '<', '>']);
-    let needs_content = text != text.trim() || text.contains('\n');
-    let mut t = if needs_cdata {
-        format!("<![CDATA[{}]]>", text.replace("]]>", "]]]]><![CDATA[>"))
-    } else {
-        text.to_string()
-    };
-    if needs_content {
-        t = format!("<content>{t}</content>");
-    }
-    t
+    crate::doclang_xml::escape_text(raw.as_ref(), true)
 }
 
 /// An inline run of a text node after re-parsing our Markdown markers.
@@ -155,9 +404,9 @@ enum Run {
     Italic(String),
     BoldItalic(String),
     Code(String),
-    /// `[anchor](uri)` — DocLang has no inline href element; the anchor text
-    /// stays inline and, when the run is the only content, the uri becomes a
-    /// `<href uri=…/>` in the element head.
+    /// `[anchor](uri)`: when the run is the only content, the uri becomes a
+    /// `<href uri=…/>` in the element head; inside other content, the run is
+    /// a `<text>` with that head.
     Link {
         anchor: String,
         uri: String,
@@ -463,16 +712,26 @@ fn emit_text_element(
     let only_plain = runs.len() == 1 && matches!(runs[0], Run::Plain(_));
     // A lone `[anchor](uri)` becomes `<href uri=…/>` in the head; the anchor's
     // own markers still render (`[***x***](u)` → href + `<italic><bold>…`).
-    if runs.len() == 1 {
-        if let Run::Link { anchor, uri } = &runs[0] {
-            out.push(depth, format!("<{tag_open}>"));
-            out.push(depth + 1, format!("<href uri=\"{}\"/>", attr_escape(uri)));
-            if !anchor.trim().is_empty() {
-                emit_runs(out, depth + 1, inline_runs(anchor));
+    // So does a link every run shares (`[plain](u) [**bold**](u)`, the runs
+    // apart only by whitespace): docling-core's `_shared_href` moves it to
+    // the element (docling-core#1019) — never to a heading, which reads
+    // formatted-only content as flat text, so its runs keep their links.
+    if let Some(uri) = shared_link(&runs).filter(|_| runs.len() == 1 || tag != "heading") {
+        out.push(depth, format!("<{tag_open}>"));
+        out.push(depth + 1, format!("<href uri=\"{}\"/>", attr_escape(uri)));
+        let mut body = Vec::new();
+        for run in &runs {
+            match run {
+                Run::Link { anchor, .. } => body.extend(inline_runs(anchor)),
+                Run::Plain(t) => body.push(Run::Plain(t.clone())),
+                _ => {}
             }
-            out.push(depth, format!("</{tag}>"));
-            return;
         }
+        if !body.is_empty() {
+            emit_runs(out, depth + 1, body);
+        }
+        out.push(depth, format!("</{tag}>"));
+        return;
     }
     if only_plain {
         let mut body = escape_text(text);
@@ -497,6 +756,20 @@ fn emit_text_element(
     out.push(depth, format!("</{tag}>"));
 }
 
+/// The link of runs that are all `[anchor](uri)` with one target, apart from
+/// whitespace between them.
+fn shared_link(runs: &[Run]) -> Option<&str> {
+    let mut uri = None;
+    for run in runs {
+        match run {
+            Run::Link { uri: u, .. } if uri.is_none_or(|x: &str| x == u) => uri = Some(u.as_str()),
+            Run::Plain(t) if t.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    uri
+}
+
 /// Whether `text` (Markdown) holds a bold, italic or code run — a mixed
 /// caption or furniture text, written with its runs; plain text keeps its
 /// established form.
@@ -510,46 +783,73 @@ fn has_styled_runs(text: &str) -> bool {
 }
 
 fn emit_runs(out: &mut Out, depth: i32, runs: Vec<Run>) {
+    let body = runs_markup(runs);
+    if !body.is_empty() {
+        out.push(depth, body);
+    }
+}
+
+/// The markup of a text block body from its runs, concatenated as they are:
+/// each run carries its own boundary whitespace (DocLang 0.9 — a line break
+/// between runs would read as a space), escaped per run as docling-core
+/// escapes each run's text item; the redundant `<content>` wrappers go in
+/// the post-processing.
+fn runs_markup(runs: Vec<Run>) -> String {
+    let mut s = String::new();
     for run in runs {
         match run {
             Run::Plain(t) => {
                 let t = t.trim_matches('\n');
                 if !t.is_empty() {
-                    emit_text_node(out, depth, t);
+                    s.push_str(&plain_markup(t));
                 }
             }
-            Run::Bold(t) => out.push(depth, format!("<bold>{}</bold>", escape_text(&t))),
-            Run::Italic(t) => out.push(depth, format!("<italic>{}</italic>", escape_text(&t))),
-            Run::BoldItalic(t) => {
-                out.push(depth, "<italic>".to_string());
-                out.push(depth + 1, format!("<bold>{}</bold>", escape_text(&t)));
-                out.push(depth, "</italic>".to_string());
-            }
-            Run::Code(t) => out.push(depth, format!("<code>{}</code>", escape_text(&t))),
-            Run::Link { anchor, .. } => {
-                // Inline scope: DocLang drops the target, keeps the anchor.
-                if !anchor.is_empty() {
-                    emit_text_node(out, depth, &anchor);
+            Run::Bold(t) => s.push_str(&format!("<bold>{}</bold>", escape_text(&t))),
+            Run::Italic(t) => s.push_str(&format!("<italic>{}</italic>", escape_text(&t))),
+            Run::BoldItalic(t) => s.push_str(&format!(
+                "<italic><bold>{}</bold></italic>",
+                escape_text(&t)
+            )),
+            Run::Code(t) => s.push_str(&format!("<code>{}</code>", escape_text(&t))),
+            Run::Link { anchor, uri } => {
+                // An href applies to all content of its element, so a linked
+                // run gets an element of its own (docling-core#1019); a run
+                // left with no content has nothing to link.
+                let body = runs_markup(inline_runs(&anchor));
+                if !body.is_empty() {
+                    s.push_str(&format!(
+                        "<text><href uri=\"{}\"/>{body}</text>",
+                        attr_escape(&uri)
+                    ));
                 }
             }
         }
     }
+    s
 }
 
 /// A text node in block (element-children) context: plain data indents like
 /// any child; a `<content>` wrapper is a normal element; bare CDATA glues to
 /// the next fragment with no indent/newline (minidom's CDATA rule).
 fn emit_text_node(out: &mut Out, depth: i32, text: &str) {
-    let e = escape_text(text);
-    if e.starts_with("<![CDATA[") {
-        out.push_glue(e);
-    } else if is_rtl(text) {
-        // docling's DocLang post-processing wraps a right-to-left text in
-        // `<rtl>` (docling-core's `serialize_rtl`), so a reader knows the run's
-        // direction without re-running the bidi algorithm.
-        out.push(depth, format!("<rtl>{e}</rtl>"));
+    out.push(depth, plain_markup(text));
+}
+
+/// A plain run's markup: escaped, and — docling's DocLang post-processing,
+/// docling-core's `serialize_rtl` — wrapped in `<rtl>` when right-to-left, so
+/// a reader knows the run's direction without re-running the bidi algorithm.
+fn plain_markup(text: &str) -> String {
+    rtl_markup(escape_text(text), text)
+}
+
+/// `markup` — `text` escaped — in `<rtl>` when `text` reads right to left:
+/// docling-core's `serialize_rtl`, which since docling-core#1087 also runs on
+/// captions, footnotes and plain table cells.
+fn rtl_markup(markup: String, text: &str) -> String {
+    if is_rtl(text) {
+        format!("<rtl>{markup}</rtl>")
     } else {
-        out.push(depth, e);
+        markup
     }
 }
 
@@ -685,10 +985,8 @@ static IDENTITY_LABELS: &[&str] = &[
     "YAML",
 ];
 
-/// Emit a `<code>` element. With a resolved language, a `<label value=…/>` head
-/// forces the block form (matching docling); the code text follows as a text
-/// child (CDATA/plain glued to the closing tag, `<content>`-wrapped text on its
-/// own line). Without a language, single-fragment text renders inline.
+/// A `<code>`: the head (`_element_head_prefix`'s order: the Linguist label
+/// of a known language, then the location), then the escaped body.
 fn emit_code(
     out: &mut Out,
     depth: i32,
@@ -698,44 +996,19 @@ fn emit_code(
 ) {
     let label = language.and_then(code_lang_label);
     let escaped = escape_text(text);
-    let is_content_element = escaped.starts_with("<content>");
-    // Layout provenance forces the block form: `<location>` tokens follow the
-    // opening `<code>`, before the (optional) label and the code body.
-    if let Some(loc) = location {
-        out.push(depth, "<code>".to_string());
-        push_location(out, depth + 1, loc);
-        if let Some(l) = label {
-            out.push(depth + 1, format!("<label value=\"{}\"/>", attr_escape(l)));
-        }
-        if is_content_element {
-            out.push(depth + 1, escaped);
-        } else {
-            out.push_glue(escaped);
-        }
-        out.push(depth, "</code>".to_string());
+    if location.is_none() && label.is_none() {
+        out.push(depth, format!("<code>{escaped}</code>"));
         return;
     }
-    match (label, is_content_element) {
-        (None, false) => out.push(depth, format!("<code>{escaped}</code>")),
-        (None, true) => {
-            out.push(depth, "<code>".to_string());
-            out.push(depth + 1, escaped);
-            out.push(depth, "</code>".to_string());
-        }
-        (Some(l), false) => {
-            out.push(depth, "<code>".to_string());
-            out.push(depth + 1, format!("<label value=\"{}\"/>", attr_escape(l)));
-            // Text child glues at column 0; the closing tag keeps its indent.
-            out.push_glue(escaped);
-            out.push(depth, "</code>".to_string());
-        }
-        (Some(l), true) => {
-            out.push(depth, "<code>".to_string());
-            out.push(depth + 1, format!("<label value=\"{}\"/>", attr_escape(l)));
-            out.push(depth + 1, escaped);
-            out.push(depth, "</code>".to_string());
-        }
+    out.push(depth, "<code>".to_string());
+    if let Some(l) = label {
+        out.push(depth + 1, format!("<label value=\"{}\"/>", attr_escape(l)));
     }
+    if let Some(loc) = location {
+        push_location(out, depth + 1, loc);
+    }
+    out.push(depth + 1, escaped);
+    out.push(depth, "</code>".to_string());
 }
 
 /// Emit the four `<location>` provenance tokens (`x0,y0,x1,y1`) as element
@@ -747,7 +1020,7 @@ fn push_location(out: &mut Out, depth: i32, loc: &[u16; 4]) {
 }
 
 /// A `<table>`: the element head — the location block, then the caption —
-/// and the cells after it, the DocLang 0.7 schema's `element_head` order
+/// and the cells after it, the DocLang schema's `element_head` order
 /// (docling-core writes it so too). The caption used to come first, ahead
 /// of the location, which the schema rejects (#797).
 fn emit_table(out: &mut Out, depth: i32, table: &Table) {
@@ -766,11 +1039,29 @@ fn emit_table(out: &mut Out, depth: i32, table: &Table) {
         } else {
             // `caption` arrives already escaped (backend convention), so it
             // is emitted verbatim.
-            out.push(depth + 1, format!("<caption>{cap}</caption>"));
+            let rtl = rtl_markup(cap.to_string(), &unescape_stored(cap));
+            out.push(depth + 1, format!("<caption>{rtl}</caption>"));
         }
     }
     emit_table_rows(out, depth, table);
     out.push(depth, "</table>".to_string());
+    // `_serialize_floating_satellites`: a table with footnotes is wrapped
+    // with them in a `<group>`, the footnotes after it (the flat nodes do
+    // not place them by layout). The post-processing lays the group out.
+    let notes: Vec<&String> = table.footnotes.iter().filter(|n| !n.is_empty()).collect();
+    if !notes.is_empty() {
+        let at = out
+            .lines
+            .iter()
+            .rposition(|(d, line)| *d == depth && line == "<table>")
+            .unwrap_or(0);
+        out.lines.insert(at, (depth, "<group>".to_string()));
+        for note in notes {
+            let body = rtl_markup(escape_text(note), note);
+            out.push(depth, format!("<footnote>{body}</footnote>"));
+        }
+        out.push(depth, "</group>".to_string());
+    }
 }
 
 /// A chart — docling's `PictureItem` with a tabular chart-data annotation:
@@ -796,7 +1087,7 @@ fn emit_chart(
     if let Some(cap) = caption {
         out.push(
             depth + 1,
-            format!("<caption>{}</caption>", escape_text(cap)),
+            format!("<caption>{}</caption>", rtl_markup(escape_text(cap), cap)),
         );
     }
     out.push(depth + 1, "<tabular>".to_string());
@@ -924,16 +1215,32 @@ pub(crate) fn render(nodes: &[Node], pictures: Pictures) -> (String, Vec<(String
     } else {
         crate::pixel_digest::Assets::empty()
     };
+    let markers_only = nodes.iter().any(|n| matches!(n, Node::PageInfo { .. }))
+        && !nodes.iter().any(|n| matches!(n, Node::PageBreak));
     let mut out = Out {
         lines: Vec::new(),
         pic_index: 0,
         assets: matches!(pictures, Pictures::Referenced { collect: true }).then(Vec::new),
         pictures,
         digests,
+        threads: 0,
+        tracks: 0,
+        broken_onto: Vec::new(),
+        pages: markers_only.then(PageBreaks::default),
+        paging: Paging::new(nodes, markers_only),
     };
-    out.push(0, "<doclang version=\"0.7\">".to_string());
+    out.push(0, "<doclang version=\"0.10\">".to_string());
     let mut i = 0usize;
     emit_nodes(&mut out, 1, nodes, &mut i, 0);
+    // docling-core#993: the declared pages before the first content page
+    // and after the last keep their places too.
+    let (leading, trailing) = out.paging.edges();
+    for _ in 0..leading {
+        out.lines.insert(1, (1, "<page_break/>".to_string()));
+    }
+    for _ in 0..trailing {
+        out.push(1, "<page_break/>".to_string());
+    }
     out.push(0, "</doclang>".to_string());
     let assets = out.assets.take().unwrap_or_default();
     (out.finish(), assets)
@@ -943,6 +1250,54 @@ pub(crate) fn render(nodes: &[Node], pictures: Pictures) -> (String, Vec<(String
 /// `<list>` blocks (recursing for deeper levels).
 fn emit_nodes(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u8) {
     while *i < nodes.len() {
+        // A page marker of a stream without explicit breaks: the next
+        // element written starts this page ([`PageBreaks`]).
+        if let (Node::PageInfo { .. }, Some(pages)) = (&nodes[*i], out.pages.as_mut()) {
+            pages.page += 1;
+            let page = pages.page;
+            let number = out.paging.number(page);
+            // A threaded item's fragment already broke onto this page.
+            if let Some(k) = out.broken_onto.iter().position(|&b| b == number) {
+                out.broken_onto.remove(k);
+                if let Some(pages) = out.pages.as_mut() {
+                    pages.written = Some(page);
+                }
+            }
+            *i += 1;
+            continue;
+        }
+        let start = out.lines.len();
+        if !emit_node(out, depth, nodes, i, level) {
+            break;
+        }
+        if out.lines.len() > start {
+            if let Some(pages) = out.pages.as_mut() {
+                let (page, written) = (pages.page, pages.written);
+                // A threaded item's last fragment may sit on a later page.
+                pages.written = Some(written.map_or(page, |w| w.max(page)));
+                if let Some(w) = written.filter(|&w| page > w) {
+                    let (prev, next) = (out.paging.number(w), out.paging.number(page));
+                    for _ in 0..out.paging.breaks(Some(prev), Some(next)) {
+                        out.lines
+                            .insert(start, (depth, "<page_break/>".to_string()));
+                    }
+                } else if page > 0 {
+                    let number = out.paging.number(page);
+                    out.paging.content_on(number);
+                }
+            }
+        }
+    }
+}
+
+/// One element of [`emit_nodes`]' walk at `nodes[*i]`, advancing `i`;
+/// `false` when the walk at this list level ends there.
+fn emit_node(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u8) -> bool {
+    {
+        if let Some(next) = emit_threaded(out, depth, nodes, *i) {
+            *i = next;
+            return true;
+        }
         match &nodes[*i] {
             Node::Heading { level, text } => {
                 let open = if *level <= 1 {
@@ -971,7 +1326,7 @@ fn emit_nodes(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u
                 *i += 1;
             }
             Node::Caption { text, href } => {
-                emit_caption(out, depth, text, href.as_deref());
+                emit_standalone_caption(out, depth, text, href.as_deref(), None);
                 *i += 1;
             }
             Node::LabeledText { .. } => {
@@ -986,15 +1341,16 @@ fn emit_nodes(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u
                 *i += 1;
             }
             Node::CheckboxItem { checked, text } => {
-                // A `<text>` with a `<checkbox class="selected|unselected"/>` head
-                // element and the label text child (block form).
+                // A `<text>` opening with `<checkbox class="selected|unselected"/>`,
+                // the label right after it — one body, so no space between.
                 let class = if *checked { "selected" } else { "unselected" };
-                out.push(depth, "<text>".to_string());
-                out.push(depth + 1, format!("<checkbox class=\"{class}\"/>"));
-                if !text.is_empty() {
-                    out.push(depth + 1, escape_text(text));
-                }
-                out.push(depth, "</text>".to_string());
+                out.push(
+                    depth,
+                    format!(
+                        "<text><checkbox class=\"{class}\"/>{}</text>",
+                        escape_text(text)
+                    ),
+                );
                 *i += 1;
             }
             Node::Code { language, text, .. } => {
@@ -1101,9 +1457,13 @@ fn emit_nodes(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u
             }
             Node::ListItem { level: l, .. } => {
                 if *l < level {
-                    return; // caller's list continues / closes
+                    return false; // caller's list continues / closes
                 }
                 emit_list(out, depth, nodes, i, *l);
+            }
+            Node::TrackItem { .. } => {
+                emit_track(out, depth, None, &nodes[*i]);
+                *i += 1;
             }
             // DocLang has no group element: a group's children render in place.
             // A layered group (a hidden sheet) stamps its layer on each child,
@@ -1134,6 +1494,13 @@ fn emit_nodes(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u
                 unwrapped, runs, ..
             } => {
                 emit_inline_group(out, depth, *unwrapped, runs);
+                *i += 1;
+            }
+            // Unlocated (the stage only marks located PDF items): the runs
+            // as an inline group.
+            Node::ScriptText { runs, .. } => {
+                let runs: Vec<InlineRun> = runs.iter().map(script_inline_run).collect();
+                emit_inline_group(out, depth, false, &runs);
                 *i += 1;
             }
             Node::Furniture { layer, inner } => {
@@ -1168,12 +1535,37 @@ fn emit_nodes(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u
                 *i += 1;
             }
             Node::PageBreak => {
-                out.push(depth, "<page_break/>".to_string());
+                // Onto a page a threaded item's fragments already broke onto:
+                // that break was written between them.
+                let onto = match nodes.get(*i + 1) {
+                    Some(Node::PageInfo { page_no, .. }) => Some(*page_no),
+                    _ => None,
+                };
+                match onto.and_then(|p| out.broken_onto.iter().position(|&b| b == p)) {
+                    Some(k) => {
+                        out.broken_onto.remove(k);
+                    }
+                    None => {
+                        let prev = out.paging.current;
+                        for _ in 0..out.paging.breaks(prev, onto) {
+                            out.push(depth, "<page_break/>".to_string());
+                        }
+                    }
+                }
                 *i += 1;
             }
             // Page markers feed the JSON export only — DocLang stays unchanged
             // (its geometry travels in the <location> tokens).
-            Node::PageInfo { .. } => {
+            Node::PageInfo { page_no, .. } => {
+                // A page-tied stream's page ([`Paging`]): the first one walked
+                // is the first content page.
+                if !out.paging.declared.is_empty() && out.pages.is_none() {
+                    out.paging.current = Some(*page_no);
+                    out.paging.first.get_or_insert(*page_no);
+                }
+                *i += 1;
+            }
+            Node::ProvContinuation { .. } => {
                 *i += 1;
             }
             // A link destination (#852) feeds the JSON export only.
@@ -1192,234 +1584,25 @@ fn emit_nodes(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u
             }
         }
     }
+    true
 }
 
-/// One minidom child of the dump's `<text>`: a plain text node, a `<![CDATA[…]]>`
-/// section, or a formatted element (`<italic>…</italic>`).
-enum DumpNode {
-    Text(String),
-    Cdata(String),
-    Elem(String),
-}
-
-/// Render docling's plain-text backend dump: the whole file as one `<text>` item,
-/// serialized the way `xml.dom.minidom.toprettyxml` renders a `<text>` element.
-///
-/// docling applies inline Markdown to the text item, then builds a minified
-/// `<text>…</text>` string — each source line a record, `*`-emphasis converted to
-/// `<italic>`, XML-significant lines (`" ' & < >`) wrapped in `<![CDATA[…]]>` — and
-/// pretty-prints it, dropping blank lines. This reproduces that pipeline: parse the
-/// emphasis ([`dump_records`]), assemble the minidom child nodes, then simulate
-/// `toprettyxml`, which writes a text node as `indent + data`, a CDATA section as a
-/// bare `<![CDATA[…]]>` (no indent, no newline — so the next child's indent glues
-/// onto its line), and an element as `indent + <tag>…</tag>`.
+/// A plain-text dump: one text item holding the whole text — docling-core's
+/// `_escape_text` of it (a CDATA section when it holds XML-significant
+/// characters, a `<content>` wrapper for its line breaks, which DocLang 0.9
+/// would otherwise read as spaces).
 fn emit_text_dump(out: &mut Out, depth: i32, text: &str) {
-    let records = dump_records(text);
-    if records.is_empty() {
-        out.push(depth, "<text></text>".to_string());
-        return;
-    }
-    // Assemble the `<text>` element's minidom children. Consecutive plain records
-    // (and the `\n` record separators around them) collapse into one text node; a
-    // CDATA or formatted record breaks the run into its own node.
-    let mut nodes: Vec<DumpNode> = Vec::new();
-    let mut buf = String::new();
-    for (r, (line, italic)) in records.iter().enumerate() {
-        if r > 0 {
-            buf.push('\n'); // the record separator
-        }
-        let raw = unescape_stored(line);
-        let s = raw.as_ref();
-        let is_cdata = s.contains(['"', '\'', '&', '<', '>']);
-        if *italic || is_cdata {
-            if !buf.is_empty() {
-                nodes.push(DumpNode::Text(std::mem::take(&mut buf)));
-            }
-            let inner = if is_cdata {
-                format!("<![CDATA[{s}]]>")
-            } else {
-                s.to_string()
-            };
-            if *italic {
-                nodes.push(DumpNode::Elem(format!("<italic>{inner}</italic>")));
-            } else {
-                nodes.push(DumpNode::Cdata(inner));
-            }
-        } else {
-            buf.push_str(s);
-        }
-    }
-    if !buf.is_empty() {
-        nodes.push(DumpNode::Text(buf));
-    }
-
-    // A lone text node is a single text child — minidom renders it inline.
-    if let [DumpNode::Text(d)] = nodes.as_slice() {
-        out.push(depth, format!("<text>{d}\n</text>"));
-        return;
-    }
-
-    // Simulate `toprettyxml`: element/text children indent at depth+1, CDATA sits
-    // bare; then drop the blank lines docling's empty-line filter removes.
-    let ind_child = INDENT.repeat((depth + 1).max(0) as usize);
-    let ind_self = INDENT.repeat(depth.max(0) as usize);
-    let mut raw = String::new();
-    for node in &nodes {
-        match node {
-            DumpNode::Text(d) => {
-                raw.push_str(&ind_child);
-                raw.push_str(d);
-                raw.push('\n');
-            }
-            DumpNode::Cdata(b) => raw.push_str(b),
-            DumpNode::Elem(b) => {
-                raw.push_str(&ind_child);
-                raw.push_str(b);
-                raw.push('\n');
-            }
-        }
-    }
-    let full = format!("{ind_self}<text>\n{raw}{ind_self}</text>");
-    for line in full.split('\n') {
-        if !line.trim().is_empty() {
-            out.push(0, line.to_string());
-        }
-    }
+    out.push(depth, format!("<text>{}</text>", escape_text(text)));
 }
 
-/// Parse a plain-text dump into one record per line, applying docling's inline
-/// Markdown: CommonMark `*`/`**` emphasis (flanking rules + the delimiter-stack
-/// match) is stripped and its span flagged `italic`; a Markdown thematic break (a
-/// line of only underscores) collapses to ten underscores; blank lines drop out.
-fn dump_records(text: &str) -> Vec<(String, bool)> {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-
-    struct Delim {
-        pos: usize,
-        length: usize,
-        rem: usize,
-        can_open: bool,
-        can_close: bool,
+/// A [`Node::ScriptText`] run as an inline run: its text at its script
+/// position, no other formatting.
+fn script_inline_run(run: &crate::ScriptRun) -> InlineRun {
+    InlineRun {
+        text: run.text.clone(),
+        script: run.script,
+        ..InlineRun::default()
     }
-    let is_ws = |c: Option<char>| c.is_none_or(|c| c.is_whitespace());
-    let is_punct =
-        |c: Option<char>| c.is_some_and(|c| "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".contains(c));
-
-    // Delimiter runs of `*`, each tagged left-/right-flanking (CommonMark 6.2).
-    let mut delims: Vec<Delim> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        if chars[i] == '*' {
-            let mut j = i;
-            while j < n && chars[j] == '*' {
-                j += 1;
-            }
-            let prev = (i > 0).then(|| chars[i - 1]);
-            let next = (j < n).then(|| chars[j]);
-            let left = !is_ws(next) && (!is_punct(next) || is_ws(prev) || is_punct(prev));
-            let right = !is_ws(prev) && (!is_punct(prev) || is_ws(next) || is_punct(next));
-            delims.push(Delim {
-                pos: i,
-                length: j - i,
-                rem: j - i,
-                can_open: left,
-                can_close: right,
-            });
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-
-    // Match closers to the nearest eligible opener (CommonMark "process emphasis"),
-    // marking the delimiter characters consumed and the spanned text emphasized.
-    let mut emph = vec![false; n];
-    let mut consumed = vec![false; n];
-    let mut ci = 0;
-    while ci < delims.len() {
-        if !(delims[ci].can_close && delims[ci].rem > 0) {
-            ci += 1;
-            continue;
-        }
-        let mut found: Option<usize> = None;
-        let mut oi = ci as i64 - 1;
-        while oi >= 0 {
-            let o = &delims[oi as usize];
-            let c = &delims[ci];
-            if o.can_open && o.rem > 0 {
-                // "Rule of three": a run may not close its own kind when the
-                // combined length is a multiple of three (unless both are).
-                let odd = (o.can_close || c.can_open)
-                    && (o.length + c.length) % 3 == 0
-                    && !(o.length % 3 == 0 && c.length % 3 == 0);
-                if !odd {
-                    found = Some(oi as usize);
-                    break;
-                }
-            }
-            oi -= 1;
-        }
-        let Some(fi) = found else {
-            ci += 1;
-            continue;
-        };
-        let use_ = if delims[fi].rem >= 2 && delims[ci].rem >= 2 {
-            2
-        } else {
-            1
-        };
-        let oend = delims[fi].pos + delims[fi].rem;
-        for c in consumed.iter_mut().take(oend).skip(oend - use_) {
-            *c = true;
-        }
-        let cstart = delims[ci].pos + (delims[ci].length - delims[ci].rem);
-        for c in consumed.iter_mut().take(cstart + use_).skip(cstart) {
-            *c = true;
-        }
-        for e in emph.iter_mut().take(cstart).skip(oend) {
-            *e = true;
-        }
-        delims[fi].rem -= use_;
-        delims[ci].rem -= use_;
-        delims.drain((fi + 1)..ci);
-        ci = if delims[fi].rem == 0 { fi + 1 } else { fi };
-    }
-
-    // Drop the consumed markers, then split into lines carrying their emphasis.
-    let mut records: Vec<(String, bool)> = Vec::new();
-    let mut line = String::new();
-    let mut line_italic = false;
-    let push_line = |line: &mut String, italic: &mut bool, out: &mut Vec<(String, bool)>| {
-        let text = std::mem::take(line);
-        let ital = std::mem::replace(italic, false);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        // A Markdown thematic break (underscores only) normalizes to ten.
-        let norm = if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '_') {
-            "_".repeat(10)
-        } else {
-            text
-        };
-        out.push((norm, ital));
-    };
-    for k in 0..n {
-        if consumed[k] {
-            continue;
-        }
-        if chars[k] == '\n' {
-            push_line(&mut line, &mut line_italic, &mut records);
-        } else {
-            line.push(chars[k]);
-            if emph[k] {
-                line_italic = true;
-            }
-        }
-    }
-    push_line(&mut line, &mut line_italic, &mut records);
-    records
 }
 
 /// Render a [`Node::InlineGroup`] — docling's `InlineGroup`. Reproduces the
@@ -1436,39 +1619,14 @@ fn dump_records(text: &str) -> Vec<(String, bool)> {
 ///   an all-plain wrapped group collapses to a single inline text node with a
 ///   trailing newline before `</text>`.
 fn emit_inline_group(out: &mut Out, depth: i32, unwrapped: bool, runs: &[InlineRun]) {
-    let has_styled = runs.iter().any(|r| !r.is_plain());
-
+    let body = inline_runs_markup(runs);
     if unwrapped {
-        for run in runs {
-            if run.is_plain() {
-                out.push(0, escape_text(&run.text));
-            } else if run.formula {
-                out.push(
-                    depth,
-                    format!("<formula>{}</formula>", escape_text(&run.text)),
-                );
-            } else {
-                emit_styled(out, depth, &style_tags(run), &escape_text(&run.text));
-            }
+        if !body.is_empty() {
+            out.push(depth, body);
         }
-        return;
+    } else {
+        out.push(depth, format!("<text>{body}</text>"));
     }
-
-    // Wrapped: an all-plain group is a single text node — inline form, runs
-    // joined by "\n" with the serializer's trailing "\n" before `</text>`.
-    if !has_styled {
-        let joined = runs
-            .iter()
-            .map(|r| escape_text(&r.text))
-            .collect::<Vec<_>>()
-            .join("\n");
-        out.push(depth, format!("<text>{joined}\n</text>"));
-        return;
-    }
-
-    out.push(depth, "<text>".to_string());
-    emit_inline_runs_body(out, depth + 1, runs);
-    out.push(depth, "</text>".to_string());
 }
 
 /// Emit the child runs of an inline group at `depth` (the body shared by a
@@ -1477,32 +1635,27 @@ fn emit_inline_group(out: &mut Out, depth: i32, unwrapped: bool, runs: &[InlineR
 /// (its record delimiter's leading newline), except the first child, which has
 /// no leading newline and stays indented. Styled/formula runs are elements.
 fn emit_inline_runs_body(out: &mut Out, depth: i32, runs: &[InlineRun]) {
-    for (i, run) in runs.iter().enumerate() {
-        if run.is_plain() {
-            let e = escape_text(&run.text);
-            let d = if e.starts_with("<content>") || i == 0 {
-                depth
-            } else {
-                0
-            };
-            if e.starts_with("<![CDATA[") && i + 1 == runs.len() && d == 0 {
-                // minidom writes a trailing CDATA bare (no newline); the "\n"
-                // record delimiter that follows still writes its indentation
-                // before its newline, leaving trailing spaces on the CDATA line
-                // (the blank line it opens is dropped by the empty-line filter).
-                out.push_glue(e);
-                out.push(depth, "");
-            } else {
-                out.push(d, e);
-            }
-        } else if run.formula {
-            out.push(
-                depth,
-                format!("<formula>{}</formula>", escape_text(&run.text)),
-            );
-        } else {
-            emit_styled(out, depth, &style_tags(run), &escape_text(&run.text));
-        }
+    let body = inline_runs_markup(runs);
+    if !body.is_empty() {
+        out.push(depth, body);
+    }
+}
+
+/// An inline group's runs concatenated (`DocLangInlineSerializer`: no
+/// delimiter — each run carries its own whitespace).
+fn inline_runs_markup(runs: &[InlineRun]) -> String {
+    runs.iter().map(inline_run_markup).collect()
+}
+
+/// One run of an inline group: a plain text node, a `<formula>`, or the
+/// run's formatting tags around its escaped text.
+fn inline_run_markup(run: &InlineRun) -> String {
+    if run.is_plain() {
+        escape_text(&run.text)
+    } else if run.formula {
+        format!("<formula>{}</formula>", escape_text(&run.text))
+    } else {
+        styled(&style_tags(run), &escape_text(&run.text))
     }
 }
 
@@ -1538,16 +1691,12 @@ fn style_tags(run: &InlineRun) -> Vec<&'static str> {
 /// single tag renders inline (`<bold>x</bold>`); nested tags render block-form,
 /// the innermost (a text child) inline — matching minidom's single-text-child
 /// rule at each level.
-fn emit_styled(out: &mut Out, depth: i32, tags: &[&str], inner: &str) {
-    match tags {
-        [] => emit_text_node(out, depth, inner),
-        [tag] => out.push(depth, format!("<{tag}>{inner}</{tag}>")),
-        [tag, rest @ ..] => {
-            out.push(depth, format!("<{tag}>"));
-            emit_styled(out, depth + 1, rest, inner);
-            out.push(depth, format!("</{tag}>"));
-        }
+fn styled(tags: &[&str], inner: &str) -> String {
+    let mut s = inner.to_string();
+    for tag in tags.iter().rev() {
+        s = format!("<{tag}>{s}</{tag}>");
     }
+    s
 }
 
 /// The `(anchor, uri)` of a text that is nothing but one `[anchor](uri)` link —
@@ -1569,7 +1718,10 @@ fn lone_link(text: &str) -> Option<(String, String)> {
 /// HTML `<title>`, section chrome) and body text (docx comments, nav items) are
 /// emitted with the layer token; other nodes fall back to their body rendering.
 fn emit_furniture(out: &mut Out, depth: i32, layer: ContentLayer, inner: &Node) {
-    let token = format!("<layer value=\"{}\"/>", layer.value());
+    let token = format!(
+        "<layer value=\"{}\"/>",
+        crate::doclang_xml::layer_value(layer)
+    );
     match inner {
         Node::Heading { level, text } => {
             let open = if *level <= 1 {
@@ -1616,13 +1768,13 @@ fn emit_furniture(out: &mut Out, depth: i32, layer: ContentLayer, inner: &Node) 
         // precedes the `<checkbox>` head, like every other furniture element.
         Node::CheckboxItem { checked, text } => {
             let class = if *checked { "selected" } else { "unselected" };
-            out.push(depth, "<text>".to_string());
-            out.push(depth + 1, token);
-            out.push(depth + 1, format!("<checkbox class=\"{class}\"/>"));
-            if !text.is_empty() {
-                out.push(depth + 1, escape_text(text));
-            }
-            out.push(depth, "</text>".to_string());
+            out.push(
+                depth,
+                format!(
+                    "<text>{token}<checkbox class=\"{class}\"/>{}</text>",
+                    escape_text(text)
+                ),
+            );
         }
         // A located notes text (PPTX speaker notes: docling gives them a zero
         // bbox provenance): layer token first, then the location tokens.
@@ -1642,13 +1794,11 @@ fn emit_furniture(out: &mut Out, depth: i32, layer: ContentLayer, inner: &Node) 
                 emit_furniture(out, depth, layer, inner);
                 let at = out.lines[start..]
                     .iter()
-                    .position(|(d, line, _)| *d == depth + 1 && *line == token)
+                    .position(|(d, line)| *d == depth + 1 && *line == token)
                     .map_or(start + 1, |p| start + p + 1);
                 for (k, v) in location.iter().enumerate() {
-                    out.lines.insert(
-                        at + k,
-                        (depth + 1, format!("<location value=\"{v}\"/>"), true),
-                    );
+                    out.lines
+                        .insert(at + k, (depth + 1, format!("<location value=\"{v}\"/>")));
                 }
             } else {
                 // A located heading or table (a hidden PPTX slide's title, a
@@ -1661,9 +1811,9 @@ fn emit_furniture(out: &mut Out, depth: i32, layer: ContentLayer, inner: &Node) 
                 if out.lines.len() > start {
                     let at = out.lines[start..]
                         .iter()
-                        .position(|(d, line, _)| *d == depth + 1 && line.starts_with("<location "))
+                        .position(|(d, line)| *d == depth + 1 && line.starts_with("<location "))
                         .map_or(start + 1, |p| start + p);
-                    out.lines.insert(at, (depth + 1, token, true));
+                    out.lines.insert(at, (depth + 1, token));
                 }
             }
         }
@@ -1671,21 +1821,13 @@ fn emit_furniture(out: &mut Out, depth: i32, layer: ContentLayer, inner: &Node) 
         // wrapped in `<text>`, with each child run carrying its own layer token
         // (docling stamps the layer on every text item of the group).
         Node::InlineGroup { runs, .. } => {
-            out.push(depth, "<text>".to_string());
-            for run in runs {
-                out.push(depth + 1, token.clone());
-                if run.is_plain() {
-                    out.push(depth + 1, escape_text(&run.text));
-                } else if run.formula {
-                    out.push(
-                        depth + 1,
-                        format!("<formula>{}</formula>", escape_text(&run.text)),
-                    );
-                } else {
-                    emit_styled(out, depth + 1, &style_tags(run), &escape_text(&run.text));
-                }
-            }
-            out.push(depth, "</text>".to_string());
+            // docling-core 2.106: the runs carry no layer of their own (an
+            // inline run inherits its host's), the `<text>` wrapper carries
+            // the group's.
+            out.push(
+                depth,
+                format!("<text>{token}{}</text>", inline_runs_markup(runs)),
+            );
         }
         // A furniture picture (site-chrome logo/banner, header/footer image):
         // the layer token, a caption that carries its own `<href>`/`<layer>`
@@ -1715,11 +1857,11 @@ fn emit_furniture(out: &mut Out, depth: i32, layer: ContentLayer, inner: &Node) 
                     Some((anchor, uri)) => {
                         out.push(depth + 2, format!("<href uri=\"{}\"/>", attr_escape(&uri)));
                         out.push(depth + 2, token);
-                        out.push(depth + 2, escape_text(&anchor));
+                        out.push(depth + 2, rtl_markup(escape_text(&anchor), &anchor));
                     }
                     None => {
                         out.push(depth + 2, token);
-                        out.push(depth + 2, escape_text(c));
+                        out.push(depth + 2, rtl_markup(escape_text(c), c));
                     }
                 }
                 out.push(depth + 1, "</caption>".to_string());
@@ -1747,6 +1889,11 @@ fn emit_furniture(out: &mut Out, depth: i32, layer: ContentLayer, inner: &Node) 
             emit_table_rows(out, depth, table);
             out.push(depth, "</table>".to_string());
         }
+        // JSON-only wrappers: the layer reaches the node inside (a hidden
+        // sheet's located table sits in its page provenance).
+        Node::Prov { inner, .. } | Node::Track { inner, .. } | Node::Commented { inner, .. } => {
+            emit_furniture(out, depth, layer, inner);
+        }
         other => {
             let mut i = 0usize;
             emit_nodes(out, depth, std::slice::from_ref(other), &mut i, 0);
@@ -1773,32 +1920,13 @@ fn emit_picture(
     // encoded bytes otherwise (pixel_digest.rs).
     // The index counts every body picture, image-less ones too — docling's
     // `_with_pictures_refs` bumps `img_count` per `PictureItem`, not per image.
-    let idx = out.pic_index;
-    out.pic_index += 1;
-    let src = image.and_then(|img| {
-        match out.pictures {
-            Pictures::Placeholder => return None,
-            Pictures::Embedded => return Some(crate::pixel_digest::docling_data_uri(img).1),
-            Pictures::Referenced { .. } => {}
-        }
-        let path = format!(
-            "assets/image_{idx:06}_{}.png",
-            out.digests.digest(&img.data)
-        );
-        if out.assets.is_some() {
-            let bytes = out.digests.take_png(&img.data);
-            if let Some(assets) = out.assets.as_mut() {
-                assets.push((path.clone(), bytes));
-            }
-        }
-        Some(path)
-    });
+    let src = picture_src(out, image);
     if location.is_none() && caption.is_none() && src.is_none() {
         out.push(depth, "<picture></picture>".to_string());
         return;
     }
     // The element head (location, caption), then the body's `<src>` — the
-    // DocLang 0.7 schema's order, and docling-core's; the caption used to
+    // DocLang schema's order, and docling-core's; the caption used to
     // follow the `<src>` (#797).
     out.push(depth, "<picture>".to_string());
     if let Some(loc) = location {
@@ -1813,6 +1941,158 @@ fn emit_picture(
     out.push(depth, "</picture>".to_string());
 }
 
+/// The `<src>` URI of the next body picture's `image` per the image mode,
+/// counting the picture whether it has an image or not.
+fn picture_src(out: &mut Out, image: Option<&crate::document::PictureImage>) -> Option<String> {
+    let idx = out.pic_index;
+    out.pic_index += 1;
+    let img = image?;
+    match out.pictures {
+        Pictures::Placeholder => return None,
+        Pictures::Embedded => return Some(crate::pixel_digest::docling_data_uri(img).1),
+        Pictures::Referenced { .. } => {}
+    }
+    let path = format!(
+        "assets/image_{idx:06}_{}.png",
+        out.digests.digest(&img.data)
+    );
+    if out.assets.is_some() {
+        let bytes = out.digests.take_png(&img.data);
+        if let Some(assets) = out.assets.as_mut() {
+            assets.push((path.clone(), bytes));
+        }
+    }
+    Some(path)
+}
+
+/// A written `<track>`'s recordings as archive parts — `audio/N.<ext>` and
+/// `video/N.<ext>` for the `N`-th `<track>` (`out.tracks`), the extension
+/// the media type's — when the run collects assets (the archive) and the
+/// track holds the file (`keep_media`); one it only references is not
+/// stored, as docling-core cannot read it either.
+pub(crate) fn track_media_assets(
+    track_no: usize,
+    media: [Option<&crate::document::MediaRef>; 2],
+) -> Vec<(String, Vec<u8>)> {
+    let mut parts = Vec::new();
+    for (kind, m) in ["audio", "video"].into_iter().zip(media) {
+        let Some(m) = m else { continue };
+        match &m.data {
+            Some(data) => parts.push((
+                format!("{kind}/{track_no}.{}", m.extension()),
+                data.as_ref().clone(),
+            )),
+            None => crate::debug_log!(
+                "doclang: the {kind} of track {track_no} is not stored: the track does not hold it"
+            ),
+        }
+    }
+    parts
+}
+
+fn push_track_media(out: &mut Out, media: [Option<&crate::document::MediaRef>; 2]) {
+    if let Some(assets) = out.assets.as_mut() {
+        assets.extend(track_media_assets(out.tracks, media));
+    }
+}
+
+/// docling-core#940's `<track>` for a [`Node::TrackItem`] — an ASR or video
+/// transcript: a cue block per time ([`track_cues_markup`]), each segment a
+/// turn of its words (the [`Node::Track`]'s `cue`, not the `[time: …]`
+/// paragraph Markdown shows), each frame its block's `<frame>` with the
+/// picture's caption, description and `<src>`. A child that is no timed
+/// item (a blank segment's paragraph) is left out, as upstream leaves out
+/// a track child that is no cue. One minified fragment: the
+/// post-processing lays it out as docling-core does.
+fn emit_track(out: &mut Out, depth: i32, location: Option<&[u16; 4]>, track: &Node) {
+    let Node::TrackItem {
+        caption,
+        cover,
+        audio,
+        video,
+        children,
+    } = track
+    else {
+        return;
+    };
+    let caption = caption.as_deref();
+    // The archive stores the recording a track holds as `audio/N.*` /
+    // `video/N.*`, `N` the `<track>`'s position (`_doclang_archive_media`).
+    out.tracks += 1;
+    push_track_media(out, [audio.as_ref(), video.as_ref()]);
+    // `_with_pictures_refs` numbers a track (its cover) with the pictures,
+    // cover or not — the frames after it count from the next index.
+    let cover = picture_src(out, cover.as_ref());
+    let mut cues = Vec::new();
+    for child in children {
+        let Node::Track { track, cue, inner } = child else {
+            crate::debug_log!("doclang: a track child that is no timed item is not serialized");
+            continue;
+        };
+        let (start, end) = (track_msecs(track.start_time), track_msecs(track.end_time));
+        match inner.as_ref() {
+            Node::Picture { .. } => cues.push((start, end, TrackCue::Frame(inner.as_ref()))),
+            _ => cues.push((
+                start,
+                end,
+                TrackCue::Turn(TrackTurn {
+                    text: cue.clone(),
+                    voice: track.voice.clone(),
+                }),
+            )),
+        }
+    }
+    let body = track_cues_markup(cues, |frame| {
+        let Node::Picture {
+            caption,
+            image,
+            description,
+            ..
+        } = frame
+        else {
+            return String::new();
+        };
+        let mut s = String::new();
+        if let Some(c) = caption.as_deref().filter(|c| !c.trim().is_empty()) {
+            s.push_str(&format!(
+                "<caption>{}</caption>",
+                rtl_markup(escape_text(c), c)
+            ));
+        }
+        if let Some(d) = description {
+            s.push_str(&format!(
+                "<description>{}</description>",
+                crate::doclang_xml::escape_text(&d.text, true)
+            ));
+        }
+        if let Some(src) = picture_src(out, image.as_ref()) {
+            s.push_str(&format!("<src uri=\"{}\"/>", attr_escape(&src)));
+        }
+        s
+    });
+    let mut head = String::new();
+    if let Some([x0, y0, x1, y1]) = location {
+        for v in [x0, y0, x1, y1] {
+            head.push_str(&format!("<location value=\"{v}\"/>"));
+        }
+    }
+    if let Some(c) = caption.filter(|c| !c.trim().is_empty()) {
+        head.push_str(&format!(
+            "<caption>{}</caption>",
+            rtl_markup(escape_text(c), c)
+        ));
+    }
+    if let Some(src) = cover {
+        head.push_str(&format!(
+            "<cover><src uri=\"{}\"/></cover>",
+            attr_escape(&src)
+        ));
+    }
+    // An empty track is still written (`suppress_empty_elements` is off by
+    // default): a slide's audio without a preview keeps its place.
+    out.push(depth, format!("<track>{head}{body}</track>"));
+}
+
 /// A `<caption>` — inline when plain text, or block form with an `<href uri=…/>`
 /// head + caption text when the caption carries a hyperlink annotation
 /// (`href` — an `<a href>` wrapped the image, #328) or *is* a single Markdown
@@ -1821,7 +2101,7 @@ fn emit_caption(out: &mut Out, depth: i32, text: &str, href: Option<&str>) {
     if let Some(uri) = href {
         out.push(depth, "<caption>".to_string());
         out.push(depth + 1, format!("<href uri=\"{}\"/>", attr_escape(uri)));
-        out.push(depth + 1, escape_text(text));
+        out.push(depth + 1, rtl_markup(escape_text(text), text));
         out.push(depth, "</caption>".to_string());
         return;
     }
@@ -1829,7 +2109,7 @@ fn emit_caption(out: &mut Out, depth: i32, text: &str, href: Option<&str>) {
         if inline_runs(text).len() == 1 {
             out.push(depth, "<caption>".to_string());
             out.push(depth + 1, format!("<href uri=\"{}\"/>", attr_escape(&uri)));
-            out.push(depth + 1, escape_text(&anchor));
+            out.push(depth + 1, rtl_markup(escape_text(&anchor), &anchor));
             out.push(depth, "</caption>".to_string());
             return;
         }
@@ -1841,7 +2121,35 @@ fn emit_caption(out: &mut Out, depth: i32, text: &str, href: Option<&str>) {
         out.push(depth, "</caption>".to_string());
         return;
     }
-    out.push(depth, format!("<caption>{}</caption>", escape_text(text)));
+    let body = rtl_markup(escape_text(text), text);
+    out.push(depth, format!("<caption>{body}</caption>"));
+}
+
+/// A caption no picture or table hosts (an unpaired PDF caption, #1091; an
+/// HTML `<caption>`/`<figcaption>` outside its host): a `<text>` element, as
+/// docling-core writes a body-level `CAPTION` item — the 0.9 schema allows
+/// `<caption>` only in an element head, so a top-level one fails validation
+/// (#1103). An `href` annotation rides in the head, ahead of the location.
+fn emit_standalone_caption(
+    out: &mut Out,
+    depth: i32,
+    text: &str,
+    href: Option<&str>,
+    location: Option<&[u16; 4]>,
+) {
+    let Some(uri) = href else {
+        emit_text_element(out, depth, "text", "text", text, location);
+        return;
+    };
+    out.push(depth, "<text>".to_string());
+    out.push(depth + 1, format!("<href uri=\"{}\"/>", attr_escape(uri)));
+    if let Some(loc) = location {
+        push_location(out, depth + 1, loc);
+    }
+    if !text.is_empty() {
+        emit_runs(out, depth + 1, inline_runs(text));
+    }
+    out.push(depth, "</text>".to_string());
 }
 
 /// If `text` is a single `[anchor](uri)` Markdown link, return just `anchor`;
@@ -1862,10 +2170,128 @@ fn strip_lone_link(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
+/// A located paragraph or heading followed by [`Node::ProvContinuation`]
+/// markers — an item with several `prov` entries — as docling-core's
+/// `DocLangTextSerializer` writes it (#1207): one element per fragment, each
+/// with its box and a `<thread thread_id="N"/>` head shared by all, a
+/// `<page_break/>` between two on different pages. Returns the index after
+/// the markers, or `None` when `nodes[i]` is no such item.
+///
+/// Deliberate divergence: upstream cuts each fragment at its `charspan`
+/// (`orig[start:end]`), and docling's merged paragraphs leave the joining
+/// space in neither span (`ReadingOrderModel`: the next starts one past the
+/// previous end), so its threads read back glued (`andcontinues`). Here a
+/// fragment runs up to where the next one starts, which reads back as the
+/// text it was; spans without a gap (a docling-JSON input's, upstream's own
+/// fixtures) cut the same either way. Only a fragment of a known page — a
+/// docling-JSON input's — gets its page break: the PDF stream writes no page
+/// breaks yet.
+fn emit_threaded(out: &mut Out, depth: i32, nodes: &[Node], i: usize) -> Option<usize> {
+    let (head_page, located) = match &nodes[i] {
+        Node::Prov { page_no, inner, .. } => (Some(*page_no), &**inner),
+        other => (None, other),
+    };
+    let Node::Located { location, inner } = located else {
+        return None;
+    };
+    let conts: Vec<&Node> = nodes[i + 1..]
+        .iter()
+        .take_while(|n| matches!(n, Node::ProvContinuation { .. }))
+        .collect();
+    if conts.is_empty() {
+        return None;
+    }
+    let paragraph = inner.labeled_as_paragraph();
+    let (open, tag, text) = match &*paragraph {
+        Node::Heading { level, text } => (
+            if *level <= 1 {
+                "heading".to_string()
+            } else {
+                format!("heading level=\"{}\"", (*level).min(6))
+            },
+            "heading",
+            text,
+        ),
+        Node::Paragraph { text } if !(text.starts_with("$$") && text.ends_with("$$")) => {
+            ("text".to_string(), "text", text)
+        }
+        _ => return None,
+    };
+    // Fragments are cut from the plain text; a styled one keeps its one
+    // element (its runs would not survive the cut).
+    if !matches!(inline_runs(text).as_slice(), [Run::Plain(_)]) {
+        return None;
+    }
+    let chars: Vec<char> = unescape_stored(text).chars().collect();
+    let mut starts = vec![0usize];
+    let head_page = head_page.or_else(|| {
+        out.pages
+            .as_ref()
+            .filter(|p| p.page > 0)
+            .map(|p| out.paging.number(p.page))
+    });
+    let mut boxes = vec![(*location, head_page)];
+    for c in &conts {
+        if let Node::ProvContinuation {
+            location,
+            span,
+            exact,
+            page_skip,
+            ..
+        } = c
+        {
+            let prev = *starts.last().unwrap_or(&0);
+            starts.push(span[0].clamp(prev, chars.len()));
+            // A PDF fragment's page counts in page markers from the
+            // paragraph's, as the stream's page breaks do ([`PageBreaks`]).
+            let page = exact.map(|p| p.page_no).or_else(|| {
+                out.pages
+                    .as_ref()
+                    .filter(|p| p.page > 0)
+                    .map(|p| out.paging.number(p.page + *page_skip))
+            });
+            boxes.push((*location, page));
+        }
+    }
+    out.threads += 1;
+    let thread = out.threads;
+    for (k, &(loc, page)) in boxes.iter().enumerate() {
+        if k > 0 {
+            if let (Some(prev), Some(page)) = (boxes[k - 1].1, page) {
+                if prev != page {
+                    for _ in 0..out.paging.breaks(Some(prev), Some(page)) {
+                        out.push(depth, "<page_break/>".to_string());
+                    }
+                    out.broken_onto.push(page);
+                }
+            }
+        }
+        let end = starts.get(k + 1).copied().unwrap_or(chars.len());
+        let frag: String = chars[starts[k]..end].iter().collect();
+        out.push(depth, format!("<{open}>"));
+        out.push(depth + 1, format!("<thread thread_id=\"{thread}\"/>"));
+        if loc != [0, 0, 0, 0] {
+            push_location(out, depth + 1, &loc);
+        }
+        if !frag.is_empty() {
+            let mut body = crate::doclang_xml::escape_text(&frag, true);
+            if is_rtl(&frag) {
+                body = format!("<rtl>{body}</rtl>");
+            }
+            out.push(depth + 1, body);
+        }
+        out.push(depth, format!("</{tag}>"));
+    }
+    Some(i + 1 + conts.len())
+}
+
 /// Render a [`Node::Located`] wrapper: the inner element with its `<location>`
 /// tokens as the first children.
 fn emit_located(out: &mut Out, depth: i32, location: &[u16; 4], inner: &Node) {
     match inner {
+        // A slide's media object (docling#4752): the track's location
+        // heads it.
+        Node::TrackItem { .. } => emit_track(out, depth, Some(location), inner),
         Node::Heading { level, text } => {
             let open = if *level <= 1 {
                 "heading".to_string()
@@ -1881,6 +2307,20 @@ fn emit_located(out: &mut Out, depth: i32, location: &[u16; 4], inner: &Node) {
         }
         Node::LabeledText { .. } => {
             emit_located(out, depth, location, &inner.labeled_as_paragraph())
+        }
+        // A marked PDF item (#1005): its element with the item's location,
+        // then the runs as docling-core's inline serializer writes them
+        // (`E = mc<superscript>2</superscript> here`).
+        Node::ScriptText { inner, runs } => {
+            let tag = match inner.as_ref() {
+                Node::LabeledText { label, .. } if label == "footnote" => "footnote",
+                _ => "text",
+            };
+            out.push(depth, format!("<{tag}>"));
+            push_location(out, depth + 1, location);
+            let runs: Vec<InlineRun> = runs.iter().map(script_inline_run).collect();
+            emit_inline_runs_body(out, depth + 1, &runs);
+            out.push(depth, format!("</{tag}>"));
         }
         Node::Picture {
             caption,
@@ -1905,6 +2345,10 @@ fn emit_located(out: &mut Out, depth: i32, location: &[u16; 4], inner: &Node) {
         }
         Node::Code { language, text, .. } => {
             emit_code(out, depth, language.as_deref(), text, Some(location));
+        }
+        // An unpaired PDF caption (#1091) keeps its location (#1103).
+        Node::Caption { text, href } => {
+            emit_standalone_caption(out, depth, text, href.as_deref(), Some(location));
         }
         // Other node kinds carry no location today — render them as-is.
         // (Located list items are routed to emit_list by emit_nodes so they
@@ -1941,6 +2385,7 @@ fn emit_list(out: &mut Out, depth: i32, nodes: &[Node], i: &mut usize, level: u8
                 first_in_list,
                 location,
                 dclx,
+                split: _,
                 href,
                 layer,
             } if *l == level => {
@@ -2099,7 +2544,10 @@ fn emit_list_item_with_head(
             out.push(d, format!("<href uri=\"{}\"/>", attr_escape(uri)));
         }
         if let Some(l) = layer {
-            out.push(d, format!("<layer value=\"{}\"/>", l.value()));
+            out.push(
+                d,
+                format!("<layer value=\"{}\"/>", crate::doclang_xml::layer_value(l)),
+            );
         }
         if let Some(loc) = location {
             push_location(out, d, loc);
@@ -2122,6 +2570,19 @@ fn emit_list_item_content(out: &mut Out, depth: i32, text: &str, has_nested: boo
     // their anchor (the href is dropped in inline scope), and the children are
     // rendered on their own lines. Re-parse the Markdown markers into runs and
     // mirror that layout.
+    // A linked item: an href applies to all content of its element, so a
+    // link the whole item shares is a `<text>` with that head and a linked
+    // run is a `<text>` of its own (docling-core#1019) — the Markdown runs
+    // below carry no links.
+    let link_runs = inline_runs(text);
+    if link_runs.iter().any(|r| matches!(r, Run::Link { .. })) && !text.contains("~~") {
+        if shared_link(&link_runs).is_some() || has_nested {
+            emit_text_element(out, depth, "text", "text", text, None);
+        } else {
+            emit_runs(out, depth, link_runs);
+        }
+        return;
+    }
     let runs = inline_runs_from_markdown(text);
     let single_plain = runs.len() <= 1 && runs.first().is_none_or(|r| r.is_plain());
     if single_plain {
@@ -2163,6 +2624,187 @@ fn emit_field_region(out: &mut Out, depth: i32, items: &[FieldItem]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docling-core#940's cue blocks: turns with the same times share a
+    /// block, a voice before each turn that has one and an empty one ending
+    /// a speaker's turn, a frame joining the block that starts at its time
+    /// (else a block of its own, an instant with no end), the blocks in
+    /// start order; times rounded half to even, as Python's `round`.
+    #[test]
+    fn track_cue_blocks_follow_docling_core() {
+        let turn = |text: &str, voice: Option<&str>| {
+            TrackCue::<&str>::Turn(TrackTurn {
+                text: text.into(),
+                voice: voice.map(str::to_string),
+            })
+        };
+        let cues = vec![
+            (4_000, 6_500, turn("Second", None)),
+            (0, 3_723_500, turn("Hi", Some("Ann"))),
+            (0, 3_723_500, turn("there", None)),
+            (4_000, 4_000, TrackCue::Frame("f1")),
+            (9_000, 9_000, TrackCue::Frame("f2")),
+        ];
+        assert_eq!(
+            track_cues_markup(cues, |f| format!("<src uri=\"{f}\"/>")),
+            "<bdiv/><seconds value=\"0\"/><hours value=\"1\"/><minutes value=\"2\"/>\
+             <seconds value=\"3\"/><msecs value=\"500\"/><voice>Ann</voice>Hi<voice></voice>there\
+             <bdiv/><seconds value=\"4\"/><seconds value=\"6\"/><msecs value=\"500\"/>\
+             <frame><src uri=\"f1\"/></frame>Second\
+             <bdiv/><seconds value=\"9\"/><frame><src uri=\"f2\"/></frame>"
+        );
+        assert_eq!(track_msecs(0.0005), 0);
+        assert_eq!(track_msecs(0.0015), 2);
+        assert_eq!(track_msecs(2.12), 2120);
+    }
+
+    /// #1207: a PDF paragraph the assembler joined across a page break
+    /// (#1127) is one threaded fragment per box. docling's spans leave the
+    /// joining space in neither fragment; ours run each fragment up to the
+    /// next, so the thread reads back as the text it was. Without page
+    /// markers no page is known, so no break comes between them (with
+    /// them, `pdf_thread_breaks_between_its_pages`).
+    #[test]
+    fn joined_paragraph_is_a_thread_of_its_boxes() {
+        let text = "starts here and continues there";
+        let head = "starts here and".chars().count();
+        let doclang = export_to_doclang(&[
+            Node::Located {
+                location: [10, 400, 250, 500],
+                inner: Box::new(Node::Paragraph { text: text.into() }),
+            },
+            Node::ProvContinuation {
+                location: [10, 10, 250, 60],
+                prev_end: head,
+                span: [head + 1, text.chars().count()],
+                page_skip: 1,
+                exact: None,
+            },
+        ]);
+        let want = concat!(
+            "  <text>\n    <thread thread_id=\"1\"/>\n",
+            "    <location value=\"10\"/>\n    <location value=\"400\"/>\n",
+            "    <location value=\"250\"/>\n    <location value=\"500\"/>\n",
+            "    <content>starts here and </content>\n  </text>\n",
+            "  <text>\n    <thread thread_id=\"1\"/>\n",
+            "    <location value=\"10\"/>\n    <location value=\"10\"/>\n",
+            "    <location value=\"250\"/>\n    <location value=\"60\"/>\n",
+            "    continues there\n  </text>\n",
+        );
+        assert!(doclang.contains(want), "got:\n{doclang}");
+        assert!(!doclang.contains("<page_break/>"), "got:\n{doclang}");
+    }
+
+    fn page(n: usize) -> Node {
+        Node::PageInfo {
+            page_no: n,
+            width: 612.0,
+            height: 792.0,
+        }
+    }
+
+    fn para(text: &str) -> Node {
+        Node::Paragraph { text: text.into() }
+    }
+
+    fn breaks(doclang: &str) -> usize {
+        doclang.matches("<page_break/>").count()
+    }
+
+    /// A stream that marks its pages only (the PDF pipeline's): docling-
+    /// core's page breaks (docling-core#993) — one per page from the one
+    /// after the last element's up to the next element's, so the empty page
+    /// 2 keeps its place, and a trailing one for the empty page 4.
+    #[test]
+    fn page_markers_write_docling_page_breaks() {
+        let doclang = export_to_doclang(&[
+            page(1),
+            para("one"),
+            para("still one"),
+            page(2),
+            page(3),
+            para("three"),
+            page(4),
+        ]);
+        let want = "<text>still one</text>\n  <page_break/>\n  <page_break/>\n  <text>three</text>\n  <page_break/>\n</doclang>";
+        assert!(doclang.ends_with(want), "got:\n{doclang}");
+        assert_eq!(breaks(&doclang), 3, "got:\n{doclang}");
+    }
+
+    /// docling-core#993's unit cases on the declared pages {1, 2, 3}: content
+    /// on page 2 alone is wrapped in a leading and a trailing break; a
+    /// document with no content writes one break per page after the first.
+    #[test]
+    fn declared_pages_write_leading_and_trailing_breaks() {
+        let doclang = export_to_doclang(&[page(1), page(2), para("two"), page(3)]);
+        let want = "<doclang version=\"0.10\">\n  <page_break/>\n  <text>two</text>\n  <page_break/>\n</doclang>";
+        assert_eq!(doclang, want);
+        let doclang = export_to_doclang(&[page(1), page(2), page(3)]);
+        assert_eq!(breaks(&doclang), 2, "got:\n{doclang}");
+        // A page-range window's markers are its declared pages: none before.
+        let doclang = export_to_doclang(&[page(3), para("three"), page(4), para("four")]);
+        assert_eq!(breaks(&doclang), 1, "got:\n{doclang}");
+    }
+
+    /// A stream with its own page breaks writes those, none more for its page
+    /// markers; when each break opens a marked page (the docling-JSON
+    /// reader's), a break across an empty declared page counts it, and the
+    /// pages no item sits on (marked after the body) give the edges.
+    #[test]
+    fn explicit_page_breaks_are_not_doubled() {
+        let doclang =
+            export_to_doclang(&[page(1), para("one"), Node::PageBreak, page(2), para("two")]);
+        assert_eq!(breaks(&doclang), 1, "got:\n{doclang}");
+        // Pages {1, 2, 3}, content on 1 and 3 → two breaks (docling-core#993).
+        let doclang = export_to_doclang(&[
+            page(1),
+            para("one"),
+            Node::PageBreak,
+            page(3),
+            para("three"),
+            page(2),
+        ]);
+        assert_eq!(breaks(&doclang), 2, "got:\n{doclang}");
+        // Content on page 2 only, pages 1 and 3 marked after it.
+        let doclang = export_to_doclang(&[page(2), para("two"), page(1), page(3)]);
+        let want = "<doclang version=\"0.10\">\n  <page_break/>\n  <text>two</text>\n  <page_break/>\n</doclang>";
+        assert_eq!(doclang, want);
+        // Breaks not tied to page markers (slides, sheets) stay one each.
+        let doclang =
+            export_to_doclang(&[page(1), para("one"), Node::PageBreak, para("two"), page(3)]);
+        assert_eq!(breaks(&doclang), 1, "got:\n{doclang}");
+    }
+
+    /// #1207 on a page-marked stream: a paragraph joined across a page break
+    /// is its thread with the break between its fragments, and the
+    /// document's own break to that page is left out
+    /// (`_suppress_document_page_break`).
+    #[test]
+    fn pdf_thread_breaks_between_its_pages() {
+        let text = "starts here and continues there";
+        let head = "starts here and".chars().count();
+        let doclang = export_to_doclang(&[
+            page(1),
+            Node::Located {
+                location: [10, 400, 250, 500],
+                inner: Box::new(para(text)),
+            },
+            Node::ProvContinuation {
+                location: [10, 10, 250, 60],
+                prev_end: head,
+                span: [head + 1, text.chars().count()],
+                page_skip: 1,
+                exact: None,
+            },
+            page(2),
+            para("next on two"),
+        ]);
+        assert_eq!(breaks(&doclang), 1, "got:\n{doclang}");
+        let at = |s: &str| doclang.find(s).unwrap();
+        assert!(at("starts here") < at("<page_break/>"));
+        assert!(at("<page_break/>") < at("continues there"));
+        assert!(at("continues there") < at("next on two"));
+    }
 
     /// docling-core#687 (#253): XML-1.0-illegal characters render as visible
     /// `[U+XXXX]` markers so the archive stays parseable; tab/LF/CR are legal
@@ -2235,7 +2877,46 @@ mod tests {
             .collect()
     }
 
-    /// #797: the DocLang 0.7 schema's `element_head` is the location block,
+    /// #1103: a caption no picture or table hosts is a `<text>` — the 0.9
+    /// schema has `<caption>` only in an element head, never top-level — and
+    /// keeps its location, as docling-core writes a body-level caption item.
+    #[test]
+    fn standalone_captions_are_located_text() {
+        let doclang = export_to_doclang(&[
+            Node::Located {
+                location: [54, 205, 247, 308],
+                inner: Box::new(Node::Caption {
+                    text: "Figure 4: Examples".into(),
+                    href: None,
+                }),
+            },
+            Node::Caption {
+                text: "Table 2".into(),
+                href: None,
+            },
+            Node::Caption {
+                text: "Mallard".into(),
+                href: Some("/w/M".into()),
+            },
+        ]);
+        assert!(!doclang.contains("<caption"), "{doclang}");
+        let p = positions(
+            &doclang,
+            &[
+                "<text>",
+                "<location value=\"54\"/>",
+                "<location value=\"308\"/>",
+                "Figure 4: Examples",
+                "</text>",
+                "<text>Table 2</text>",
+                "<href uri=\"/w/M\"/>",
+                "Mallard",
+            ],
+        );
+        assert!(p.windows(2).all(|w| w[0] < w[1]), "{doclang}");
+    }
+
+    /// #797: the DocLang schema's `element_head` is the location block,
     /// then `caption`; the element's content (a table's cells, a picture's
     /// `<src>`) follows the head. docling-core writes it in that order too.
     #[test]
@@ -2330,12 +3011,12 @@ mod tests {
 
     #[test]
     fn code_with_language_emits_linguist_label_block_form() {
-        // Fence language folds through the docling value onto the Linguist key,
-        // forcing the block form; CDATA text glues the closing tag.
+        // Fence language folds through the docling value onto the Linguist
+        // key: a head element, so the body goes on a line of its own.
         assert_eq!(
             code(Some("python"), "print(\"Hello world!\")"),
-            "<doclang version=\"0.7\">\n  <code>\n    <label value=\"Python\"/>\n\
-             <![CDATA[print(\"Hello world!\")]]>  </code>\n</doclang>"
+            "<doclang version=\"0.10\">\n  <code>\n    <label value=\"Python\"/>\n    \
+             <![CDATA[print(\"Hello world!\")]]>\n  </code>\n</doclang>"
         );
         // Aliased label: bash -> Shell.
         assert!(code(Some("bash"), "ls -la").contains("<label value=\"Shell\"/>"));
@@ -2361,45 +3042,49 @@ mod tests {
             md_text: String::new(),
         }]);
         // strip the <doclang> envelope for readable assertions
-        body.trim_start_matches("<doclang version=\"0.7\">\n")
+        body.trim_start_matches("<doclang version=\"0.10\">\n")
             .trim_end_matches("\n</doclang>")
             .to_string()
     }
 
+    /// docling-core 2.106's `DocLangInlineSerializer`: the runs concatenated
+    /// as they are (each carries its own whitespace), the body on one line.
     #[test]
     fn inline_group_matches_reference_layout() {
-        // wrapped, mixed: first text indented, post-element text at col 0.
         assert_eq!(
             ig(
                 false,
-                vec![plain("This is a"), bold("bold"), plain("example")]
+                vec![plain("This is a "), bold("bold"), plain(" example")]
             ),
-            "  <text>\n    This is a\n    <bold>bold</bold>\nexample\n  </text>"
+            "  <text>This is a <bold>bold</bold> example</text>"
         );
-        // unwrapped, mixed: text at col 0, elements at depth 1.
+        // Unwrapped (its parent is a text item): the runs alone.
         assert_eq!(
             ig(
                 true,
                 vec![
-                    plain("aa"),
+                    plain("aa "),
                     bold("bb"),
-                    plain("cc"),
+                    plain(" cc "),
                     bold("dd"),
-                    plain("ee")
+                    plain(" ee")
                 ]
             ),
-            "aa\n  <bold>bb</bold>\ncc\n  <bold>dd</bold>\nee"
+            "  aa <bold>bb</bold> cc <bold>dd</bold> ee"
         );
-        // wrapped, all-plain: single text node with trailing newline.
         assert_eq!(
             ig(false, vec![plain("aa"), plain("bb")]),
-            "  <text>aa\nbb\n</text>"
+            "  <text>aabb</text>"
         );
-        assert_eq!(ig(false, vec![plain("aa")]), "  <text>aa\n</text>");
-        // wrapped, single element.
+        assert_eq!(ig(false, vec![plain("aa")]), "  <text>aa</text>");
         assert_eq!(
             ig(false, vec![bold("bb")]),
-            "  <text>\n    <bold>bb</bold>\n  </text>"
+            "  <text><bold>bb</bold></text>"
+        );
+        // A run's edge space beside the block edge needs its `<content>`.
+        assert_eq!(
+            ig(false, vec![bold("bb"), plain(" tail ")]),
+            "  <text><bold>bb</bold><content> tail </content></text>"
         );
     }
 
@@ -2411,11 +3096,8 @@ mod tests {
             italic: true,
             ..Default::default()
         };
-        // italic (applied after bold) is outermost; block form.
-        assert_eq!(
-            ig(true, vec![bi]),
-            "  <italic>\n    <bold>bi</bold>\n  </italic>"
-        );
+        // italic (applied after bold) is outermost.
+        assert_eq!(ig(true, vec![bi]), "  <italic><bold>bi</bold></italic>");
         let sub = InlineRun {
             text: "2".into(),
             script: Script::Sub,
@@ -2435,7 +3117,7 @@ mod tests {
         }]);
         assert_eq!(
             out,
-            "<doclang version=\"0.7\">\n  <heading>\n    <layer value=\"furniture\"/>\n    Anchor Links Test\n  </heading>\n</doclang>"
+            "<doclang version=\"0.10\">\n  <heading>\n    <layer value=\"furniture\"/>\n    Anchor Links Test\n  </heading>\n</doclang>"
         );
     }
 
@@ -2469,11 +3151,12 @@ mod tests {
                 caption_location: None,
             }),
         ]);
-        let head = "    <layer value=\"invisible\"/>\n    <location value=\"1\"/>\n    <location value=\"2\"/>\n    <location value=\"3\"/>\n    <location value=\"4\"/>\n";
+        // DocLang has no invisible layer: docling-core maps it to background.
+        let head = "    <layer value=\"background\"/>\n    <location value=\"1\"/>\n    <location value=\"2\"/>\n    <location value=\"3\"/>\n    <location value=\"4\"/>\n";
         assert_eq!(
             out,
             format!(
-                "<doclang version=\"0.7\">\n  <heading>\n{head}    Hidden slide\n  </heading>\n  <table>\n{head}    <ched/>\n    a\n    <nl/>\n  </table>\n  <picture>\n{head}  </picture>\n</doclang>"
+                "<doclang version=\"0.10\">\n  <heading>\n{head}    Hidden slide\n  </heading>\n  <table>\n{head}    <ched/>\n    a\n    <nl/>\n  </table>\n  <picture>\n{head}  </picture>\n</doclang>"
             )
         );
     }
@@ -2490,7 +3173,7 @@ mod tests {
         }]);
         assert_eq!(
             out,
-            "<doclang version=\"0.7\">\n  <text>\n    <layer value=\"furniture\"/>\n    <checkbox class=\"unselected\"/>\n    Main menu\n  </text>\n</doclang>"
+            "<doclang version=\"0.10\">\n  <text>\n    <layer value=\"furniture\"/>\n    <checkbox class=\"unselected\"/>Main menu\n  </text>\n</doclang>"
         );
     }
 
@@ -2506,7 +3189,7 @@ mod tests {
         }]);
         assert_eq!(
             out,
-            "<doclang version=\"0.7\">\n  <text>\n    <href uri=\"#bodyContent\"/>\n    <layer value=\"furniture\"/>\n    Jump to content\n  </text>\n</doclang>"
+            "<doclang version=\"0.10\">\n  <text>\n    <href uri=\"#bodyContent\"/>\n    <layer value=\"furniture\"/>\n    Jump to content\n  </text>\n</doclang>"
         );
         // Text around the link is not the lone-link shape: layer token first.
         let mixed = export_to_doclang(&[Node::Furniture {
@@ -2531,7 +3214,7 @@ mod tests {
         }]);
         assert_eq!(
             out,
-            "<doclang version=\"0.7\">\n  <text>\n    <href uri=\"https://br.wikipedia.org/wiki/Houad_(evn)\"/>\n    Brezhoneg\n  </text>\n</doclang>"
+            "<doclang version=\"0.10\">\n  <text>\n    <href uri=\"https://br.wikipedia.org/wiki/Houad_(evn)\"/>\n    Brezhoneg\n  </text>\n</doclang>"
         );
     }
 
@@ -2549,7 +3232,7 @@ mod tests {
         ]);
         assert_eq!(
             out,
-            "<doclang version=\"0.7\">\n  <text>\n    <rtl>العربية</rtl>\n  </text>\n  <text>Aragonés</text>\n</doclang>"
+            "<doclang version=\"0.10\">\n  <text><rtl>العربية</rtl></text>\n  <text>Aragonés</text>\n</doclang>"
         );
         // The rule is docling's: a strong-RTL first character, or an RTL
         // majority. A Latin lead with a minority of Hebrew stays left-to-right.
@@ -2561,31 +3244,19 @@ mod tests {
     }
 
     #[test]
-    fn text_dump_reproduces_minidom_per_line_layout() {
-        // A plain-text dump: the first record indents, later plain records sit at
-        // column 0, a line with `"`/`&` becomes CDATA (with the next child's indent
-        // glued on as trailing whitespace), a `*`…`*` span becomes per-line
-        // `<italic>`, and an underscore rule collapses to ten underscores.
-        let text = "PATN\nWKU 1\nPAL K. \"Determination\"\nfollow-up\n*Note A\n_______________\nNote B*\nEND";
-        let out = export_to_doclang(&[Node::TextDump(text.into())]);
-        let expected = "<doclang version=\"0.7\">\n  \
-             <text>\n    \
-             PATN\nWKU 1\n\
-             <![CDATA[PAL K. \"Determination\"]]>    \n\
-             follow-up\n    \
-             <italic>Note A</italic>\n    \
-             <italic>__________</italic>\n    \
-             <italic>Note B</italic>\n\
-             END\n  \
-             </text>\n</doclang>";
-        assert_eq!(out, expected, "got:\n{out}");
+    fn text_dump_is_one_literal_text() {
+        let out = export_to_doclang(&[Node::TextDump("a \"b\"\n*c*".into())]);
+        assert_eq!(
+            out,
+            "<doclang version=\"0.10\">\n  <text><content><![CDATA[a \"b\"\n*c*]]></content></text>\n</doclang>"
+        );
     }
 
     #[test]
     fn code_without_language_stays_inline_and_unlabeled() {
         assert_eq!(
             code(None, "print(\"Hi!\")"),
-            "<doclang version=\"0.7\">\n  <code><![CDATA[print(\"Hi!\")]]></code>\n</doclang>"
+            "<doclang version=\"0.10\">\n  <code><![CDATA[print(\"Hi!\")]]></code>\n</doclang>"
         );
         // Unknown fence language: no label, still inline.
         assert!(!code(Some("brainfuck"), "+++.").contains("<label"));

@@ -242,10 +242,10 @@ fn verbatim_keeps_definitions_and_first_line_indentation() {
 #[test]
 fn custom_macro_arguments_with_inline_math() {
     let markdown = md("\\documentclass{article}\n\\newcommand{\\pair}[2]{#1 and #2}\n\\begin{document}\n\\textbf{\\pair{A}{B} $x$}\n\\end{document}\n");
-    assert_eq!(markdown, "A and B  $x$");
+    assert_eq!(markdown, "A and B $x$");
     let markdown =
         md("\\documentclass{article}\n\\begin{document}\n\\textbf{Before \\begin{math}x\\end{math} after.}\n\\end{document}\n");
-    assert_eq!(markdown, "Before  $x$  after.");
+    assert_eq!(markdown, "Before $x$ after.");
 }
 
 #[test]
@@ -314,11 +314,11 @@ fn inline_math_is_an_inline_group_of_text_and_formulas() {
     assert_eq!(texts[0]["parent"]["$ref"], "#/groups/0");
     assert_eq!(j["groups"][0]["name"], "metadata");
     assert_eq!(j["groups"][1]["name"], "authors");
-    // docling-core joins an inline group's parts with spaces; the text run
-    // keeps its own trailing one (upstream's Markdown, byte for byte).
+    // The text run keeps its own trailing space and docling-core 2.106
+    // concatenates the parts (#997): one space, as written.
     let markdown = md(tex);
     assert!(
-        markdown.contains("## Math\n\nInline math:  $x$\n\nDisplay:\n\n$$y = 1$$"),
+        markdown.contains("## Math\n\nInline math: $x$\n\nDisplay:\n\n$$y = 1$$"),
         "{markdown}"
     );
     assert!(
@@ -333,7 +333,7 @@ fn inline_math_in_headings_captions_and_list_items() {
         \\begin{figure}\\includegraphics{x.png}\\caption{Cap with $q$}\\end{figure}\n\\end{document}";
     assert_eq!(
         md(tex),
-        "## Intro with  $\\alpha$\n\n- First  $z$  item\n\nCap with  $q$\n\n<!-- image -->"
+        "## Intro with $\\alpha$\n\n- First $z$ item\n\nCap with $q$\n\n<!-- image -->"
     );
 }
 
@@ -422,10 +422,10 @@ fn front_matter_keeps_roles_and_inline_math() {
     let markdown = md(tex);
     assert!(!markdown.contains("11cm"), "{markdown}");
     assert!(
-        markdown.contains("Present address: Faculty  $B_3$"),
+        markdown.contains("Present address: Faculty $B_3$"),
         "{markdown}"
     );
-    assert!(markdown.contains("C. Balázs $^{1}$"), "{markdown}");
+    assert!(markdown.contains("C. Balázs$^{1}$"), "{markdown}");
 }
 
 #[test]
@@ -454,15 +454,31 @@ fn author_inst_markers_are_inline_formulas() {
 
 // -- tables (test_tables) ------------------------------------------------------
 
+/// docling#5504 (#1303): what follows the last `\\` — whitespace, a rule —
+/// is no extra empty row (docling used to add one); a last row without
+/// `\\` is still a row, and `\tabularnewline` (its star and `[len]`
+/// consumed, docling#5560) ends a row like `\\`.
 #[test]
-fn tabular_keeps_the_trailing_blank_row() {
+fn tabular_has_no_trailing_blank_row() {
     let tex = "\\begin{document}\n\\begin{tabular}{|c|c|}\n\\hline\nH1 & H2 \\\\\n\\hline\n\
         a & b \\\\\n\\hline\n\\end{tabular}\n\\end{document}";
     let markdown = md(tex);
     assert!(
-        markdown.contains("| H1   | H2   |\n|------|------|\n| a    | b    |\n|      |      |"),
+        markdown.contains("| H1   | H2   |\n|------|------|\n| a    | b    |"),
         "got:\n{markdown}"
     );
+    assert!(!markdown.contains("|      |      |"), "got:\n{markdown}");
+
+    let tex = "\\begin{document}\n\\begin{tabular}{cc}\nH1 & H2 \\tabularnewline\n\
+        a & b \\tabularnewline*[2pt]\nc & d\n\\end{tabular}\n\\end{document}";
+    let j = json(tex);
+    let cells: Vec<&str> = j["tables"][0]["data"]["table_cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(cells, ["H1", "H2", "a", "b", "c", "d"], "{j}");
 }
 
 /// docling#4325: `tabular*`, `tabularx` and `longtable` are tables too;
@@ -483,10 +499,9 @@ fn wide_and_long_tables_are_tables() {
             .map(|c| c["text"].as_str().unwrap().to_string())
             .collect()
     };
-    // Each ends with docling's trailing blank row (the newline after
-    // the last `\\` is a chars node that finishes one more row).
-    assert_eq!(cells(0), ["H1", "H2", "a", "b", "", ""]);
-    assert_eq!(cells(1), ["c", "d", "", ""]);
+    // No trailing blank row after the last `\\` (docling#5504).
+    assert_eq!(cells(0), ["H1", "H2", "a", "b"]);
+    assert_eq!(cells(1), ["c", "d"]);
 }
 
 #[test]
@@ -509,11 +524,7 @@ fn table_captions_print_before_the_table() {
     let j = json(tex);
     let caption = resolve(&j, &j["tables"][0]["captions"][0]);
     assert_eq!(caption["label"], "caption");
-    assert!(
-        md(tex).starts_with("Tab  $t$  cap\n\n| x   |"),
-        "{}",
-        md(tex)
-    );
+    assert!(md(tex).starts_with("Tab $t$ cap\n\n| x   |"), "{}", md(tex));
 }
 
 #[test]
@@ -584,4 +595,461 @@ fn collapse_and_preprocess_helpers() {
         ),
         "\\begin{equation} x \\bea $$"
     );
+}
+
+/// docling's `test_latex_href_macro` (docling#4600): `\href{url}{text}` stays
+/// in its paragraph as `[text](url)` — it used to split the paragraph into
+/// `Visit` and the glued `https://example.comExample Site for more.`.
+#[test]
+fn href_macro_stays_inline() {
+    let tex = r"\documentclass{article}
+\begin{document}
+Visit \href{https://example.com}{Example Site} for more.
+\end{document}
+";
+    assert_eq!(
+        body_texts(&json(tex)),
+        [(
+            "text".to_string(),
+            "Visit [Example Site](https://example.com) for more.".to_string()
+        )]
+    );
+    assert_eq!(
+        md(tex),
+        "Visit [Example Site](https://example.com) for more."
+    );
+}
+
+/// docling's `test_latex_href_keeps_text_together`: in a heading, a
+/// paragraph and a list item alike the link stays in place and the item
+/// keeps its kind; the `[options]` argument is skipped and the URL kept as
+/// written (`_` and `#` are not markup there).
+#[test]
+fn href_keeps_text_together() {
+    let tex = r"\documentclass{article}
+\usepackage{hyperref}
+\begin{document}
+\section{About \href{https://example.com}{us}}
+Go \href[pdfnewwindow=true]{https://example.com/my_page#top}{there} now.
+\begin{itemize}
+\item See \href{https://example.com}{the site} here
+\end{itemize}
+\end{document}
+";
+    let want = [
+        ("section_header", "About [us](https://example.com)"),
+        ("text", "Go [there](https://example.com/my_page#top) now."),
+        ("list_item", "See [the site](https://example.com) here"),
+    ];
+    assert_eq!(
+        body_texts(&json(tex)),
+        want.map(|(l, t)| (l.to_string(), t.to_string()))
+    );
+}
+
+/// A one-sided `\href`: an empty text keeps the URL, an empty URL the text.
+#[test]
+fn href_with_one_part_keeps_it() {
+    let tex = r"\documentclass{article}
+\begin{document}
+A \href{https://example.com}{} b \href{}{only text} c.
+\end{document}
+";
+    assert_eq!(
+        body_texts(&json(tex)),
+        [(
+            "text".to_string(),
+            "A https://example.com b only text c.".to_string()
+        )]
+    );
+}
+
+/// docling#4544 (#1183, `test_latex_code_environment_skips_its_arguments`):
+/// an environment's arguments are markup, not the first line of its code —
+/// minted's `{language}`, and an optional argument whose braced value holds
+/// brackets.
+#[test]
+fn latex_code_environment_skips_its_arguments() {
+    for opening in [
+        "\\begin{minted}{python}",
+        "\\begin{minted}[linenos, frame=lines]{python}",
+        "\\begin{lstlisting}[language=Python, caption={A [nested] cap}]",
+    ] {
+        let env = &opening["\\begin{".len()..opening.find('}').unwrap()];
+        let tex = format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\n{opening}\n    x = 1\n\\end{{{env}}}\n\\end{{document}}\n"
+        );
+        let codes: Vec<String> = body_texts(&json(&tex))
+            .into_iter()
+            .filter(|(l, _)| l == "code")
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(codes, ["    x = 1"], "{opening}");
+    }
+}
+
+/// docling#5190 (`test_latex_verb_keeps_braces_and_spaces`): `\verb`
+/// content keeps its own braces, in body text and in headings.
+#[test]
+fn latex_verb_keeps_braces_and_spaces() {
+    let tex = r"
+    \documentclass{article}
+    \begin{document}
+    \section{The \verb|{x}| key}
+    Start a section with \verb|\section{Intro}| and write an empty group as \verb|{}|.
+    \end{document}
+    ";
+    let texts: Vec<String> = body_texts(&json(tex)).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(
+        texts,
+        [
+            "The {x} key",
+            "Start a section with \\section{Intro} and write an empty group as {}."
+        ]
+    );
+}
+
+// ----- docling#4518 / docling#5413 (#1182): enumerate items -------------
+
+fn enumerate_doc(items: &str) -> Value {
+    json(&format!(
+        "\\documentclass{{article}}\n\\begin{{document}}\n\\begin{{enumerate}}\n{items}\n\\item Second\n\\end{{enumerate}}\n\\end{{document}}\n"
+    ))
+}
+
+fn enumerate_md(items: &str) -> String {
+    md(&format!(
+        "\\documentclass{{article}}\n\\begin{{document}}\n\\begin{{enumerate}}\n{items}\n\\item Second\n\\end{{enumerate}}\n\\end{{document}}\n"
+    ))
+}
+
+/// The items of the first list group: `(label, text, enumerated)`.
+fn outer_items(v: &Value) -> Vec<(String, String, bool)> {
+    v["groups"][0]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let it = resolve(v, c);
+            (
+                it["label"].as_str().unwrap_or_default().to_string(),
+                it["text"].as_str().unwrap_or_default().to_string(),
+                it["enumerated"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect()
+}
+
+/// The labels of the first item's children.
+fn first_item_children(v: &Value) -> Vec<String> {
+    let first = resolve(v, &v["groups"][0]["children"][0]);
+    first["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| resolve(v, c)["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn item(text: &str) -> (String, String, bool) {
+    ("list_item".to_string(), text.to_string(), true)
+}
+
+/// `test_latex_list_enumerate`.
+#[test]
+fn latex_list_enumerate_numbers_its_items() {
+    let tex = "\\documentclass{article}\n\\begin{document}\n\\begin{enumerate}\n\\item Alpha\n\\item Beta\n\\end{enumerate}\n\\end{document}\n";
+    assert_eq!(outer_items(&json(tex)), [item("Alpha"), item("Beta")]);
+    assert_eq!(md(tex), "1. Alpha\n2. Beta");
+}
+
+/// `test_latex_enumerate_numbering_with_nested_content`.
+#[test]
+fn latex_enumerate_numbering_with_nested_content() {
+    let tex = r"
+    \documentclass{article}
+    \begin{document}
+    \begin{enumerate}
+    \item First
+      \begin{itemize}
+      \item Detail
+      \end{itemize}
+      Rest of the first item.
+    \item Second
+
+    Second paragraph of the second item.
+    \item Third
+      \begin{enumerate}
+      \item Sub one
+      \item Sub two
+      \end{enumerate}
+    \item Fourth
+    \end{enumerate}
+    \end{document}
+    ";
+    assert_eq!(
+        outer_items(&json(tex)),
+        [item("First"), item("Second"), item("Third"), item("Fourth")]
+    );
+    let md = md(tex);
+    assert!(md.contains("\n2. Second"), "{md}");
+    assert!(
+        md.contains("\n3. Third\n    1. Sub one\n    2. Sub two\n4. Fourth"),
+        "{md}"
+    );
+    assert!(md.contains("Rest of the first item."), "{md}");
+    assert!(md.contains("Second paragraph of the second item."), "{md}");
+}
+
+/// `test_latex_enumerate_item_with_block_content` (all three).
+#[test]
+fn latex_enumerate_item_with_block_content() {
+    for content in [
+        r"\[x=1\]",
+        r"\begin{equation}x=1\end{equation}",
+        r"\begin{quote}A quote.\end{quote}",
+    ] {
+        let items = format!("\\item First {content} continuation");
+        assert_eq!(
+            outer_items(&enumerate_doc(&items)),
+            [item("First"), item("Second")],
+            "{content}"
+        );
+        let md = enumerate_md(&items);
+        assert!(md.starts_with("1. First\n"), "{content}: {md}");
+        assert!(md.ends_with("\n2. Second"), "{content}: {md}");
+        assert!(md.contains("continuation"), "{content}: {md}");
+    }
+}
+
+/// `test_latex_enumerate_item_starting_with_footnote_or_newline`.
+#[test]
+fn latex_enumerate_item_starting_with_footnote_or_newline() {
+    for (start, children) in [
+        (r"\footnote{A note.}", vec!["footnote"]),
+        (r"\newline", vec![]),
+    ] {
+        let items = format!("\\item {start} First");
+        let v = enumerate_doc(&items);
+        assert_eq!(outer_items(&v), [item("First"), item("Second")], "{start}");
+        assert_eq!(first_item_children(&v), children, "{start}");
+        let md = enumerate_md(&items);
+        assert!(md.starts_with("1. First\n"), "{start}: {md}");
+        assert!(md.ends_with("\n2. Second"), "{start}: {md}");
+    }
+}
+
+/// `test_latex_enumerate_item_starting_with_nested_text`.
+#[test]
+fn latex_enumerate_item_starting_with_nested_text() {
+    for start in [
+        r"\begin{quote}First\end{quote}",
+        r"{\begin{quote}First\end{quote}}",
+        r"\begin{center}First\end{center}",
+    ] {
+        assert_eq!(
+            enumerate_md(&format!("\\item {start}")),
+            "1. First\n2. Second",
+            "{start}"
+        );
+    }
+}
+
+/// `test_latex_enumerate_item_starting_with_paragraph_break`.
+#[test]
+fn latex_enumerate_item_starting_with_paragraph_break() {
+    for items in [
+        "\\item\n\nFirst\n\nContinuation",
+        "\\item \\begin{quote}\n\nFirst\n\nContinuation\\end{quote}",
+        "\\item {\n\nFirst\n\nContinuation}",
+    ] {
+        let v = enumerate_doc(items);
+        assert_eq!(
+            outer_items(&v),
+            [item("First"), item("Second")],
+            "{items:?}"
+        );
+        let first = resolve(&v, &v["groups"][0]["children"][0]);
+        let texts: Vec<&str> = first["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| resolve(&v, c)["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["Continuation"], "{items:?}");
+        assert_eq!(
+            enumerate_md(items),
+            "1. First\n\n   Continuation\n\n2. Second",
+            "{items:?}"
+        );
+    }
+}
+
+/// `test_latex_enumerate_item_starting_with_formula`.
+#[test]
+fn latex_enumerate_item_starting_with_formula() {
+    for (items, formula) in [
+        (r"\item \[x=1\] First", "x=1"),
+        (
+            r"\item \begin{equation}x=1\end{equation} First",
+            r"\begin{equation}x=1\end{equation}",
+        ),
+    ] {
+        let v = enumerate_doc(items);
+        assert_eq!(outer_items(&v), [item(""), item("Second")], "{items}");
+        let first = resolve(&v, &v["groups"][0]["children"][0]);
+        let children = first["children"].as_array().unwrap();
+        assert_eq!(children.len(), 1, "{items}");
+        let line = resolve(&v, &children[0]);
+        assert_eq!(line["label"], "inline", "{items}");
+        let parts: Vec<(&str, &str)> = line["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let it = resolve(&v, c);
+                (it["label"].as_str().unwrap(), it["text"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(parts, [("formula", formula), ("text", " First")], "{items}");
+        assert_eq!(
+            enumerate_md(items),
+            format!("1. ${formula}$ First\n2. Second"),
+            "{items}"
+        );
+    }
+}
+
+/// `test_latex_enumerate_line_of_item_starting_with_formula`.
+#[test]
+fn latex_enumerate_line_of_item_starting_with_formula() {
+    for (items, children, want) in [
+        (
+            r"\item \[x=1\] \begin{itemize}\item In\end{itemize} After",
+            vec!["inline", "list", "text"],
+            "1. $x=1$\n\n   - In\n\n   After\n\n2. Second",
+        ),
+        (
+            r"\item \[x=1\]\footnote{Note.} First",
+            vec!["inline", "footnote"],
+            "1. $x=1$ First\n\n   Note.\n\n2. Second",
+        ),
+    ] {
+        assert_eq!(
+            first_item_children(&enumerate_doc(items)),
+            children,
+            "{items}"
+        );
+        assert_eq!(enumerate_md(items), want, "{items}");
+    }
+}
+
+/// `test_latex_enumerate_empty_item_keeps_numbering`.
+#[test]
+fn latex_enumerate_empty_item_keeps_numbering() {
+    let tex = r"
+    \documentclass{article}
+    \begin{document}
+    \begin{enumerate}
+    \item One
+    \item
+    \item \label{it:three}
+    \item Four
+    \end{enumerate}
+    \end{document}
+    ";
+    assert_eq!(
+        outer_items(&json(tex)),
+        [item("One"), item(""), item(""), item("Four")]
+    );
+    assert!(md(tex).ends_with("\n4. Four"), "{}", md(tex));
+}
+
+/// `test_latex_enumerate_content_before_first_item`.
+#[test]
+fn latex_enumerate_content_before_first_item() {
+    for (leading, want) in [
+        ("% The steps.", "1. One\n2. Two"),
+        (r"\setlength{\itemsep}{0pt}", "1. One\n2. Two"),
+        (r"\label{list:steps}", "1. One\n2. Two"),
+        ("Stray text.", "1. Stray text.\n2. One\n3. Two"),
+    ] {
+        let tex = format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\n\\begin{{enumerate}}\n{leading}\n\\item One\n\\item Two\n\\end{{enumerate}}\n\\end{{document}}\n"
+        );
+        assert_eq!(md(&tex), want, "{leading}");
+    }
+}
+
+/// docling#5413 (`test_latex_list_items_from_input_file`): an `\item` in an
+/// `\input` file starts a new item of the open list; a self-`\input` cycle
+/// is skipped.
+#[test]
+fn latex_list_items_from_input_file() {
+    let dir = std::env::temp_dir().join(format!("docling.rs_latex1182_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\n\\begin{enumerate}\n\\item Paper A\n\\input{items}\n\\item Paper D\n\\end{enumerate}\n\\end{document}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("items.tex"),
+        "\\item Paper B\n\\item Paper C\n\\input{items}\n",
+    )
+    .unwrap();
+    let src = SourceDocument::from_file(dir.join("main.tex")).unwrap();
+    let doc = LatexBackend.convert(&src).unwrap();
+    let v: Value = serde_json::from_str(&doc.export_to_json()).unwrap();
+    assert_eq!(
+        outer_items(&v),
+        [
+            item("Paper A"),
+            item("Paper B"),
+            item("Paper C"),
+            item("Paper D")
+        ]
+    );
+    assert!(doc.export_to_markdown().contains("4. Paper D"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1297 (docling#5610): a self-multiplying macro, in text and in math,
+/// spends the document's expansion budget instead of growing to 10¹⁰
+/// copies; past the budget the remaining calls stay as written.
+#[test]
+fn macro_expansion_budget_stops_exponential_growth() {
+    let tex = r"\documentclass{article}\def\a{\a\a\a\a\a\a\a\a\a\a}\begin{document}
+Text \a end. $x = \a$
+\end{document}";
+    let out = md(tex);
+    assert!(out.len() < 4_000_000, "output grew to {} bytes", out.len());
+    assert!(out.contains("end."), "{out}");
+}
+
+/// #1297: a one-argument macro invoking itself re-enters the fragment
+/// parser once per expansion; it stops (budget or depth) instead of
+/// overflowing the stack.
+#[test]
+fn self_recursive_macro_with_an_argument_terminates() {
+    let tex = r"\documentclass{article}\newcommand\a[1]{\a{#1}}\begin{document}
+Before \a{x} after.
+\end{document}";
+    let out = md(tex);
+    assert!(out.contains("Before"), "{out}");
+    assert!(out.contains("after."), "{out}");
+}
+
+/// The budget itself: one warning-worthy refusal ends all expansion.
+#[test]
+fn macro_budget_counts_expansions_and_chars() {
+    let b = MacroBudget::new(2, 10);
+    assert!(b.spend(4));
+    assert!(!b.spend(7), "chars over the limit");
+    assert!(b.is_exhausted());
+    assert!(!b.spend(1), "exhausted for the rest of the document");
+    let b = MacroBudget::new(1, 100);
+    assert!(b.spend(1));
+    assert!(!b.spend(1), "expansions over the limit");
+    assert_eq!(b.remaining_chars(), 99);
 }

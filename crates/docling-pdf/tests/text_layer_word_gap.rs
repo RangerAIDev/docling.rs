@@ -141,8 +141,8 @@ fn official_documents_read_their_letter_spaced_lines_whole() {
 /// `Offenlegungspf|lichten` is kerned 0.24–0.33 advances apart, and where it
 /// stands alone in a table cell its line has no space glyph. docling-parse
 /// 7.24.2 judges that line by its own gaps and reads `Offenlegungspf lichten`,
-/// and so does the adaptive rule; a fixed factor still reads the page as one
-/// that draws its spaces, so a lone word keeps its kerning.
+/// and so does the adaptive rule (Ranger row 9); a fixed factor still reads
+/// the page as one that draws its spaces, so a lone word keeps its kerning.
 #[test]
 fn a_page_that_draws_spaces_keeps_kerned_pairs_in_lone_words() {
     let pdf = fixture("eurlex-c-2025-1373-p8.pdf");

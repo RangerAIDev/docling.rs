@@ -17,7 +17,7 @@
 
 pub mod cmap;
 pub mod dotsection;
-pub mod encodings;
+pub(crate) use crate::encodings;
 pub mod fallback;
 pub mod type1;
 
@@ -62,6 +62,9 @@ enum Program {
         has_glyf: bool,
         /// Glyph names of a CFF-flavoured sfnt, for name lookups.
         names: HashMap<String, u16>,
+        /// A "tricky" TrueType font's hinting (docling-parse#478, #1155):
+        /// `None` for every other font.
+        hinted: Option<Hinted>,
     },
     /// A bare CFF program.
     Cff {
@@ -111,6 +114,8 @@ pub struct LoadedFont {
     /// Type 3: `/Widths` are in glyph space (through `FontMatrix`).
     /// `ToUnicode`, for a fallback face's cmap lookups.
     to_unicode: HashMap<u32, String>,
+    /// CID → Unicode of the font's Adobe collection.
+    collection: Option<&'static [u8]>,
     /// Standard-14 metrics for a non-embedded font without `/Widths`.
     std14: Option<crate::std14::Std14Widths>,
     /// Glyph cache: code/CID → outline in text space (font size 1).
@@ -303,6 +308,30 @@ impl LoadedFont {
                     encoding_names.insert(c, n.to_string());
                 }
             }
+            // docling-parse#370, as the text parser reads it (#1152): a
+            // non-embedded Symbol / ZapfDingbats that declares a Latin base
+            // encoding draws the face's own glyph wherever that encoding
+            // names one the face lacks — Symbol + WinAnsi `a×b` is `α×β`,
+            // not Latin letters from a text-font fallback.
+            let face = if is_symbol_face {
+                Some(encodings::SYMBOL)
+            } else if is_dingbats {
+                Some(encodings::ZAPF_DINGBATS)
+            } else {
+                None
+            };
+            if let (Some(face), Some(_), Program::None) = (face, base_table, &program) {
+                for code in 0..=255u8 {
+                    let has = encoding_names
+                        .get(&code)
+                        .is_some_and(|n| face.iter().any(|&(_, g)| g == n));
+                    if !has {
+                        if let Some(n) = encodings::lookup(face, code) {
+                            encoding_names.insert(code, n.to_string());
+                        }
+                    }
+                }
+            }
             if let Some(Object::Dictionary(d)) = enc {
                 if let Some(Object::Array(diffs)) = get(doc, d, b"Differences") {
                     let mut code: i64 = 0;
@@ -443,8 +472,13 @@ impl LoadedFont {
                 Object::Stream(s) => s.decompressed_content().ok(),
                 _ => None,
             })
-            .map(|d| crate::textparse::parse_tounicode(&d))
+            .map(|d| crate::tounicode::parse_tounicode(&d))
             .unwrap_or_default();
+
+        let collection = cmap
+            .as_ref()
+            .filter(|c| c.identity)
+            .and_then(|_| crate::textparse::cid_collection(doc, fdict));
 
         let vertical = cmap.as_ref().is_some_and(|c| c.vertical);
         LoadedFont {
@@ -459,6 +493,7 @@ impl LoadedFont {
             widths,
             default_width,
             to_unicode,
+            collection,
             std14,
             cache: RefCell::new(HashMap::new()),
             advance_cache: RefCell::new(HashMap::new()),
@@ -544,9 +579,11 @@ impl LoadedFont {
             return char::from_u32(code).filter(|c| c.is_ascii_graphic() || *c == ' ');
         }
         if self.cmap.as_ref().is_some_and(|c| c.unicode_codes) {
-            return char::from_u32(code);
+            return crate::textparse::unicode_cmap_char(code);
         }
-        None
+        self.collection
+            .and_then(|t| crate::textparse::collection_text(t, cid))
+            .and_then(|s| s.chars().next())
     }
 
     /// A Type 3 font's procedure name for `code` (its `/Encoding /Differences`).
@@ -583,8 +620,149 @@ impl LoadedFont {
         }
     }
 
+    /// Whether the embedded program paints anything for `code`:
+    /// `Some(false)` for a glyph it defines with an empty outline (a space
+    /// glyph), `None` without an embedded program (a substituted face
+    /// decides nothing) or when the glyph is not found. docling-parse 7.24
+    /// asks FreeType the same of a glyph with no Unicode mapping, to tell a
+    /// blank glyph (a word boundary) from a visible one (U+FFFD).
+    pub fn glyph_has_ink(&self, code: u32) -> Option<bool> {
+        if matches!(self.program, Program::None | Program::Fallback { .. }) {
+            return None;
+        }
+        let cid = self.cmap.as_ref().map_or(code, |c| c.cid(code));
+        let g = self.build_glyph(code, cid)?;
+        Some(g.path.is_some())
+    }
+
+    /// The vertical extent of `code`'s embedded glyph outline in 1000-unit
+    /// em (`(y_min, y_max)` of its control box, FreeType's
+    /// `FT_Outline_Get_CBox`), as docling-parse 7.24 reads it for a font
+    /// whose descriptor metrics are invalid (`needs_embedded_glyph_bbox`):
+    /// `Some(None)` for a glyph with no ink, `None` without an embedded
+    /// program or when the glyph is not found.
+    pub fn glyph_ink_y(&self, code: u32) -> Option<Option<(f64, f64)>> {
+        if matches!(self.program, Program::None | Program::Fallback { .. }) {
+            return None;
+        }
+        let cid = self.cmap.as_ref().map_or(code, |c| c.cid(code));
+        let g = self.build_glyph(code, cid)?;
+        let Some(path) = g.path else {
+            return Some(None);
+        };
+        let Some(path) = path.transform(self.program_matrix().to_ts()) else {
+            return Some(None);
+        };
+        let b = path.bounds();
+        Some(
+            (b.width() > 0.0 && b.height() > 0.0)
+                .then(|| (f64::from(b.top()) * 1000.0, f64::from(b.bottom()) * 1000.0)),
+        )
+    }
+
     pub fn has_program(&self) -> bool {
         !matches!(self.program, Program::None)
+    }
+
+    /// The reading text of every single-byte code the embedded program's
+    /// *builtin* encoding resolves — docling-parse 7.25's
+    /// `builtin_font_encoding::decode` (docling-parse#431, #1113), which a
+    /// symbolic simple font without a declared base encoding reads its
+    /// codes through (PDF 32000-1 9.6.6.2 / 9.6.6.4). A code selects a glyph
+    /// through the program's own charmaps, as FreeType exposes them: a
+    /// Type 1's encoding vector (`StandardEncoding` or its `dup … put`
+    /// array), a CFF's encoding, a TrueType's (3,0) symbol table at
+    /// `0xF000 + code` (then the raw code), then any table the program
+    /// carries. The glyph reads as its PostScript name
+    /// ([`crate::textparse::builtin_glyph_text`]), else as the code point
+    /// its TrueType Unicode table gives it, else — a blank outline — as a
+    /// space; a glyph none of these resolves is left out, so the caller
+    /// falls back as docling-parse does. Empty for a program the PDF does
+    /// not embed.
+    pub fn builtin_encoding_text(&self) -> HashMap<u8, String> {
+        let mut out = HashMap::new();
+        let blank = |g: Option<GlyphPath>| g.is_some_and(|g| g.path.is_none());
+        match &self.program {
+            Program::Type1 { font, .. } => {
+                for (&code, name) in &font.encoding {
+                    if !font.has_glyph(name) {
+                        continue;
+                    }
+                    let text = crate::textparse::builtin_glyph_text(name)
+                        .or_else(|| blank(font.glyph(name)).then(|| " ".to_string()));
+                    if let Some(t) = text {
+                        out.insert(code, t);
+                    }
+                }
+            }
+            Program::Cff { font, names, .. } => {
+                let Some(enc) = cff_font(font).and_then(|cff| cff.encoding()) else {
+                    return out;
+                };
+                let by_gid: HashMap<u16, &str> =
+                    names.iter().map(|(n, &g)| (g, n.as_str())).collect();
+                for code in 0..=255u8 {
+                    let Some(gid) = enc.map(code).filter(|g| g.to_u32() != 0) else {
+                        continue;
+                    };
+                    let text = by_gid
+                        .get(&(gid.to_u32() as u16))
+                        .and_then(|n| crate::textparse::builtin_glyph_text(n))
+                        .or_else(|| blank(outline_glyph(font, gid)).then(|| " ".to_string()));
+                    if let Some(t) = text {
+                        out.insert(code, t);
+                    }
+                }
+            }
+            Program::Sfnt { font, names, .. } => {
+                let cm = font.charmap();
+                let subtables: Vec<Encoding> =
+                    cm.encodings().filter(|e| e.sfnt_ids().is_some()).collect();
+                // FreeType's Unicode charmap of a TrueType program is its
+                // Unicode table, not the (3,0) symbol one.
+                let unicode_of: HashMap<u32, u32> = if cm.unicode_is_symbol() {
+                    HashMap::new()
+                } else {
+                    cm.unicodes().map(|(cp, g)| (g.to_u32(), cp)).collect()
+                };
+                let by_gid: HashMap<u16, &str> =
+                    names.iter().map(|(n, &g)| (g, n.as_str())).collect();
+                for code in 0..=255u8 {
+                    let c = u32::from(code);
+                    let symbol = subtables
+                        .iter()
+                        .filter(|e| e.sfnt_ids() == Some((3, 0)))
+                        .find_map(|e| cm.map_code(*e, 0xF000 + c).or_else(|| cm.map_code(*e, c)));
+                    let any = || {
+                        subtables.iter().find_map(|e| {
+                            cm.map_code(*e, c).or_else(|| cm.map_code(*e, 0xF000 + c))
+                        })
+                    };
+                    let Some(gid) = symbol.or_else(any).filter(|g| g.to_u32() != 0) else {
+                        continue;
+                    };
+                    let name = font
+                        .glyph_name(gid)
+                        .filter(|n| !n.is_synthesized())
+                        .map(|n| n.as_str().to_string())
+                        .or_else(|| by_gid.get(&(gid.to_u32() as u16)).map(|n| n.to_string()));
+                    let text = name
+                        .and_then(|n| crate::textparse::builtin_glyph_text(&n))
+                        .or_else(|| {
+                            unicode_of
+                                .get(&gid.to_u32())
+                                .and_then(|&cp| char::from_u32(cp))
+                                .map(String::from)
+                        })
+                        .or_else(|| blank(outline_glyph(font, gid)).then(|| " ".to_string()));
+                    if let Some(t) = text {
+                        out.insert(code, t);
+                    }
+                }
+            }
+            Program::Fallback { .. } | Program::None => {}
+        }
+        out
     }
 
     fn program_advance(&self, code: u32, cid: u32) -> Option<f64> {
@@ -626,6 +804,7 @@ impl LoadedFont {
                 has_cmap,
                 has_glyf,
                 names,
+                hinted,
                 ..
             } => {
                 let gid = if self.composite {
@@ -640,7 +819,10 @@ impl LoadedFont {
                 } else {
                     self.sfnt_simple_gid(font, names, code, *has_cmap, *has_glyf)?
                 };
-                outline_glyph(font, gid)
+                match hinted {
+                    Some(h) => h.glyph(font, gid).or_else(|| outline_glyph(font, gid)),
+                    None => outline_glyph(font, gid),
+                }
             }
             Program::Fallback { face, .. } => {
                 let gid = self.fallback_gid(&face.font, code, cid)?;
@@ -957,6 +1139,79 @@ fn outline_glyph(font: &Font, gid: GlyphId) -> Option<GlyphPath> {
     Some(GlyphPath { path, advance })
 }
 
+/// The hinting of a "tricky" TrueType font — one whose glyphs are assembled
+/// from components only its bytecode puts in place (DFKai-SB, MingLiU,
+/// PMingLiU, …; FreeType's `FT_FACE_FLAG_TRICKY`, skrifa's
+/// `require_interpreter`): drawn unhinted, such a glyph comes out as
+/// scattered strokes. docling-parse 7.27 (docling-parse#478) draws these
+/// through FreeType, the glyph loaded hinted at one pixel per font unit
+/// (`FT_Set_Char_Size(units_per_EM * 64, 72 dpi)`) and the advance the linear
+/// one; here skrifa's TrueType interpreter runs at the same size
+/// (`ppem = unitsPerEm`), so the hinted outline is in font units like every
+/// other, and the advance stays `hmtx`'s. FreeType places a hinted glyph by
+/// its phantom points, so the `glyf` side-bearing shift of the unhinted path
+/// (`glyf_lsb_shift`) is not undone here.
+pub(crate) struct Hinted {
+    instance: skrifa::outline::HintingInstance,
+}
+
+impl Hinted {
+    /// The hinting for `font`, when it is a TrueType font that needs it.
+    fn for_font(font: &Font) -> Option<Self> {
+        if !font.is_hint_reliant() {
+            return None;
+        }
+        let font_ref = font_ref(font)?;
+        let outlines = skrifa::outline::OutlineGlyphCollection::new(&font_ref);
+        let instance = skrifa::outline::HintingInstance::new(
+            &outlines,
+            skrifa::instance::Size::new(f32::from(font.units_per_em())),
+            skrifa::instance::LocationRef::default(),
+            skrifa::outline::HintingOptions {
+                // What skrifa prescribes for a hint-reliant font: FreeType's
+                // TrueType interpreter at its full (v35, mono) strength.
+                engine: skrifa::outline::Engine::Interpreter,
+                target: skrifa::outline::Target::Mono,
+            },
+        )
+        .ok()?;
+        docling_core::debug_log!("render: a tricky TrueType font, drawn hinted");
+        Some(Hinted { instance })
+    }
+
+    /// The hinted outline of `gid`; `None` when the program fails for it
+    /// (the caller then draws it unhinted).
+    fn glyph(&self, font: &Font, gid: GlyphId) -> Option<GlyphPath> {
+        if gid.to_u32() >= font.num_glyphs() {
+            return None;
+        }
+        let font_ref = font_ref(font)?;
+        let outlines = skrifa::outline::OutlineGlyphCollection::new(&font_ref);
+        let glyph = outlines.get(gid)?;
+        let mut b = Builder(tiny_skia::PathBuilder::new());
+        glyph
+            .draw(
+                skrifa::outline::DrawSettings::hinted(&self.instance, false),
+                &mut b,
+            )
+            .ok()?;
+        // `linearHoriAdvance`: the unhinted advance, as docling-parse takes it.
+        let advance = f64::from(font.glyph_metrics().h_advance(gid));
+        Some(GlyphPath {
+            path: b.0.finish(),
+            advance,
+        })
+    }
+}
+
+/// A table-level view of the font's bytes, for skrifa's hinting API.
+fn font_ref(font: &Font) -> Option<skrifa::FontRef<'_>> {
+    match font.source() {
+        skrifa::font::Source::Blob(blob) => skrifa::FontRef::new(blob.as_ref()).ok(),
+        _ => None,
+    }
+}
+
 /// How far read-fonts moved a `glyf` outline from its stored coordinates:
 /// like FreeType, it translates every TrueType glyph so that its xMin lands
 /// on `hmtx`'s left side bearing (the first phantom point, `lsb − xMin`).
@@ -1010,6 +1265,11 @@ fn sfnt_program(mut data: Vec<u8>) -> Option<Program> {
         _ => (None, HashMap::new()),
     };
     let matrix = em_matrix(&font);
+    let hinted = if has_glyf {
+        Hinted::for_font(&font)
+    } else {
+        None
+    };
     Some(Program::Sfnt {
         font,
         matrix,
@@ -1017,6 +1277,7 @@ fn sfnt_program(mut data: Vec<u8>) -> Option<Program> {
         has_cmap,
         has_glyf,
         names,
+        hinted,
     })
 }
 
@@ -1114,4 +1375,162 @@ impl FontCache {
 #[allow(dead_code)]
 fn _unused(_: &Dictionary) -> Option<&[u8]> {
     None.and_then(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoadedFont;
+    use lopdf::{dictionary, Document, Object};
+
+    /// `sfnt` with its `name` table replaced by one naming the family
+    /// `family` (a Windows English record), the other tables kept.
+    fn renamed(sfnt: &[u8], family: &str) -> Vec<u8> {
+        let be16 = |o: usize| u16::from_be_bytes([sfnt[o], sfnt[o + 1]]) as usize;
+        let be32 = |o: usize| u32::from_be_bytes(sfnt[o..o + 4].try_into().unwrap()) as usize;
+        let utf16: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut name = Vec::new();
+        for v in [0u16, 1, 18, 3, 1, 0x409, 1, utf16.len() as u16, 0] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        name.extend_from_slice(&utf16);
+        let n = be16(4);
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..n)
+            .map(|i| {
+                let r = 12 + 16 * i;
+                let tag: [u8; 4] = sfnt[r..r + 4].try_into().unwrap();
+                let (off, len) = (be32(r + 8), be32(r + 12));
+                let data = if &tag == b"name" {
+                    name.clone()
+                } else {
+                    sfnt[off..off + len].to_vec()
+                };
+                (tag, data)
+            })
+            .collect();
+        tables.sort_by_key(|(tag, _)| *tag);
+        let mut out = sfnt[..12].to_vec();
+        let mut offset = 12 + 16 * n;
+        let mut body = Vec::new();
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let padded = (data.len() + 3) & !3;
+            body.extend_from_slice(data);
+            body.resize(body.len() + padded - data.len(), 0);
+            offset += padded;
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// #1155 (docling-parse#478): a TrueType font FreeType calls "tricky" —
+    /// here a host font renamed into the list (`MingLiU`), as skrifa's own
+    /// test does with Tinos — is drawn through its hinting program, at one
+    /// pixel per font unit: the outline stays in font units, the advance is
+    /// the unhinted one. Any other font draws unhinted, as before.
+    #[test]
+    fn tricky_truetype_draws_hinted_in_font_units() {
+        let path = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf";
+        let Ok(sfnt) = std::fs::read(path) else {
+            eprintln!("skipping: no {path}");
+            return;
+        };
+        let plain = super::sfnt_program(sfnt.clone()).expect("an sfnt");
+        let tricky = super::sfnt_program(renamed(&sfnt, "MingLiU")).expect("an sfnt");
+        let super::Program::Sfnt { hinted: None, .. } = &plain else {
+            panic!("a plain font is not hinted");
+        };
+        let super::Program::Sfnt {
+            font,
+            hinted: Some(hinted),
+            ..
+        } = &tricky
+        else {
+            panic!("a tricky font is hinted");
+        };
+        let gid = font.charmap().map_unicode('H').expect("H");
+        let hinted_glyph = hinted.glyph(font, gid).expect("a hinted outline");
+        let unhinted = super::outline_glyph(font, gid).expect("an outline");
+        assert_eq!(hinted_glyph.advance, unhinted.advance);
+        let (a, b) = (
+            hinted_glyph.path.expect("ink").bounds(),
+            unhinted.path.expect("ink").bounds(),
+        );
+        // Hinted at ppem = unitsPerEm (2048), a point moves by a unit or so.
+        for (x, y) in [
+            (a.left(), b.left()),
+            (a.top(), b.top()),
+            (a.right(), b.right()),
+            (a.bottom(), b.bottom()),
+        ] {
+            assert!((x - y).abs() <= 4.0, "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cid-collections")]
+    fn collection_cids_have_a_character() {
+        let type0 = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "Test-Font-Light",
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Dictionary(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "CIDFontType0",
+                "BaseFont" => "Test-Font-Light",
+                "CIDSystemInfo" => dictionary! {
+                    "Registry" => Object::string_literal("Adobe"),
+                    "Ordering" => Object::string_literal("Japan1"),
+                    "Supplement" => 2,
+                },
+            })],
+        };
+        let font = LoadedFont::load(&Document::with_version("1.4"), &type0);
+        assert_eq!(font.unicode_of(0x0CD4, 0x0CD4), Some('日'));
+        assert_eq!(font.unicode_of(0x4507, 0x4507), Some('𢭏'));
+    }
+
+    /// #1152: a non-embedded Symbol declaring WinAnsi draws `a×b` as
+    /// `α×β` — the face's own glyph where WinAnsi names one Symbol lacks.
+    #[test]
+    fn a_symbol_face_draws_its_own_glyph_where_the_declared_encoding_has_none() {
+        let symbol = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Symbol",
+            "Encoding" => "WinAnsiEncoding",
+        };
+        let font = LoadedFont::load(&Document::with_version("1.4"), &symbol);
+        assert_eq!(font.glyph_name(u32::from(b'a')), Some("alpha"));
+        assert_eq!(font.glyph_name(0xD7), Some("multiply"));
+        assert_eq!(font.glyph_name(u32::from(b'b')), Some("beta"));
+    }
+
+    #[test]
+    fn utf16_codes_have_a_character_and_one_advance() {
+        let type0 = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "Encoding" => "UniJIS-UTF16-H",
+            "DescendantFonts" => vec![Object::Dictionary(dictionary! {
+                "Subtype" => "CIDFontType0",
+                "DW" => 1000,
+            })],
+        };
+        let font = LoadedFont::load(&Document::with_version("1.4"), &type0);
+        let codes = font.decode(&[0x65, 0xe5, 0xd8, 0x42, 0xdf, 0xb7, 0x8a, 0x9e]);
+        assert_eq!(
+            codes,
+            vec![
+                (0x65e5, 0x65e5, false),
+                (0xd842dfb7, 0xd842dfb7, false),
+                (0x8a9e, 0x8a9e, false)
+            ]
+        );
+        assert_eq!(font.unicode_of(0xd842dfb7, 0xd842dfb7), Some('𠮷'));
+        assert_eq!(font.advance(0xd842dfb7, 0xd842dfb7), 1.0);
+    }
 }
