@@ -70,12 +70,7 @@ pub(crate) fn export(tree: &ItemTree, pictures: Pictures) -> Option<Export> {
     // The document docling-core serializes: its `validate_misplaced_list_items`
     // has run on it, and a tree of trimmed runs reads with the pre-1.11 join
     // re-injected (#997) — what the JSON export writes too.
-    let mut tree = tree.clone();
-    if !tree.inline_whitespace {
-        tree.separate_legacy_inline_runs();
-    }
-    tree.wrap_misplaced_list_items();
-    let tree = &tree;
+    let tree = &tree.for_export();
     let mut ser = Ser::new(tree, pictures);
     let parts = ser.get_parts(None, false);
     let body = parts.join(DELIM);

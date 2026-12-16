@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 
 use docling_core::tree::{Formatting, ItemTree, ListMeta, TreeKind, TreeNote};
 use docling_core::{
-    ContentLayer, PictureDescription, PictureImage, Revision, RevisionKind, Script, Table,
+    ContentLayer, ParaId, PictureDescription, PictureImage, Revision, RevisionKind, Script, Table,
     TableCell, TrackChanges,
 };
 use roxmltree::{Document, Node as XmlNode, NodeId};
@@ -535,6 +535,12 @@ fn text_kind(label: &str, text: &str, fmt: Option<Formatting>, link: Option<Stri
         level: None,
         list: None,
     }
+}
+
+/// ENG-5148: a `<w:p>`'s `w14:paraId`; `None` when it has none, or one Word
+/// would not write.
+fn para_id(p: XmlNode) -> Option<ParaId> {
+    ParaId::parse(attr(p, "paraId")?)
 }
 
 fn group_kind(label: &str, name: &str) -> TreeKind {
@@ -1818,7 +1824,7 @@ impl Walker {
         let mut cells: Vec<TableCell> = Vec::new();
         let mut rich: Vec<(usize, usize, usize)> = Vec::new();
         let mut open_cells: HashMap<usize, usize> = HashMap::new();
-        let mut cell_pids: Vec<(usize, usize, String)> = Vec::new();
+        let mut cell_pids: Vec<(u32, u32, ParaId)> = Vec::new();
         for (row_idx, row) in rows.iter().enumerate() {
             let mut grid_col = row_grid_offsets(*row).0;
             for tc in row_cells(*row) {
@@ -1872,8 +1878,9 @@ impl Walker {
                         .skip(1)
                         .find(|a| a.has_tag_name("tc") || a.has_tag_name("txbxContent"))
                         == Some(tc);
-                    if let (true, Some(pid)) = (own, attr(cp, "paraId")) {
-                        cell_pids.push((row_idx, grid_col, pid.to_string()));
+                    if let (true, Some(pid)) = (own, para_id(cp)) {
+                        // Both index the grid allocated below, so they fit.
+                        cell_pids.push((row_idx as u32, grid_col as u32, pid));
                     }
                 }
                 cells.push(TableCell {
@@ -1957,11 +1964,12 @@ impl Walker {
         self.claim_new_items(p, first_new);
         // A paragraph merged into an earlier item claims it only when the
         // merge added text (a blank one adds none; a fully hidden one is
-        // its own item).
+        // its own item); only text and code items have a length, so a group
+        // never claims it.
         let grew = |w: &Self, i: usize| {
             last_before.is_some_and(|(at, len)| at == i && w.text_len(i) > len)
         };
-        if let Some(pid) = attr(p, "paraId") {
+        if let Some(pid) = para_id(p) {
             let merged: Vec<usize> = refs
                 .iter()
                 .copied()
@@ -1969,10 +1977,8 @@ impl Walker {
                 .collect();
             for i in merged {
                 let item = &mut self.tree.items[i];
-                if !matches!(item.kind, TreeKind::Group { .. })
-                    && !item.para_ids.iter().any(|known| known == pid)
-                {
-                    item.para_ids.push(pid.to_string());
+                if !item.para_ids.contains(&pid) {
+                    item.para_ids.push(pid);
                 }
             }
         }
@@ -2014,12 +2020,12 @@ impl Walker {
     /// its text, and its pictures, charts and shape text. Groups are
     /// structure, not content, and get none.
     fn claim_new_items(&mut self, p: XmlNode, first_new: usize) {
-        let Some(pid) = attr(p, "paraId") else {
+        let Some(pid) = para_id(p) else {
             return;
         };
         for item in &mut self.tree.items[first_new..] {
             if !matches!(item.kind, TreeKind::Group { .. }) && item.para_ids.is_empty() {
-                item.para_ids.push(pid.to_string());
+                item.para_ids.push(pid);
             }
         }
     }

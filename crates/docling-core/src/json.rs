@@ -8,9 +8,12 @@
 //! therefore *un-escape* on the way out so a docling-core round-trip
 //! (`load_from_json().export_to_markdown()`) reproduces the same Markdown.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Value};
 
 use crate::document::{CaptionParent, ContentLayer, DoclingDocument, Node, Table};
+use crate::ParaId;
 
 /// docling-core 2.108's schema (docling-core#940): `TrackItem`, the
 /// top-level `tracks` list (written only when not empty, as docling-core
@@ -322,15 +325,12 @@ fn build_parts(doc: &DoclingDocument, note_keys: bool) -> Parts {
             // docling-core's `validate_misplaced_list_items` runs on every
             // document it serializes; apply it the same way (keeping the
             // items' children, which docling-core drops — #586).
-            let mut tree = tree.clone();
-            // Schema 1.11.0's inline runs own their whitespace (#997); a
-            // backend still building trimmed runs gets the old join back in
+            // A backend still building trimmed runs gets the old join back in
             // the runs, as docling-core migrates a pre-1.11 document on load.
-            if !tree.inline_whitespace {
-                tree.separate_legacy_inline_runs();
-            }
-            tree.wrap_misplaced_list_items();
-            b.write_tree(&tree).into_iter().map(Child::json).collect()
+            b.write_tree(&tree.for_export())
+                .into_iter()
+                .map(Child::json)
+                .collect()
         }
         None => b.walk_into(&doc.nodes, "#/body"),
     };
@@ -3779,28 +3779,26 @@ fn item_refs(tree: &crate::tree::ItemTree) -> Vec<String> {
 
 /// ENG-5148 side channel: each source paragraph's `w14:paraId` -> the items
 /// (`{"ref"}`) and table cells (`{"ref","row","col"}`) it became, with the
-/// refs the JSON export gives them. It wraps misplaced list items on a copy
-/// of the tree as the export does (the wrap re-appends them, which moves
-/// their refs), then numbers it as the export does, building no JSON.
-pub fn para_map(doc: &DoclingDocument) -> std::collections::BTreeMap<String, Vec<Value>> {
-    let mut map: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
+/// refs the JSON export gives them. It numbers the same copy of the tree the
+/// export writes ([`ItemTree::for_export`](crate::tree::ItemTree), whose
+/// fixes move refs), building no JSON. An id prints as the file's 8
+/// upper-case hex digits.
+pub fn para_map(doc: &DoclingDocument) -> BTreeMap<ParaId, Vec<Value>> {
+    let mut map: BTreeMap<ParaId, Vec<Value>> = BTreeMap::new();
     let Some(tree) = &doc.tree else {
         return map;
     };
-    let mut tree = tree.clone();
-    tree.wrap_misplaced_list_items();
+    let tree = tree.for_export();
     let refs = item_refs(&tree);
     for (id, item) in tree.items.iter().enumerate() {
         if item.deleted {
             continue;
         }
         for pid in &item.para_ids {
-            map.entry(pid.clone())
-                .or_default()
-                .push(json!({"ref": refs[id]}));
+            map.entry(*pid).or_default().push(json!({"ref": refs[id]}));
         }
         for (row, col, pid) in &item.cell_para_ids {
-            map.entry(pid.clone())
+            map.entry(*pid)
                 .or_default()
                 .push(json!({"ref": refs[id], "row": row, "col": col}));
         }
@@ -4526,6 +4524,7 @@ mod tests {
     #[test]
     fn para_map_refs_follow_the_exports_list_wrap() {
         use crate::tree::{ItemTree, ListMeta, TreeKind};
+        let pid = |text: &str| crate::ParaId::parse(text).unwrap();
         let mut t = ItemTree::default();
         let text = |label: &str, txt: &str, list: Option<ListMeta>| TreeKind::Text {
             label: label.into(),
@@ -4550,22 +4549,22 @@ mod tests {
             ),
         );
         let after = t.add(None, None, text("text", "after", None));
-        t.items[intro].para_ids.push("0000000A".into());
-        t.items[item].para_ids.push("0000000B".into());
-        t.items[after].para_ids.push("0000000C".into());
+        t.items[intro].para_ids.push(pid("0000000A"));
+        t.items[item].para_ids.push(pid("0000000B"));
+        t.items[after].para_ids.push(pid("0000000C"));
         let mut doc = DoclingDocument::new("t");
         doc.tree = Some(t);
 
         let map = super::para_map(&doc);
         let texts = doc.export_to_json_value()["texts"].clone();
-        for (pid, want) in [
+        for (id, want) in [
             ("0000000A", "intro"),
             ("0000000B", "misplaced"),
             ("0000000C", "after"),
         ] {
-            let r = map[pid][0]["ref"].as_str().unwrap().to_owned();
+            let r = map[&pid(id)][0]["ref"].as_str().unwrap().to_owned();
             let idx: usize = r.trim_start_matches("#/texts/").parse().unwrap();
-            assert_eq!(texts[idx]["text"], want, "{pid} -> {r}: {map:?}");
+            assert_eq!(texts[idx]["text"], want, "{id} -> {r}: {map:?}");
         }
     }
 

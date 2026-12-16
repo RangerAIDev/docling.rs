@@ -4,7 +4,7 @@
 use std::io::Write;
 
 use docling::{DocumentConverter, InputFormat, SourceDocument};
-use docling_core::DoclingDocument;
+use docling_core::{DoclingDocument, ParaId};
 
 const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" mc:Ignorable="w14""#;
 
@@ -44,6 +44,11 @@ fn convert(body: &str) -> DoclingDocument {
     DocumentConverter::new().convert(source).unwrap().document
 }
 
+/// The map's key for an id as the .docx writes it.
+fn id(text: &str) -> ParaId {
+    ParaId::parse(text).unwrap()
+}
+
 fn li(pid: &str, text: &str) -> String {
     format!(
         r#"<w:p w14:paraId="{pid}"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
@@ -76,7 +81,7 @@ fn list_items_are_mapped() {
         ("10000002", "Beta"),
         ("10000003", "Gamma"),
     ] {
-        let refs = &map[pid];
+        let refs = &map[&id(pid)];
         assert_eq!(refs.len(), 1, "{pid}: {map:?}");
         let r = refs[0]["ref"].as_str().unwrap();
         assert!(r.starts_with("#/texts/"), "{r}");
@@ -101,13 +106,13 @@ fn inner_paragraph_not_claimed_twice() {
         .position(|t| t["text"].as_str().is_some_and(|s| s.contains("Inner box")))
         .expect("text box content should be an item");
     let inner_ref = format!("#/texts/{inner_idx}");
-    let under_inner: Vec<_> = map["20000002"]
+    let under_inner: Vec<_> = map[&id("20000002")]
         .iter()
         .map(|v| v["ref"].as_str().unwrap().to_string())
         .collect();
     assert!(under_inner.contains(&inner_ref), "{map:?}");
     let under_outer: Vec<_> = map
-        .get("20000001")
+        .get(&id("20000001"))
         .map(|v| {
             v.iter()
                 .map(|x| x["ref"].as_str().unwrap().to_string())
@@ -142,16 +147,16 @@ fn cell_maps_to_row_and_grid_col() {
     let doc = convert(&body);
     let map = docling_core::para_map(&doc);
     assert_eq!(
-        map["30000003"],
+        map[&id("30000003")],
         vec![serde_json::json!({"ref": "#/tables/0", "row": 1, "col": 1})],
         "{map:?}"
     );
     assert_eq!(
-        map["30000002"],
+        map[&id("30000002")],
         vec![serde_json::json!({"ref": "#/tables/0", "row": 1, "col": 0})]
     );
     assert_eq!(
-        map["30000001"],
+        map[&id("30000001")],
         vec![serde_json::json!({"ref": "#/tables/0", "row": 0, "col": 0})]
     );
 }
@@ -208,10 +213,10 @@ fn every_paragraph_merged_into_a_code_block_maps_to_it() {
         .filter(|t| t["label"] == "code")
         .collect();
     assert_eq!(code_items.len(), 1, "{texts:?}");
-    let first = map["50000001"].clone();
+    let first = map[&id("50000001")].clone();
     assert_eq!(first.len(), 1, "{map:?}");
-    assert_eq!(map["50000002"], first, "{map:?}");
-    assert_eq!(map["50000003"], first, "{map:?}");
+    assert_eq!(map[&id("50000002")], first, "{map:?}");
+    assert_eq!(map[&id("50000003")], first, "{map:?}");
 }
 
 /// Plain paragraphs and list items interleaved: every paraId points at the
@@ -238,7 +243,7 @@ fn interleaved_paragraphs_and_list_items_point_at_their_own_text() {
         ("60000004", "Middle"),
         ("60000005", "Third"),
     ] {
-        let refs = &map[pid];
+        let refs = &map[&id(pid)];
         assert_eq!(refs.len(), 1, "{pid}: {map:?}");
         let r = refs[0]["ref"].as_str().unwrap();
         let idx: usize = r.trim_start_matches("#/texts/").parse().unwrap();
@@ -256,7 +261,7 @@ fn a_paragraph_holding_only_a_drawing_maps_to_its_picture() {
     let pictures = doc.export_to_json_value()["pictures"].clone();
     assert_eq!(pictures.as_array().map(Vec::len), Some(1), "{pictures:?}");
     assert_eq!(
-        map["70000001"],
+        map[&id("70000001")],
         vec![serde_json::json!({"ref": "#/pictures/0"})],
         "{map:?}"
     );
@@ -268,13 +273,13 @@ fn a_paragraph_holding_only_a_drawing_maps_to_its_picture() {
 fn a_blank_code_paragraph_maps_to_nothing() {
     let doc = convert(&format!(
         "{}{}{}",
-        code("80000001", "let a = 1;"),
-        r#"<w:p w14:paraId="80000002"><w:pPr><w:pStyle w:val="Code"/></w:pPr></w:p>"#,
-        code("80000003", "let b = 2;"),
+        code("18000001", "let a = 1;"),
+        r#"<w:p w14:paraId="18000002"><w:pPr><w:pStyle w:val="Code"/></w:pPr></w:p>"#,
+        code("18000003", "let b = 2;"),
     ));
     let map = docling_core::para_map(&doc);
-    assert!(!map.contains_key("80000002"), "{map:?}");
-    assert_eq!(map["80000003"], map["80000001"], "{map:?}");
+    assert!(!map.contains_key(&id("18000002")), "{map:?}");
+    assert_eq!(map[&id("18000003")], map[&id("18000001")], "{map:?}");
 }
 
 /// A paragraph in a table nested in a cell maps to the inner table's cell
@@ -284,21 +289,21 @@ fn a_nested_table_paragraph_maps_to_the_inner_table_only() {
     // 1x1 tables are flattened into their content, so both are 1x2.
     let inner = format!(
         "<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl>",
-        cell(1, "90000002", "Inner"),
-        cell(1, "90000004", "Inner right"),
+        cell(1, "19000002", "Inner"),
+        cell(1, "19000004", "Inner right"),
     );
     let body = format!(
-        r#"<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p w14:paraId="90000001"><w:r><w:t>Outer</w:t></w:r></w:p>{inner}<w:p/></w:tc>{}</w:tr></w:tbl>"#,
-        cell(1, "90000003", "Outer right"),
+        r#"<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p w14:paraId="19000001"><w:r><w:t>Outer</w:t></w:r></w:p>{inner}<w:p/></w:tc>{}</w:tr></w:tbl>"#,
+        cell(1, "19000003", "Outer right"),
     );
     let doc = convert(&body);
     let map = docling_core::para_map(&doc);
-    let outer_tables: Vec<_> = map["90000001"]
+    let outer_tables: Vec<_> = map[&id("19000001")]
         .iter()
         .filter(|v| v.get("row").is_some())
         .map(|v| v["ref"].clone())
         .collect();
-    let inner_tables: Vec<_> = map["90000002"]
+    let inner_tables: Vec<_> = map[&id("19000002")]
         .iter()
         .filter(|v| v.get("row").is_some())
         .map(|v| v["ref"].clone())
@@ -309,7 +314,7 @@ fn a_nested_table_paragraph_maps_to_the_inner_table_only() {
     // The outer cell is rich (it holds a table), so its paragraph is also
     // the text item docling keeps for it.
     let texts = doc.export_to_json_value()["texts"].clone();
-    let outer_texts: Vec<_> = map["90000001"]
+    let outer_texts: Vec<_> = map[&id("19000001")]
         .iter()
         .filter(|v| v.get("row").is_none())
         .map(|v| v["ref"].as_str().unwrap().to_owned())
@@ -328,12 +333,12 @@ fn a_nested_table_paragraph_maps_to_the_inner_table_only() {
 fn a_shape_in_a_text_box_paragraph_maps_to_that_paragraph() {
     let shape = r#"<w:r><w:drawing><wp:inline><wp:docPr id="2" name="inner shape"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
     let body = format!(
-        r#"<w:p w14:paraId="A0000001"><w:r><w:t>Outer</w:t></w:r><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="1" name="box"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="A0000002"><w:r><w:t>Inner</w:t></w:r>{shape}</w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r></w:p>"#
+        r#"<w:p w14:paraId="1A000001"><w:r><w:t>Outer</w:t></w:r><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="1" name="box"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="1A000002"><w:r><w:t>Inner</w:t></w:r>{shape}</w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r></w:p>"#
     );
     let doc = convert(&body);
     let map = docling_core::para_map(&doc);
     let refs = |pid: &str| -> Vec<String> {
-        map.get(pid)
+        map.get(&id(pid))
             .map(|v| {
                 v.iter()
                     .map(|x| x["ref"].as_str().unwrap().to_owned())
@@ -341,12 +346,12 @@ fn a_shape_in_a_text_box_paragraph_maps_to_that_paragraph() {
             })
             .unwrap_or_default()
     };
-    let pictures: Vec<_> = refs("A0000002")
+    let pictures: Vec<_> = refs("1A000002")
         .into_iter()
         .filter(|r| r.starts_with("#/pictures/"))
         .collect();
     assert_eq!(pictures.len(), 1, "{map:?}");
-    assert!(!refs("A0000001").contains(&pictures[0]), "{map:?}");
+    assert!(!refs("1A000001").contains(&pictures[0]), "{map:?}");
 }
 
 /// A cell after a horizontal span and a `w:gridBefore` maps to its grid
@@ -355,33 +360,33 @@ fn a_shape_in_a_text_box_paragraph_maps_to_that_paragraph() {
 fn a_cell_maps_to_its_grid_column() {
     let body = format!(
         r#"<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>{}{}{}</w:tr><w:tr>{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val="2"/></w:trPr>{}</w:tr></w:tbl>"#,
-        cell(1, "B0000001", "A"),
-        cell(1, "B0000002", "B"),
-        cell(1, "B0000003", "C"),
-        cell(2, "B0000004", "Span"),
-        cell(1, "B0000005", "After span"),
-        cell(1, "B0000006", "After gap"),
+        cell(1, "1B000001", "A"),
+        cell(1, "1B000002", "B"),
+        cell(1, "1B000003", "C"),
+        cell(2, "1B000004", "Span"),
+        cell(1, "1B000005", "After span"),
+        cell(1, "1B000006", "After gap"),
     );
     let doc = convert(&body);
     let map = docling_core::para_map(&doc);
     let col = |pid: &str| {
-        map[pid]
+        map[&id(pid)]
             .iter()
             .find_map(|v| v.get("col").and_then(serde_json::Value::as_u64))
             .unwrap_or_else(|| panic!("{pid}: {map:?}"))
     };
-    assert_eq!(col("B0000005"), 2, "{map:?}");
-    assert_eq!(col("B0000006"), 2, "{map:?}");
+    assert_eq!(col("1B000005"), 2, "{map:?}");
+    assert_eq!(col("1B000006"), 2, "{map:?}");
 }
 
 /// A text box in a table cell: its paragraph is its own item, never one of
 /// the cell's paragraphs.
 #[test]
 fn a_text_box_paragraph_in_a_cell_is_not_the_cells() {
-    let boxed = r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="3" name="box"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="C0000002"><w:r><w:t>Boxed</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#;
+    let boxed = r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="3" name="box"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="1C000002"><w:r><w:t>Boxed</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#;
     let body = format!(
-        r#"<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p w14:paraId="C0000001"><w:r><w:t>Anchor</w:t></w:r>{boxed}</w:p></w:tc>{}</w:tr></w:tbl>"#,
-        cell(1, "C0000003", "Right"),
+        r#"<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p w14:paraId="1C000001"><w:r><w:t>Anchor</w:t></w:r>{boxed}</w:p></w:tc>{}</w:tr></w:tbl>"#,
+        cell(1, "1C000003", "Right"),
     );
     let doc = convert(&body);
     let map = docling_core::para_map(&doc);
@@ -396,11 +401,11 @@ fn a_text_box_paragraph_in_a_cell_is_not_the_cells() {
             .unwrap_or_default()
             .to_owned()
     };
-    let boxed = &map["C0000002"];
+    let boxed = &map[&id("1C000002")];
     assert!(boxed.iter().all(|x| x.get("row").is_none()), "{map:?}");
     assert!(boxed.iter().any(|x| text_of(x) == "Boxed"), "{map:?}");
     assert!(
-        map.get("C0000001").is_none_or(|v| v
+        map.get(&id("1C000001")).is_none_or(|v| v
             .iter()
             .filter(|x| x.get("row").is_none())
             .all(|x| text_of(x) != "Boxed")),
@@ -412,18 +417,18 @@ fn a_text_box_paragraph_in_a_cell_is_not_the_cells() {
 /// maps to nothing, and the restart cell keeps its own.
 #[test]
 fn a_merged_cells_continuation_maps_to_nothing() {
-    let restart = r#"<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p w14:paraId="D0000001"><w:r><w:t>Merged</w:t></w:r></w:p></w:tc>"#;
-    let cont = r#"<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p w14:paraId="D0000002"/></w:tc>"#;
+    let restart = r#"<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p w14:paraId="1D000001"><w:r><w:t>Merged</w:t></w:r></w:p></w:tc>"#;
+    let cont = r#"<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p w14:paraId="1D000002"/></w:tc>"#;
     let body = format!(
         "<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>{restart}{}</w:tr><w:tr>{cont}{}</w:tr></w:tbl>",
-        cell(1, "D0000003", "Top right"),
-        cell(1, "D0000004", "Bottom right"),
+        cell(1, "1D000003", "Top right"),
+        cell(1, "1D000004", "Bottom right"),
     );
     let doc = convert(&body);
     let map = docling_core::para_map(&doc);
-    assert!(!map.contains_key("D0000002"), "{map:?}");
+    assert!(!map.contains_key(&id("1D000002")), "{map:?}");
     assert!(
-        map["D0000001"]
+        map[&id("1D000001")]
             .iter()
             .any(|v| v["row"] == 0 && v["col"] == 0),
         "{map:?}"
@@ -435,13 +440,37 @@ fn a_merged_cells_continuation_maps_to_nothing() {
 #[test]
 fn a_hidden_paragraph_maps_to_its_own_item() {
     let doc = convert(concat!(
-        r#"<w:p w14:paraId="E0000001"><w:r><w:t>Shown</w:t></w:r></w:p>"#,
-        r#"<w:p w14:paraId="E0000002"><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="1E000001"><w:r><w:t>Shown</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="1E000002"><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r></w:p>"#,
     ));
     let map = docling_core::para_map(&doc);
     let texts = doc.export_to_json_value()["texts"].clone();
-    let r = map["E0000002"][0]["ref"].as_str().unwrap();
+    let r = map[&id("1E000002")][0]["ref"].as_str().unwrap();
     let idx: usize = r.trim_start_matches("#/texts/").parse().unwrap();
     assert_eq!(texts[idx]["text"], "Hidden", "{map:?}");
-    assert_ne!(map["E0000001"], map["E0000002"], "{map:?}");
+    assert_ne!(map[&id("1E000001")], map[&id("1E000002")], "{map:?}");
+}
+
+/// A paragraph with mixed formatting becomes one text item per run under an
+/// `inline` group: it maps to every run, not to the group. The id, read back
+/// from the map, is the text the .docx has, leading zero included.
+#[test]
+fn a_mixed_format_paragraph_maps_to_each_of_its_runs() {
+    let doc = convert(
+        r#"<w:p w14:paraId="0A2B3C4D"><w:r><w:t xml:space="preserve">Plain </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r></w:p>"#,
+    );
+    let map = docling_core::para_map(&doc);
+    let ids: Vec<_> = map.keys().map(ToString::to_string).collect();
+    assert_eq!(ids, ["0A2B3C4D"]);
+    let json = doc.export_to_json_value();
+    assert_eq!(json["groups"][0]["label"], "inline", "{json}");
+    let texts: Vec<_> = map[&id("0A2B3C4D")]
+        .iter()
+        .map(|v| {
+            let r = v["ref"].as_str().unwrap();
+            let idx: usize = r.strip_prefix("#/texts/").unwrap().parse().unwrap();
+            json["texts"][idx]["text"].as_str().unwrap().trim()
+        })
+        .collect();
+    assert_eq!(texts, ["Plain", "bold"], "{map:?}");
 }
