@@ -252,6 +252,7 @@ pub(super) fn build_tree(
             );
             for (pi, p) in note.paragraphs.iter().enumerate() {
                 let content = w.iter_paragraph_content(*p, note_ctx);
+                let first_new = w.tree.items.len();
                 for (ei, e) in w.paragraph_elements(&content).into_iter().enumerate() {
                     let text = if pi > 0 && ei == 0 {
                         format!(" {}", e.text)
@@ -264,6 +265,8 @@ pub(super) fn build_tree(
                         text_kind("footnote", &text, e.fmt, e.link),
                     ));
                 }
+                // ENG-5148: each paragraph's id goes on the runs it made.
+                w.claim_new_items(*p, first_new);
             }
         } else {
             items.push(w.add(
@@ -271,6 +274,13 @@ pub(super) fn build_tree(
                 Some(ContentLayer::Furniture),
                 text_kind("footnote", &note.text, None, None),
             ));
+            // ENG-5148: the one item is every contributing paragraph's.
+            for pid in note.paragraphs.iter().filter_map(|p| para_id(*p)) {
+                let ids = &mut w.tree.items[items[0]].para_ids;
+                if !ids.contains(&pid) {
+                    ids.push(pid);
+                }
+            }
         }
         bodies.insert((note.kind, note.id), (items, note.text));
     });
@@ -537,10 +547,14 @@ fn text_kind(label: &str, text: &str, fmt: Option<Formatting>, link: Option<Stri
     }
 }
 
+/// ENG-5148: the Word 2010 namespace, where `paraId` lives. An attribute of
+/// that name in another namespace is not a paragraph's id.
+const W14_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+
 /// ENG-5148: a `<w:p>`'s `w14:paraId`; `None` when it has none, or one Word
 /// would not write.
 fn para_id(p: XmlNode) -> Option<ParaId> {
-    ParaId::parse(attr(p, "paraId")?)
+    ParaId::parse(p.attribute((W14_NS, "paraId"))?)
 }
 
 fn group_kind(label: &str, name: &str) -> TreeKind {

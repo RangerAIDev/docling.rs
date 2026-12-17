@@ -15,6 +15,12 @@ const NUMBERING: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"
 </w:numbering>"#;
 
 fn docx(body: &str) -> Vec<u8> {
+    docx_with(body, &[], "")
+}
+
+/// A .docx with `extra` parts too, and `rels` more relationships in the
+/// main part's `.rels`.
+fn docx_with(body: &str, extra: &[(&str, String)], rels: &str) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut out);
     let opts =
@@ -25,12 +31,16 @@ fn docx(body: &str) -> Vec<u8> {
         ("_rels/.rels", r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_string()),
         ("word/_rels/document.xml.rels", r#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>"#.to_string()),
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>RELS_HERE</Relationships>"#.replace("RELS_HERE", rels)),
         ("word/document.xml", format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {W}><w:body>{body}</w:body></w:document>"#)),
     ];
     for (name, data) in parts {
         zip.start_file(name, opts).unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    for (name, data) in extra {
+        zip.start_file(*name, opts).unwrap();
         zip.write_all(data.as_bytes()).unwrap();
     }
     zip.start_file("word/numbering.xml", opts).unwrap();
@@ -40,7 +50,11 @@ fn docx(body: &str) -> Vec<u8> {
 }
 
 fn convert(body: &str) -> DoclingDocument {
-    let source = SourceDocument::from_bytes("t.docx", InputFormat::Docx, docx(body));
+    convert_bytes(docx(body))
+}
+
+fn convert_bytes(bytes: Vec<u8>) -> DoclingDocument {
+    let source = SourceDocument::from_bytes("t.docx", InputFormat::Docx, bytes);
     DocumentConverter::new().convert(source).unwrap().document
 }
 
@@ -473,4 +487,111 @@ fn a_mixed_format_paragraph_maps_to_each_of_its_runs() {
         })
         .collect();
     assert_eq!(texts, ["Plain", "bold"], "{map:?}");
+}
+
+const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// A body with one footnote and one endnote call, over a notes part of each
+/// kind (`notes` is the inside of each part: one `w:footnote` / `w:endnote`
+/// element, id 2), and the relationships of the notes part for a link.
+fn convert_with_notes(footnote: &str, endnote: &str, notes_rels: &str) -> DoclingDocument {
+    let part = |tag: &str, inner: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{tag}s {W}><w:{tag} w:id="2">{inner}</w:{tag}></w:{tag}s>"#
+        )
+    };
+    let rels_part = |part: &str| {
+        (
+            format!("word/_rels/{part}.xml.rels"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{notes_rels}</Relationships>"#
+            ),
+        )
+    };
+    let (fr, er) = (rels_part("footnotes"), rels_part("endnotes"));
+    let extra = [
+        ("word/footnotes.xml", part("footnote", footnote)),
+        ("word/endnotes.xml", part("endnote", endnote)),
+        (fr.0.as_str(), fr.1.clone()),
+        (er.0.as_str(), er.1.clone()),
+    ];
+    let rels = format!(
+        r#"<Relationship Id="rId2" Type="{REL}/footnotes" Target="footnotes.xml"/><Relationship Id="rId3" Type="{REL}/endnotes" Target="endnotes.xml"/>"#
+    );
+    let body = r#"<w:p w14:paraId="30000001"><w:r><w:t>Claim</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:endnoteReference w:id="2"/></w:r></w:p>"#;
+    convert_bytes(docx_with(body, &extra, &rels))
+}
+
+fn note_para(pid: &str, inner: &str) -> String {
+    format!(r#"<w:p w14:paraId="{pid}">{inner}</w:p>"#)
+}
+
+fn run(text: &str) -> String {
+    format!("<w:r><w:t>{text}</w:t></w:r>")
+}
+
+/// The texts of the `texts` items the map gives an id, in order.
+fn mapped_texts(doc: &DoclingDocument, pid: &str) -> Vec<String> {
+    let map = docling_core::para_map(doc);
+    let json = doc.export_to_json_value();
+    map.get(&id(pid))
+        .unwrap_or_else(|| panic!("{pid} missing: {map:?}"))
+        .iter()
+        .map(|v| {
+            let r = v["ref"].as_str().unwrap();
+            let idx: usize = r.strip_prefix("#/texts/").unwrap().parse().unwrap();
+            json["texts"][idx]["text"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+/// A note's paragraphs are all in the map, each pointing at the one
+/// `footnote` item the note became.
+#[test]
+fn notes_keep_every_paragraph_id() {
+    let doc = convert_with_notes(
+        &(note_para("40000001", &run("Foot one")) + &note_para("40000002", &run("Foot two"))),
+        &(note_para("50000001", &run("End one")) + &note_para("50000002", &run("End two"))),
+        "",
+    );
+    for pid in ["40000001", "40000002"] {
+        assert_eq!(mapped_texts(&doc, pid), ["Foot one Foot two"], "{pid}");
+    }
+    for pid in ["50000001", "50000002"] {
+        assert_eq!(mapped_texts(&doc, pid), ["End one End two"], "{pid}");
+    }
+}
+
+/// A note with a link is a group of items, one per run: each paragraph's id
+/// is on the runs it made, and not on the other paragraph's.
+#[test]
+fn a_note_with_a_link_maps_each_paragraph_to_its_own_runs() {
+    let link = format!(
+        r#"<w:hyperlink r:id="rId9" xmlns:r="{REL}">{}</w:hyperlink>"#,
+        run("site")
+    );
+    let rels = format!(
+        r#"<Relationship Id="rId9" Type="{REL}/hyperlink" Target="https://example.com/" TargetMode="External"/>"#
+    );
+    let doc = convert_with_notes(
+        &(note_para("40000001", &(run("See ") + &link)) + &note_para("40000002", &run("Then"))),
+        &note_para("50000001", &run("Plain end")),
+        &rels,
+    );
+    assert_eq!(mapped_texts(&doc, "40000001"), ["See ", "site"]);
+    assert_eq!(mapped_texts(&doc, "40000002"), [" Then"]);
+    assert_eq!(mapped_texts(&doc, "50000001"), ["Plain end"]);
+}
+
+/// Only the Word 2010 namespace's `paraId` is the paragraph's id: an
+/// attribute of the same local name in another namespace, first on the
+/// element, is not.
+#[test]
+fn para_id_read_from_word_2010_namespace() {
+    let doc = convert(
+        r#"<w:p xmlns:x="urn:example:unrelated" x:paraId="50000000" w14:paraId="50000001"><w:r><w:t>Text</w:t></w:r></w:p>"#,
+    );
+    let map = docling_core::para_map(&doc);
+    let ids: Vec<_> = map.keys().map(ToString::to_string).collect();
+    assert_eq!(ids, ["50000001"], "{map:?}");
 }
