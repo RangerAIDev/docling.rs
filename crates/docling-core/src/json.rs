@@ -8,9 +8,12 @@
 //! therefore *un-escape* on the way out so a docling-core round-trip
 //! (`load_from_json().export_to_markdown()`) reproduces the same Markdown.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Value};
 
 use crate::document::{CaptionParent, ContentLayer, DoclingDocument, Node, Table};
+use crate::ParaId;
 
 /// docling-core 2.108's schema (docling-core#940): `TrackItem`, the
 /// top-level `tracks` list (written only when not empty, as docling-core
@@ -322,15 +325,12 @@ fn build_parts(doc: &DoclingDocument, note_keys: bool) -> Parts {
             // docling-core's `validate_misplaced_list_items` runs on every
             // document it serializes; apply it the same way (keeping the
             // items' children, which docling-core drops — #586).
-            let mut tree = tree.clone();
-            // Schema 1.11.0's inline runs own their whitespace (#997); a
-            // backend still building trimmed runs gets the old join back in
+            // A backend still building trimmed runs gets the old join back in
             // the runs, as docling-core migrates a pre-1.11 document on load.
-            if !tree.inline_whitespace {
-                tree.separate_legacy_inline_runs();
-            }
-            tree.wrap_misplaced_list_items();
-            b.write_tree(&tree).into_iter().map(Child::json).collect()
+            b.write_tree(&tree.for_export())
+                .into_iter()
+                .map(Child::json)
+                .collect()
         }
         None => b.walk_into(&doc.nodes, "#/body"),
     };
@@ -1909,56 +1909,7 @@ impl Builder {
         use crate::tree::TreeKind;
         // Every item's `self_ref` first: children may be listed before they
         // are written (a rich cell's group is created after its content).
-        let mut refs: Vec<String> = Vec::with_capacity(tree.items.len());
-        let (mut nt, mut ng, mut ntb, mut np, mut nf, mut nk, mut ntr) = (0, 0, 0, 0, 0, 0, 0);
-        for item in &tree.items {
-            if item.deleted {
-                refs.push(String::new());
-                continue;
-            }
-            let r = match &item.kind {
-                TreeKind::Text { .. } | TreeKind::Code { .. } => {
-                    nt += 1;
-                    format!("#/texts/{}", nt - 1)
-                }
-                TreeKind::Group { .. } => {
-                    ng += 1;
-                    format!("#/groups/{}", ng - 1)
-                }
-                TreeKind::Table { .. } => {
-                    ntb += 1;
-                    format!("#/tables/{}", ntb - 1)
-                }
-                TreeKind::Picture { .. } => {
-                    np += 1;
-                    format!("#/pictures/{}", np - 1)
-                }
-                TreeKind::FieldRegion { items } => {
-                    // A region's marker / key / value parts are text items
-                    // too, numbered where docling creates them.
-                    nt += items
-                        .iter()
-                        .map(|i| {
-                            [&i.marker, &i.key, &i.value]
-                                .iter()
-                                .filter(|p| p.is_some())
-                                .count()
-                        })
-                        .sum::<usize>();
-                    nf += 1;
-                    format!("#/field_regions/{}", nf - 1)
-                }
-                TreeKind::KeyValueGraph { .. } => {
-                    nk += 1;
-                    format!("#/key_value_items/{}", nk - 1)
-                }
-                TreeKind::Track { .. } => {
-                    ntr += 1;
-                    format!("#/tracks/{}", ntr - 1)
-                }
-            };
-            refs.push(r);
-        }
+        let refs = item_refs(tree);
         let ref_of = |id: usize| ref_value(refs[id].as_str());
         for (id, item) in tree.items.iter().enumerate() {
             if item.deleted {
@@ -3769,6 +3720,92 @@ fn fnv1a(s: &str) -> u64 {
     h
 }
 
+/// Each item's `self_ref` in the export, in creation order (`""` for a
+/// deleted item): the bucket and the index the JSON writer gives it.
+fn item_refs(tree: &crate::tree::ItemTree) -> Vec<String> {
+    use crate::tree::TreeKind;
+    let mut refs: Vec<String> = Vec::with_capacity(tree.items.len());
+    let (mut nt, mut ng, mut ntb, mut np, mut nf, mut nk, mut ntr) = (0, 0, 0, 0, 0, 0, 0);
+    for item in &tree.items {
+        if item.deleted {
+            refs.push(String::new());
+            continue;
+        }
+        let r = match &item.kind {
+            TreeKind::Text { .. } | TreeKind::Code { .. } => {
+                nt += 1;
+                format!("#/texts/{}", nt - 1)
+            }
+            TreeKind::Group { .. } => {
+                ng += 1;
+                format!("#/groups/{}", ng - 1)
+            }
+            TreeKind::Table { .. } => {
+                ntb += 1;
+                format!("#/tables/{}", ntb - 1)
+            }
+            TreeKind::Picture { .. } => {
+                np += 1;
+                format!("#/pictures/{}", np - 1)
+            }
+            TreeKind::FieldRegion { items } => {
+                // A region's marker / key / value parts are text items
+                // too, numbered where docling creates them.
+                nt += items
+                    .iter()
+                    .map(|i| {
+                        [&i.marker, &i.key, &i.value]
+                            .iter()
+                            .filter(|p| p.is_some())
+                            .count()
+                    })
+                    .sum::<usize>();
+                nf += 1;
+                format!("#/field_regions/{}", nf - 1)
+            }
+            TreeKind::KeyValueGraph { .. } => {
+                nk += 1;
+                format!("#/key_value_items/{}", nk - 1)
+            }
+            TreeKind::Track { .. } => {
+                ntr += 1;
+                format!("#/tracks/{}", ntr - 1)
+            }
+        };
+        refs.push(r);
+    }
+    refs
+}
+
+/// ENG-5148 side channel: each source paragraph's `w14:paraId` -> the items
+/// (`{"ref"}`) and table cells (`{"ref","row","col"}`) it became, with the
+/// refs the JSON export gives them. It numbers the same copy of the tree the
+/// export writes ([`ItemTree::for_export`](crate::tree::ItemTree), whose
+/// fixes move refs), building no JSON. An id prints as the file's 8
+/// upper-case hex digits.
+pub fn para_map(doc: &DoclingDocument) -> BTreeMap<ParaId, Vec<Value>> {
+    let mut map: BTreeMap<ParaId, Vec<Value>> = BTreeMap::new();
+    let Some(tree) = &doc.tree else {
+        return map;
+    };
+    let tree = tree.for_export();
+    let refs = item_refs(&tree);
+    for (id, item) in tree.items.iter().enumerate() {
+        if item.deleted {
+            continue;
+        }
+        for pid in &item.para_ids {
+            map.entry(*pid).or_default().push(json!({"ref": refs[id]}));
+        }
+        for (row, col, pid) in &item.cell_para_ids {
+            map.entry(*pid)
+                .or_default()
+                .push(json!({"ref": refs[id], "row": row, "col": col}));
+        }
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "preserve-order")]
@@ -4479,6 +4516,56 @@ mod tests {
         // The group's children are the items, and the body holds the groups.
         assert_eq!(v["groups"][1]["children"][0]["$ref"], "#/texts/1");
         assert_eq!(v["body"]["children"][1]["$ref"], "#/groups/1");
+    }
+
+    /// ENG-5148: a list item outside a list group is re-homed by the
+    /// export (deleted and re-added last), which renumbers the texts;
+    /// `para_map` gives the refs the export gives, not the tree's order.
+    #[test]
+    fn para_map_refs_follow_the_exports_list_wrap() {
+        use crate::tree::{ItemTree, ListMeta, TreeKind};
+        let pid = |text: &str| crate::ParaId::parse(text).unwrap();
+        let mut t = ItemTree::default();
+        let text = |label: &str, txt: &str, list: Option<ListMeta>| TreeKind::Text {
+            label: label.into(),
+            text: txt.into(),
+            orig: None,
+            formatting: None,
+            hyperlink: None,
+            level: None,
+            list,
+        };
+        let intro = t.add(None, None, text("text", "intro", None));
+        let item = t.add(
+            None,
+            None,
+            text(
+                "list_item",
+                "misplaced",
+                Some(ListMeta {
+                    enumerated: false,
+                    marker: String::new(),
+                }),
+            ),
+        );
+        let after = t.add(None, None, text("text", "after", None));
+        t.items[intro].para_ids.push(pid("0000000A"));
+        t.items[item].para_ids.push(pid("0000000B"));
+        t.items[after].para_ids.push(pid("0000000C"));
+        let mut doc = DoclingDocument::new("t");
+        doc.tree = Some(t);
+
+        let map = super::para_map(&doc);
+        let texts = doc.export_to_json_value()["texts"].clone();
+        for (id, want) in [
+            ("0000000A", "intro"),
+            ("0000000B", "misplaced"),
+            ("0000000C", "after"),
+        ] {
+            let r = map[&pid(id)][0]["ref"].as_str().unwrap().to_owned();
+            let idx: usize = r.trim_start_matches("#/texts/").parse().unwrap();
+            assert_eq!(texts[idx]["text"], want, "{id} -> {r}: {map:?}");
+        }
     }
 
     /// A backend-built item tree is serialized as it is: items numbered in

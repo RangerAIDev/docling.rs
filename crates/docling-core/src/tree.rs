@@ -18,7 +18,7 @@
 //! serializes this tree instead of deriving one from the nodes. Every other
 //! serializer keeps reading the flat nodes, so their output is unaffected.
 
-use crate::{ContentLayer, FieldItem, PictureImage, Script, Table};
+use crate::{ContentLayer, FieldItem, ParaId, PictureImage, Script, Table};
 
 /// docling-core's `Formatting`: the inline styles an item carries in JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -225,6 +225,15 @@ pub struct TreeItem {
     /// shows them only on the Pandoc path (`_anchors`), where a heading's
     /// first one is its `Header` id and the rest empty `Span .anchor`s.
     pub anchors: Vec<String>,
+    /// ENG-5148: the `w14:paraId`s of the source paragraphs this item came
+    /// from. Side channel only ([`crate::json::para_map`]); never in the JSON.
+    pub para_ids: Vec<ParaId>,
+    /// ENG-5148: a table's `(row, grid column, paraId)` for each paragraph a
+    /// cell owns (not a nested table's or a text box's; a vertically merged
+    /// cell's continuation rows add none). `row` and `grid column` are the
+    /// cell's `start_row` and `start_col` in the JSON: both count from 0, and
+    /// a `<w:tr>` the tracked-changes policy drops is not counted.
+    pub cell_para_ids: Vec<(u32, u32, ParaId)>,
     /// The generated numbering `text` opens with, when the backend put one
     /// there (#850: a DOCX heading numbered through `w:numPr` is docling's
     /// `1.2 Title`): `"1.2"` — the authored text follows it after one
@@ -619,6 +628,8 @@ impl ItemTree {
             notes: Vec::new(),
             note_body: false,
             anchors: Vec::new(),
+            para_ids: Vec::new(),
+            cell_para_ids: Vec::new(),
             number: None,
             revision: None,
             code_meta: None,
@@ -1000,6 +1011,19 @@ impl ItemTree {
                 kids.insert(pos, id);
             }
         }
+    }
+
+    /// A copy of the tree as docling-core serializes it, which every reader
+    /// that writes or numbers items works on: a tree of trimmed runs gets the
+    /// pre-1.11 join back in its runs (#997; schema 1.11.0's inline runs own
+    /// their whitespace), then misplaced list items are wrapped.
+    pub(crate) fn for_export(&self) -> Self {
+        let mut tree = self.clone();
+        if !tree.inline_whitespace {
+            tree.separate_legacy_inline_runs();
+        }
+        tree.wrap_misplaced_list_items();
+        tree
     }
 
     /// docling-core's `DoclingDocument.validate_misplaced_list_items` (a
